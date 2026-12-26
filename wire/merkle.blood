@@ -1,0 +1,62 @@
+/// Bitcoin Merkle tree calculation with CVE-2012-2459 mutation detection.
+namespace btc.wire;
+
+/// Result of computing a Bitcoin Merkle root.
+/// `mutated` is `true` if any adjacent sibling pair at any level was identical
+/// (matching Bitcoin Core's `ComputeMerkleRoot` CVE-2012-2459 check).
+@derive(Copy, std.Eq, std.Show)
+pub struct MerkleResult {
+    pub root: [u8; 32],
+    pub mutated: bool,
+}
+
+priv fn hash_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let pair: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        pair[i] = left[i]
+        pair[32u64 + i] = right[i]
+    }
+    sha256d(pair)
+}
+
+/// Computes the Bitcoin Merkle root over `leaves` (internal byte order).
+/// Returns an all-zero root with `mutated: false` for an empty slice.
+pub fn compute_merkle_root(leaves: [[u8; 32]]) -> MerkleResult {
+    if leaves.len == 0u64 {
+        return MerkleResult { root: [0u8; 32], mutated: false }
+    }
+    let level = Vec.with_capacity<[u8; 32]>(leaves.len)
+    for h in leaves {
+        level.push(h)
+    }
+    let mutated = false
+    while level.len() > 1u64 {
+        let next = Vec.with_capacity<[u8; 32]>((level.len() + 1u64) / 2u64)
+        let i = 0u64
+        while i < level.len() {
+            let left = level[i]
+            let right = if i + 1u64 < level.len() {
+                let r = level[i + 1u64]
+                if left == r {
+                    mutated = true
+                }
+                r
+            } else {
+                left
+            }
+            next.push(hash_pair(left, right))
+            i = i + 2u64
+        }
+        level = move next
+    }
+    MerkleResult { root: level[0u64], mutated }
+}
+
+/// Computes the transaction Merkle root (`txid` tree) of a block.
+pub fn Block.compute_merkle_root(b: Block) -> MerkleResult {
+    let hashes = Vec.with_capacity<[u8; 32]>(b.txs.len())
+    for tx in b.txs {
+        hashes.push(tx.txid())
+    }
+    compute_merkle_root(hashes.view_of())
+}

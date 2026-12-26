@@ -1,0 +1,1291 @@
+/// Bitcoin Script virtual machine and top-level `verify_script`
+/// (Legacy, P2SH, BIP141 SegWit v0 P2WPKH/P2WSH, BIP341/342 Taproot key-path & script-path).
+namespace btc.bloodtest;
+
+pub const MAX_SCRIPT_SIZE: u64 = 10_000u64
+pub const MAX_SCRIPT_ELEMENT_SIZE: u64 = 520u64
+pub const MAX_OPS_PER_SCRIPT: u64 = 201u64
+pub const MAX_STACK_SIZE: u64 = 1000u64
+pub const MAX_PUBKEYS_PER_MULTISIG: u64 = 20u64
+pub const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0u8
+pub const TAPROOT_CONTROL_BASE_SIZE: u64 = 33u64
+pub const TAPROOT_CONTROL_MAX_NODE_COUNT: u64 = 128u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ScriptError {
+    EvalFalse,
+    OpReturn,
+    ScriptSize,
+    PushSize,
+    OpCount,
+    StackSize,
+    SigCount,
+    PubkeyCount,
+    VerifyFailed,
+    EqualVerifyFailed,
+    CheckMultisigVerifyFailed,
+    CheckSigVerifyFailed,
+    NumEqualVerifyFailed,
+    BadOpcode,
+    DisabledOpcode,
+    InvalidStackOperation,
+    InvalidAltstackOperation,
+    UnbalancedConditional,
+    NegativeLocktime,
+    UnsatisfiedLocktime,
+    SigHashType,
+    SigDer,
+    MinimalData,
+    SigPushOnly,
+    SigHighS,
+    SigNullDummy,
+    MinimalIf,
+    SigNullFail,
+    WitnessProgramWrongLength,
+    WitnessProgramWitnessEmpty,
+    WitnessProgramMismatch,
+    WitnessMalleated,
+    WitnessMalleatedP2sh,
+    WitnessUnexpected,
+    CleanStack,
+    InvalidScriptNum,
+    SchnorrSigSize,
+    SchnorrSigHashType,
+    SchnorrSigInvalid,
+    TaprootControlBlockInvalid,
+    TaprootCommitmentInvalid,
+    TapscriptCheckMultisig,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SigVersion {
+    Base,
+    WitnessV0,
+    Tapscript,
+}
+
+/// Consensus script verification flags.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScriptFlags {
+    pub p2sh: bool,
+    pub dersig: bool,
+    pub low_s: bool,
+    pub nulldummy: bool,
+    pub cltv: bool,
+    pub csv: bool,
+    pub witness: bool,
+    pub minimaldata: bool,
+    pub minimalif: bool,
+    pub nullfail: bool,
+    pub taproot: bool,
+}
+
+pub fn ScriptFlags.genesis() -> ScriptFlags {
+    ScriptFlags {
+        p2sh: false,
+        dersig: false,
+        low_s: false,
+        nulldummy: false,
+        cltv: false,
+        csv: false,
+        witness: false,
+        minimaldata: false,
+        minimalif: false,
+        nullfail: false,
+        taproot: false,
+    }
+}
+
+pub fn ScriptFlags.consensus_all() -> ScriptFlags {
+    ScriptFlags {
+        p2sh: true,
+        dersig: true,
+        low_s: false,
+        nulldummy: true,
+        cltv: true,
+        csv: true,
+        witness: true,
+        minimaldata: false,
+        minimalif: false,
+        nullfail: true,
+        taproot: true,
+    }
+}
+
+/// Bitcoin's `CastToBool`: empty or all-zero (including negative zero `0x80` as final byte) is false.
+pub fn cast_to_bool(v: [u8]) -> bool {
+    if v.len == 0u64 { return false }
+    let i = 0u64
+    while i < v.len {
+        if v[i] != 0u8 {
+            if i == v.len - 1u64 && v[i] == 0x80u8 {
+                return false
+            }
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Encodes an `i64` in Bitcoin's little-endian signed-magnitude `CScriptNum` format.
+pub fn encode_script_num(val: i64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if val == 0i64 { return out }
+    let neg = val < 0i64
+    let abs_v = if neg { (0i64 - val).to_u64() } else { val.to_u64() }
+    while abs_v > 0u64 {
+        out.push((abs_v & 0xffu64).to_u8())
+        abs_v = abs_v >> 8u64
+    }
+    let last = out.len() - 1u64
+    if (out[last] & 0x80u8) != 0u8 {
+        out.push(if neg { 0x80u8 } else { 0x00u8 })
+    } else if neg {
+        out[last] = out[last] | 0x80u8
+    }
+    out
+}
+
+/// Decodes a Bitcoin `CScriptNum` (max `max_len` bytes, typically 4, or 5 for CLTV/CSV).
+pub fn decode_script_num(v: [u8], require_minimal: bool, max_len: u64) -> i64 fails { ScriptError } {
+    if v.len > max_len { fail ScriptError.InvalidScriptNum }
+    if v.len == 0u64 { return 0i64 }
+    if require_minimal {
+        let last = v[v.len - 1u64]
+        if (last & 0x7fu8) == 0u8 {
+            if v.len <= 1u64 || (v[v.len - 2u64] & 0x80u8) == 0u8 {
+                fail ScriptError.MinimalData
+            }
+        }
+    }
+    let res = 0u64
+    for i in 0u64..v.len {
+        res = res | (v[i].to_u64() << (i * 8u64))
+    }
+    let sign_bit = 0x80u64 << ((v.len - 1u64) * 8u64)
+    if (res & sign_bit) != 0u64 {
+        let mag = res & (sign_bit ^ 0xffff_ffff_ffff_ffffu64)
+        return 0i64 - mag.to_i64()
+    }
+    res.to_i64()
+}
+
+priv fn push_bool(mut stack: Vec<Vec<u8>>, b: bool) {
+    let item = Vec.new<u8>()
+    if b { item.push(1u8) }
+    stack.push(move item)
+}
+
+priv fn pop_stack(mut stack: Vec<Vec<u8>>) -> Vec<u8> fails { ScriptError } {
+    match try stack.pop() {
+        .Ok(v) => v,
+        .Err(_) => fail ScriptError.InvalidStackOperation,
+    }
+}
+
+priv fn is_disabled_opcode(op: u8) -> bool {
+    op == 0x7eu8 || op == 0x7fu8 || op == 0x80u8 || op == 0x81u8
+        || op == 0x83u8 || op == 0x84u8 || op == 0x85u8 || op == 0x86u8
+        || op == 0x8du8 || op == 0x8eu8
+        || op == 0x95u8 || op == 0x96u8 || op == 0x97u8 || op == 0x98u8 || op == 0x99u8
+}
+
+priv fn is_op_success(op: u8) -> bool {
+    op == 0x50u8 || op == 0x62u8
+        || (op >= 0x7eu8 && op <= 0x81u8)
+        || (op >= 0x83u8 && op <= 0x86u8)
+        || op == 0x89u8 || op == 0x8au8
+        || op == 0x8du8 || op == 0x8eu8
+        || (op >= 0x95u8 && op <= 0x99u8)
+        || (op >= 0xbbu8 && op <= 0xfeu8)
+}
+
+priv fn is_push_only(script: [u8]) -> bool {
+    let i = 0u64
+    while i < script.len {
+        let op = script[i]
+        if op > 0x60u8 { return false }
+        if op >= 1u8 && op <= 0x4bu8 {
+            let n = op.to_u64()
+            if i + 1u64 + n > script.len { return false }
+            i = i + 1u64 + n
+        } else if op == 0x4cu8 {
+            if i + 2u64 > script.len { return false }
+            let n = script[i + 1u64].to_u64()
+            if i + 2u64 + n > script.len { return false }
+            i = i + 2u64 + n
+        } else if op == 0x4du8 {
+            if i + 3u64 > script.len { return false }
+            let n = script[i + 1u64].to_u64() | (script[i + 2u64].to_u64() << 8u64)
+            if i + 3u64 + n > script.len { return false }
+            i = i + 3u64 + n
+        } else if op == 0x4eu8 {
+            if i + 5u64 > script.len { return false }
+            let n = script[i + 1u64].to_u64()
+                | (script[i + 2u64].to_u64() << 8u64)
+                | (script[i + 3u64].to_u64() << 16u64)
+                | (script[i + 4u64].to_u64() << 24u64)
+            if i + 5u64 + n > script.len { return false }
+            i = i + 5u64 + n
+        } else {
+            i = i + 1u64
+        }
+    }
+    true
+}
+
+/// Checks whether `script` matches P2SH (`OP_HASH160 <20 bytes> OP_EQUAL`).
+pub fn is_p2sh(script: [u8]) -> bool {
+    script.len == 23u64
+        && script[0u64] == 0xa9u8
+        && script[1u64] == 0x14u8
+        && script[22u64] == 0x87u8
+}
+
+/// Extracts `(version, program)` if `script` is a valid BIP141 witness program.
+pub fn witness_program(script: [u8]) -> Option<(u8, Vec<u8>)> {
+    if script.len < 4u64 || script.len > 42u64 { return .None }
+    let v_op = script[0u64]
+    let ver = if v_op == 0x00u8 {
+        0u8
+    } else if v_op >= 0x51u8 && v_op <= 0x60u8 {
+        v_op - 0x50u8
+    } else {
+        return .None
+    }
+    let prog_len = script[1u64].to_u64()
+    if prog_len + 2u64 != script.len { return .None }
+    .Some((ver, script[2u64..script.len].to_vec()))
+}
+
+priv fn make_p2pkh_script(hash20: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(25u64)
+    out.push(0x76u8) // OP_DUP
+    out.push(0xa9u8) // OP_HASH160
+    out.push(0x14u8) // PUSH 20
+    for i in 0u64..20u64 {
+        out.push(hash20[i])
+    }
+    out.push(0x88u8) // OP_EQUALVERIFY
+    out.push(0xacu8) // OP_CHECKSIG
+    out
+}
+
+priv fn check_minimal_push(op: u8, data: [u8]) -> bool {
+    if data.len == 0u64 { return op == 0x00u8 }
+    if data.len == 1u64 {
+        let b = data[0u64]
+        if b >= 1u8 && b <= 16u8 { return false }
+        if b == 0x81u8 { return false }
+    }
+    if data.len <= 75u64 { return op == data.len.to_u8() }
+    if data.len <= 255u64 { return op == 0x4cu8 }
+    if data.len <= 65535u64 { return op == 0x4du8 }
+    true
+}
+
+priv fn encode_push_for_find_and_delete(data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if data.len <= 75u64 {
+        out.push(data.len.to_u8())
+    } else if data.len <= 255u64 {
+        out.push(0x4cu8)
+        out.push(data.len.to_u8())
+    } else {
+        out.push(0x4du8)
+        out.push((data.len & 0xffu64).to_u8())
+        out.push(((data.len >> 8u64) & 0xffu64).to_u8())
+    }
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+priv fn scan_tapscript_op_success(script: [u8]) -> bool {
+    let i = 0u64
+    while i < script.len {
+        let op = script[i]
+        if is_op_success(op) { return true }
+        if op >= 1u8 && op <= 0x4bu8 {
+            let n = op.to_u64()
+            if i + 1u64 + n > script.len { return false }
+            i = i + 1u64 + n
+        } else if op == 0x4cu8 {
+            if i + 2u64 > script.len { return false }
+            let n = script[i + 1u64].to_u64()
+            if i + 2u64 + n > script.len { return false }
+            i = i + 2u64 + n
+        } else if op == 0x4du8 {
+            if i + 3u64 > script.len { return false }
+            let n = script[i + 1u64].to_u64() | (script[i + 2u64].to_u64() << 8u64)
+            if i + 3u64 + n > script.len { return false }
+            i = i + 3u64 + n
+        } else if op == 0x4eu8 {
+            if i + 5u64 > script.len { return false }
+            let n = script[i + 1u64].to_u64()
+                | (script[i + 2u64].to_u64() << 8u64)
+                | (script[i + 3u64].to_u64() << 16u64)
+                | (script[i + 4u64].to_u64() << 24u64)
+            if i + 5u64 + n > script.len { return false }
+            i = i + 5u64 + n
+        } else {
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn verify_schnorr_sig_bytes(
+    sig_bytes: [u8],
+    pk32: [u8; 32],
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    annex: Option<Vec<u8>>,
+    tapscript: Option<TapscriptExt>,
+    mut cache: PrecomputedTxData,
+) -> bool needs { Sigs } fails { ScriptError } {
+    if sig_bytes.len != 64u64 && sig_bytes.len != 65u64 {
+        fail ScriptError.SchnorrSigSize
+    }
+    let hash_type = if sig_bytes.len == 64u64 {
+        SIGHASH_DEFAULT
+    } else {
+        let ht = sig_bytes[64u64]
+        if ht == SIGHASH_DEFAULT { fail ScriptError.SchnorrSigHashType }
+        ht
+    }
+    let sig64: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        sig64[i] = sig_bytes[i]
+    }
+    let sh = match try sighash_taproot_cached(tx, input_idx, spent_coins, hash_type, annex, tapscript, mut cache) {
+        .Ok(h) => h,
+        .Err(_) => fail ScriptError.SchnorrSigHashType,
+    }
+    if !Sigs.verify_schnorr(sig64, sh, pk32) {
+        fail ScriptError.SchnorrSigInvalid
+    }
+    true
+}
+
+/// BIP66 strict DER signature encoding check (includes the trailing 1-byte sighash type).
+/// Matches Bitcoin Core's `IsValidSignatureEncoding`.
+priv fn is_valid_signature_encoding(sig: [u8]) -> bool {
+    if sig.len < 9u64 || sig.len > 73u64 { return false }
+    if sig[0u64] != 0x30u8 { return false }
+    if sig[1u64].to_u64() != sig.len - 3u64 { return false }
+    let len_r = sig[3u64].to_u64()
+    if 5u64 + len_r >= sig.len { return false }
+    let len_s = sig[5u64 + len_r].to_u64()
+    if len_r + len_s + 7u64 != sig.len { return false }
+    if sig[2u64] != 0x02u8 { return false }
+    if len_r == 0u64 { return false }
+    if (sig[4u64] & 0x80u8) != 0u8 { return false }
+    if len_r > 1u64 && sig[4u64] == 0x00u8 && (sig[5u64] & 0x80u8) == 0u8 { return false }
+    if sig[len_r + 4u64] != 0x02u8 { return false }
+    if len_s == 0u64 { return false }
+    if (sig[len_r + 6u64] & 0x80u8) != 0u8 { return false }
+    if len_s > 1u64 && sig[len_r + 6u64] == 0x00u8 && (sig[len_r + 7u64] & 0x80u8) == 0u8 {
+        return false
+    }
+    true
+}
+
+priv fn verify_single_ecdsa_sig(
+    sig_with_ht: [u8],
+    pubkey: [u8],
+    script_code: [u8],
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+    sig_ver: SigVersion,
+    mut cache: PrecomputedTxData,
+) -> bool needs { Sigs } fails { ScriptError } {
+    if sig_with_ht.len == 0u64 { return false }
+    if (flags.dersig || flags.low_s) && !is_valid_signature_encoding(sig_with_ht) {
+        fail ScriptError.SigDer
+    }
+    let ht_byte = sig_with_ht[sig_with_ht.len - 1u64]
+    let sig_der = sig_with_ht[0u64..sig_with_ht.len - 1u64]
+    let sh = match sig_ver {
+        SigVersion.Base => {
+            let push_sig = encode_push_for_find_and_delete(sig_with_ht)
+            let cleaned = find_and_delete(script_code, push_sig.view_of())
+            sighash_legacy(tx, input_idx, cleaned.view_of(), ht_byte.to_i32())
+        },
+        SigVersion.WitnessV0 => {
+            sighash_segwit_v0_cached(tx, input_idx, script_code, spent_coins[input_idx].value, ht_byte.to_u32(), mut cache)
+        },
+        SigVersion.Tapscript => [0u8; 32],
+    }
+    let ef = EcdsaFlags {
+        strict_der: flags.dersig,
+        require_low_s: flags.low_s,
+    }
+    Sigs.verify_ecdsa(sig_der, sh, pubkey, ef)
+}
+
+/// Executes a Bitcoin script against `stack`.
+pub fn eval_script(
+    mut stack: Vec<Vec<u8>>,
+    script: [u8],
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+    sig_ver: SigVersion,
+    tapleaf_hash: Option<[u8; 32]>,
+    annex: Option<Vec<u8>>,
+) needs { Sigs } fails { ScriptError } {
+    let cache = PrecomputedTxData.empty()
+    eval_script_cached(
+        mut stack,
+        script,
+        tx,
+        input_idx,
+        spent_coins,
+        flags,
+        sig_ver,
+        tapleaf_hash,
+        annex,
+        mut cache,
+    )?
+}
+
+priv fn eval_script_cached(
+    mut stack: Vec<Vec<u8>>,
+    script: [u8],
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+    sig_ver: SigVersion,
+    tapleaf_hash: Option<[u8; 32]>,
+    annex: Option<Vec<u8>>,
+    mut cache: PrecomputedTxData,
+) needs { Sigs } fails { ScriptError } {
+    if !(sig_ver is SigVersion.Tapscript) && script.len > MAX_SCRIPT_SIZE {
+        fail ScriptError.ScriptSize
+    }
+    if sig_ver is SigVersion.Tapscript && scan_tapscript_op_success(script) {
+        return
+    }
+
+    let altstack = Vec.new<Vec<u8>>()
+    let vf_exec = Vec.new<bool>()
+    let op_count = 0u64
+    let codesep_offset = 0u64
+    let codesep_pos = 0xffff_ffffu32
+    let opcode_idx = 0u32
+    let pc = 0u64
+
+    while pc < script.len {
+        let exec = for b in vf_exec {
+            if !b { break false }
+        } else {
+            true
+        }
+
+        let op = script[pc]
+        pc = pc + 1u64
+
+        // Pushdata opcodes (0x01..=0x4e)
+        if op >= 1u8 && op <= 0x4eu8 {
+            let push_len = if op <= 0x4bu8 {
+                op.to_u64()
+            } else if op == 0x4cu8 {
+                if pc >= script.len { fail ScriptError.BadOpcode }
+                let n = script[pc].to_u64()
+                pc = pc + 1u64
+                n
+            } else if op == 0x4du8 {
+                if pc + 2u64 > script.len { fail ScriptError.BadOpcode }
+                let n = script[pc].to_u64() | (script[pc + 1u64].to_u64() << 8u64)
+                pc = pc + 2u64
+                n
+            } else {
+                if pc + 4u64 > script.len { fail ScriptError.BadOpcode }
+                let n = script[pc].to_u64()
+                    | (script[pc + 1u64].to_u64() << 8u64)
+                    | (script[pc + 2u64].to_u64() << 16u64)
+                    | (script[pc + 3u64].to_u64() << 24u64)
+                pc = pc + 4u64
+                n
+            }
+            if push_len > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
+            if pc + push_len > script.len { fail ScriptError.BadOpcode }
+            let data = script[pc..pc + push_len]
+            pc = pc + push_len
+            if exec {
+                if flags.minimaldata && !check_minimal_push(op, data) {
+                    fail ScriptError.MinimalData
+                }
+                stack.push(data.to_vec())
+            }
+            if stack.len() + altstack.len() > MAX_STACK_SIZE { fail ScriptError.StackSize }
+            opcode_idx = opcode_idx + 1u32
+            continue
+        }
+
+        if op > 0x60u8 {
+            op_count = op_count + 1u64
+            if !(sig_ver is SigVersion.Tapscript) && op_count > MAX_OPS_PER_SCRIPT {
+                fail ScriptError.OpCount
+            }
+        }
+
+        if is_disabled_opcode(op) || op == 0x65u8 || op == 0x66u8 {
+            fail ScriptError.DisabledOpcode
+        }
+
+        // Conditionals execute their structure even in skipped branches.
+        if op == 0x63u8 || op == 0x64u8 {
+            // OP_IF / OP_NOTIF
+            let val = false
+            if exec {
+                let top = pop_stack(mut stack)?
+                if (sig_ver is SigVersion.Tapscript) || (flags.minimalif && (sig_ver is SigVersion.WitnessV0)) {
+                    if top.len() > 1u64 || (top.len() == 1u64 && top[0u64] != 1u8) {
+                        fail ScriptError.MinimalIf
+                    }
+                }
+                val = cast_to_bool(top.view_of())
+                if op == 0x64u8 { val = !val }
+            }
+            vf_exec.push(val)
+            opcode_idx = opcode_idx + 1u32
+            continue
+        }
+        if op == 0x67u8 {
+            // OP_ELSE
+            if vf_exec.is_empty() { fail ScriptError.UnbalancedConditional }
+            let last = vf_exec.len() - 1u64
+            vf_exec[last] = !vf_exec[last]
+            opcode_idx = opcode_idx + 1u32
+            continue
+        }
+        if op == 0x68u8 {
+            // OP_ENDIF
+            if vf_exec.is_empty() { fail ScriptError.UnbalancedConditional }
+            let _ = vf_exec.pop() ?? false
+            opcode_idx = opcode_idx + 1u32
+            continue
+        }
+
+        if !exec {
+            opcode_idx = opcode_idx + 1u32
+            continue
+        }
+
+        // Constants: OP_0, OP_1NEGATE, OP_1..=OP_16
+        if op == 0x00u8 {
+            stack.push(Vec.new<u8>())
+        } else if op == 0x4fu8 {
+            stack.push(encode_script_num(-1i64))
+        } else if op >= 0x51u8 && op <= 0x60u8 {
+            stack.push(encode_script_num((op - 0x50u8).to_i64()))
+        } else if op == 0x61u8 || (op >= 0xb0u8 && op <= 0xb9u8 && op != 0xb1u8 && op != 0xb2u8) {
+            // OP_NOP, OP_NOP1, OP_NOP4..OP_NOP10
+        } else if op == 0xb1u8 {
+            // OP_CHECKLOCKTIMEVERIFY (BIP65)
+            if flags.cltv {
+                if stack.is_empty() { fail ScriptError.InvalidStackOperation }
+                let lock = decode_script_num(stack[stack.len() - 1u64].view_of(), flags.minimaldata, 5u64)?
+                if lock < 0i64 { fail ScriptError.NegativeLocktime }
+                let tx_lock = tx.lock_time.to_i64()
+                let same_kind = (tx_lock < LOCKTIME_THRESHOLD.to_i64() && lock < LOCKTIME_THRESHOLD.to_i64())
+                    || (tx_lock >= LOCKTIME_THRESHOLD.to_i64() && lock >= LOCKTIME_THRESHOLD.to_i64())
+                if !same_kind || lock > tx_lock || tx.inputs[input_idx].sequence == 0xffff_ffffu32 {
+                    fail ScriptError.UnsatisfiedLocktime
+                }
+            }
+        } else if op == 0xb2u8 {
+            // OP_CHECKSEQUENCEVERIFY (BIP112)
+            if flags.csv {
+                if stack.is_empty() { fail ScriptError.InvalidStackOperation }
+                let seq = decode_script_num(stack[stack.len() - 1u64].view_of(), flags.minimaldata, 5u64)?
+                if seq < 0i64 { fail ScriptError.NegativeLocktime }
+                let seq_u = seq.to_u64()
+                if (seq_u & 0x8000_0000u64) == 0u64 {
+                    if tx.version.to_u32() < 2u32 { fail ScriptError.UnsatisfiedLocktime }
+                    let tx_seq = tx.inputs[input_idx].sequence.to_u64()
+                    if (tx_seq & 0x8000_0000u64) != 0u64 { fail ScriptError.UnsatisfiedLocktime }
+                    let type_mask = 0x0040_0000u64
+                    let val_mask = 0x0000_ffffu64
+                    if (tx_seq & type_mask) != (seq_u & type_mask) { fail ScriptError.UnsatisfiedLocktime }
+                    if (seq_u & val_mask) > (tx_seq & val_mask) { fail ScriptError.UnsatisfiedLocktime }
+                }
+            }
+        } else if op == 0x69u8 {
+            // OP_VERIFY
+            let top = pop_stack(mut stack)?
+            if !cast_to_bool(top.view_of()) { fail ScriptError.VerifyFailed }
+        } else if op == 0x6au8 {
+            // OP_RETURN
+            fail ScriptError.OpReturn
+        } else if op == 0x6bu8 {
+            // OP_TOALTSTACK
+            altstack.push(pop_stack(mut stack)?)
+        } else if op == 0x6cu8 {
+            // OP_FROMALTSTACK
+            let v = match try altstack.pop() {
+                .Ok(x) => x,
+                .Err(_) => fail ScriptError.InvalidAltstackOperation,
+            }
+            stack.push(move v)
+        } else if op == 0x6du8 {
+            // OP_2DROP
+            let _ = pop_stack(mut stack)?
+            let _ = pop_stack(mut stack)?
+        } else if op == 0x6eu8 {
+            // OP_2DUP
+            if stack.len() < 2u64 { fail ScriptError.InvalidStackOperation }
+            let a = stack[stack.len() - 2u64].clone()
+            let b = stack[stack.len() - 1u64].clone()
+            stack.push(move a)
+            stack.push(move b)
+        } else if op == 0x6fu8 {
+            // OP_3DUP
+            if stack.len() < 3u64 { fail ScriptError.InvalidStackOperation }
+            let a = stack[stack.len() - 3u64].clone()
+            let b = stack[stack.len() - 2u64].clone()
+            let c = stack[stack.len() - 1u64].clone()
+            stack.push(move a)
+            stack.push(move b)
+            stack.push(move c)
+        } else if op == 0x70u8 {
+            // OP_2OVER
+            if stack.len() < 4u64 { fail ScriptError.InvalidStackOperation }
+            let a = stack[stack.len() - 4u64].clone()
+            let b = stack[stack.len() - 3u64].clone()
+            stack.push(move a)
+            stack.push(move b)
+        } else if op == 0x71u8 {
+            // OP_2ROT
+            if stack.len() < 6u64 { fail ScriptError.InvalidStackOperation }
+            let n = stack.len()
+            let a = stack[n - 6u64].clone()
+            let b = stack[n - 5u64].clone()
+            let c = stack[n - 4u64].clone()
+            let d = stack[n - 3u64].clone()
+            let e = stack[n - 2u64].clone()
+            let f = stack[n - 1u64].clone()
+            stack.truncate(n - 6u64)
+            stack.push(move c)
+            stack.push(move d)
+            stack.push(move e)
+            stack.push(move f)
+            stack.push(move a)
+            stack.push(move b)
+        } else if op == 0x72u8 {
+            // OP_2SWAP
+            if stack.len() < 4u64 { fail ScriptError.InvalidStackOperation }
+            let d = pop_stack(mut stack)?
+            let c = pop_stack(mut stack)?
+            let b = pop_stack(mut stack)?
+            let a = pop_stack(mut stack)?
+            stack.push(move c)
+            stack.push(move d)
+            stack.push(move a)
+            stack.push(move b)
+        } else if op == 0x73u8 {
+            // OP_IFDUP
+            if stack.is_empty() { fail ScriptError.InvalidStackOperation }
+            if cast_to_bool(stack[stack.len() - 1u64].view_of()) {
+                let dup = stack[stack.len() - 1u64].clone()
+                stack.push(move dup)
+            }
+        } else if op == 0x74u8 {
+            // OP_DEPTH
+            stack.push(encode_script_num(stack.len().to_i64()))
+        } else if op == 0x75u8 {
+            // OP_DROP
+            let _ = pop_stack(mut stack)?
+        } else if op == 0x76u8 {
+            // OP_DUP
+            if stack.is_empty() { fail ScriptError.InvalidStackOperation }
+            let dup = stack[stack.len() - 1u64].clone()
+            stack.push(move dup)
+        } else if op == 0x77u8 {
+            // OP_NIP
+            let top = pop_stack(mut stack)?
+            let _ = pop_stack(mut stack)?
+            stack.push(move top)
+        } else if op == 0x78u8 {
+            // OP_OVER
+            if stack.len() < 2u64 { fail ScriptError.InvalidStackOperation }
+            let v = stack[stack.len() - 2u64].clone()
+            stack.push(move v)
+        } else if op == 0x79u8 || op == 0x7au8 {
+            // OP_PICK / OP_ROLL
+            let n_raw = pop_stack(mut stack)?
+            let n = decode_script_num(n_raw.view_of(), flags.minimaldata, 4u64)?
+            if n < 0i64 || n.to_u64() >= stack.len() { fail ScriptError.InvalidStackOperation }
+            let idx = stack.len() - 1u64 - n.to_u64()
+            if op == 0x79u8 {
+                let v = stack[idx].clone()
+                stack.push(move v)
+            } else {
+                let v = stack[idx].clone()
+                let next = Vec.with_capacity<Vec<u8>>(stack.len())
+                for k in 0u64..stack.len() {
+                    if k != idx { next.push(stack[k].clone()) }
+                }
+                next.push(move v)
+                stack = move next
+            }
+        } else if op == 0x7bu8 {
+            // OP_ROT
+            let c = pop_stack(mut stack)?
+            let b = pop_stack(mut stack)?
+            let a = pop_stack(mut stack)?
+            stack.push(move b)
+            stack.push(move c)
+            stack.push(move a)
+        } else if op == 0x7cu8 {
+            // OP_SWAP
+            let b = pop_stack(mut stack)?
+            let a = pop_stack(mut stack)?
+            stack.push(move b)
+            stack.push(move a)
+        } else if op == 0x7du8 {
+            // OP_TUCK
+            let b = pop_stack(mut stack)?
+            let a = pop_stack(mut stack)?
+            let b_copy = b.clone()
+            stack.push(move b_copy)
+            stack.push(move a)
+            stack.push(move b)
+        } else if op == 0x82u8 {
+            // OP_SIZE
+            if stack.is_empty() { fail ScriptError.InvalidStackOperation }
+            let len = stack[stack.len() - 1u64].len()
+            stack.push(encode_script_num(len.to_i64()))
+        } else if op == 0x87u8 || op == 0x88u8 {
+            // OP_EQUAL / OP_EQUALVERIFY
+            let b = pop_stack(mut stack)?
+            let a = pop_stack(mut stack)?
+            let eq = a.view_of() == b.view_of()
+            if op == 0x88u8 {
+                if !eq { fail ScriptError.EqualVerifyFailed }
+            } else {
+                push_bool(mut stack, eq)
+            }
+        } else if op == 0x8bu8 || op == 0x8cu8 || op == 0x8fu8 || op == 0x90u8 || op == 0x91u8 || op == 0x92u8 {
+            // Unary arithmetic: 1ADD, 1SUB, NEGATE, ABS, NOT, 0NOTEQUAL
+            let a_raw = pop_stack(mut stack)?
+            let a = decode_script_num(a_raw.view_of(), flags.minimaldata, 4u64)?
+            let r = if op == 0x8bu8 {
+                a + 1i64
+            } else if op == 0x8cu8 {
+                a - 1i64
+            } else if op == 0x8fu8 {
+                0i64 - a
+            } else if op == 0x90u8 {
+                if a < 0i64 { 0i64 - a } else { a }
+            } else if op == 0x91u8 {
+                if a == 0i64 { 1i64 } else { 0i64 }
+            } else {
+                if a != 0i64 { 1i64 } else { 0i64 }
+            }
+            stack.push(encode_script_num(r))
+        } else if op >= 0x93u8 && op <= 0xa4u8 {
+            // Binary arithmetic / comparison
+            let b_raw = pop_stack(mut stack)?
+            let a_raw = pop_stack(mut stack)?
+            let b = decode_script_num(b_raw.view_of(), flags.minimaldata, 4u64)?
+            let a = decode_script_num(a_raw.view_of(), flags.minimaldata, 4u64)?
+            if op == 0x93u8 {
+                stack.push(encode_script_num(a + b))
+            } else if op == 0x94u8 {
+                stack.push(encode_script_num(a - b))
+            } else if op == 0x9au8 {
+                push_bool(mut stack, a != 0i64 && b != 0i64)
+            } else if op == 0x9bu8 {
+                push_bool(mut stack, a != 0i64 || b != 0i64)
+            } else if op == 0x9cu8 {
+                push_bool(mut stack, a == b)
+            } else if op == 0x9du8 {
+                if a != b { fail ScriptError.NumEqualVerifyFailed }
+            } else if op == 0x9eu8 {
+                push_bool(mut stack, a != b)
+            } else if op == 0x9fu8 {
+                push_bool(mut stack, a < b)
+            } else if op == 0xa0u8 {
+                push_bool(mut stack, a > b)
+            } else if op == 0xa1u8 {
+                push_bool(mut stack, a <= b)
+            } else if op == 0xa2u8 {
+                push_bool(mut stack, a >= b)
+            } else if op == 0xa3u8 {
+                stack.push(encode_script_num(if a < b { a } else { b }))
+            } else {
+                stack.push(encode_script_num(if a > b { a } else { b }))
+            }
+        } else if op == 0xa5u8 {
+            // OP_WITHIN
+            let max_raw = pop_stack(mut stack)?
+            let min_raw = pop_stack(mut stack)?
+            let x_raw = pop_stack(mut stack)?
+            let max_v = decode_script_num(max_raw.view_of(), flags.minimaldata, 4u64)?
+            let min_v = decode_script_num(min_raw.view_of(), flags.minimaldata, 4u64)?
+            let x_v = decode_script_num(x_raw.view_of(), flags.minimaldata, 4u64)?
+            push_bool(mut stack, x_v >= min_v && x_v < max_v)
+        } else if op == 0xa6u8 {
+            // OP_RIPEMD160
+            let v = pop_stack(mut stack)?
+            let h = ripemd160(v.view_of())
+            let s: [u8] = h
+            stack.push(s.to_vec())
+        } else if op == 0xa7u8 {
+            // OP_SHA1
+            let v = pop_stack(mut stack)?
+            let h = std.crypto.sha1(v.view_of())
+            let s: [u8] = h
+            stack.push(s.to_vec())
+        } else if op == 0xa8u8 {
+            // OP_SHA256
+            let v = pop_stack(mut stack)?
+            let h = std.crypto.sha256(v.view_of())
+            let s: [u8] = h
+            stack.push(s.to_vec())
+        } else if op == 0xa9u8 {
+            // OP_HASH160
+            let v = pop_stack(mut stack)?
+            let h = hash160(v.view_of())
+            let s: [u8] = h
+            stack.push(s.to_vec())
+        } else if op == 0xaau8 {
+            // OP_HASH256
+            let v = pop_stack(mut stack)?
+            let h = btc.wire.sha256d(v.view_of())
+            let s: [u8] = h
+            stack.push(s.to_vec())
+        } else if op == 0xabu8 {
+            // OP_CODESEPARATOR
+            codesep_offset = pc
+            codesep_pos = opcode_idx
+        } else if op == 0xacu8 || op == 0xadu8 {
+            // OP_CHECKSIG / OP_CHECKSIGVERIFY
+            let pk = pop_stack(mut stack)?
+            let sig = pop_stack(mut stack)?
+            let ok = if sig_ver is SigVersion.Tapscript {
+                if pk.is_empty() { fail ScriptError.PubkeyCount }
+                if sig.is_empty() {
+                    false
+                } else if pk.len() == 32u64 {
+                    let pk32: [u8; 32] = [0u8; 32]
+                    for k in 0u64..32u64 { pk32[k] = pk[k] }
+                    let ext: Option<TapscriptExt> = match tapleaf_hash {
+                        .Some(lh) => .Some(TapscriptExt {
+                            leaf_hash: lh,
+                            key_version: 0u8,
+                            codesep_pos,
+                        }),
+                        .None => .None,
+                    }
+                    verify_schnorr_sig_bytes(
+                        sig.view_of(),
+                        pk32,
+                        tx,
+                        input_idx,
+                        spent_coins,
+                        annex,
+                        ext,
+                        mut cache,
+                    )?
+                } else {
+                    // Unknown pubkey type in Tapscript succeeds (soft-fork upgradeable).
+                    true
+                }
+            } else {
+                let sc = script[codesep_offset..script.len]
+                let v = verify_single_ecdsa_sig(
+                    sig.view_of(),
+                    pk.view_of(),
+                    sc,
+                    tx,
+                    input_idx,
+                    spent_coins,
+                    flags,
+                    sig_ver,
+                    mut cache,
+                )?
+                if !v && flags.nullfail && !sig.is_empty() {
+                    fail ScriptError.SigNullFail
+                }
+                v
+            }
+            if op == 0xadu8 {
+                if !ok { fail ScriptError.CheckSigVerifyFailed }
+            } else {
+                push_bool(mut stack, ok)
+            }
+        } else if op == 0xaeu8 || op == 0xafu8 {
+            // OP_CHECKMULTISIG / OP_CHECKMULTISIGVERIFY
+            if sig_ver is SigVersion.Tapscript { fail ScriptError.TapscriptCheckMultisig }
+            let n_keys_raw = pop_stack(mut stack)?
+            let n_keys = decode_script_num(n_keys_raw.view_of(), flags.minimaldata, 4u64)?
+            if n_keys < 0i64 || n_keys.to_u64() > MAX_PUBKEYS_PER_MULTISIG {
+                fail ScriptError.PubkeyCount
+            }
+            op_count = op_count + n_keys.to_u64()
+            if op_count > MAX_OPS_PER_SCRIPT { fail ScriptError.OpCount }
+
+            let keys = Vec.with_capacity<Vec<u8>>(n_keys.to_u64())
+            for _ in 0u64..n_keys.to_u64() {
+                keys.push(pop_stack(mut stack)?)
+            }
+
+            let n_sigs_raw = pop_stack(mut stack)?
+            let n_sigs = decode_script_num(n_sigs_raw.view_of(), flags.minimaldata, 4u64)?
+            if n_sigs < 0i64 || n_sigs > n_keys { fail ScriptError.SigCount }
+
+            let sigs = Vec.with_capacity<Vec<u8>>(n_sigs.to_u64())
+            for _ in 0u64..n_sigs.to_u64() {
+                sigs.push(pop_stack(mut stack)?)
+            }
+
+            // Historic off-by-one dummy element
+            let dummy = pop_stack(mut stack)?
+            if flags.nulldummy && !dummy.is_empty() {
+                fail ScriptError.SigNullDummy
+            }
+
+            let sc_vec = script[codesep_offset..script.len].to_vec()
+            if sig_ver is SigVersion.Base {
+                for s in sigs {
+                    let push_s = encode_push_for_find_and_delete(s.view_of())
+                    sc_vec = find_and_delete(sc_vec.view_of(), push_s.view_of())
+                }
+            }
+            let sc = sc_vec.view_of()
+            let s_idx = 0u64
+            let k_idx = 0u64
+            let success = true
+            while s_idx < sigs.len() {
+                if sigs.len() - s_idx > keys.len() - k_idx {
+                    success = false
+                    break
+                }
+                if verify_single_ecdsa_sig(
+                    sigs[s_idx].view_of(),
+                    keys[k_idx].view_of(),
+                    sc,
+                    tx,
+                    input_idx,
+                    spent_coins,
+                    flags,
+                    sig_ver,
+                    mut cache,
+                )? {
+                    s_idx = s_idx + 1u64
+                }
+                k_idx = k_idx + 1u64
+            }
+
+            if !success && flags.nullfail {
+                for s in sigs {
+                    if !s.is_empty() { fail ScriptError.SigNullFail }
+                }
+            }
+            if op == 0xafu8 {
+                if !success { fail ScriptError.CheckMultisigVerifyFailed }
+            } else {
+                push_bool(mut stack, success)
+            }
+        } else if op == 0xbau8 {
+            // OP_CHECKSIGADD (BIP342 Tapscript)
+            if !(sig_ver is SigVersion.Tapscript) { fail ScriptError.BadOpcode }
+            let pk = pop_stack(mut stack)?
+            let n_raw = pop_stack(mut stack)?
+            let sig = pop_stack(mut stack)?
+            let n = decode_script_num(n_raw.view_of(), true, 4u64)?
+            if pk.is_empty() { fail ScriptError.PubkeyCount }
+            let inc = if sig.is_empty() {
+                0i64
+            } else if pk.len() == 32u64 {
+                let pk32: [u8; 32] = [0u8; 32]
+                for k in 0u64..32u64 { pk32[k] = pk[k] }
+                let ext: Option<TapscriptExt> = match tapleaf_hash {
+                    .Some(lh) => .Some(TapscriptExt {
+                        leaf_hash: lh,
+                        key_version: 0u8,
+                        codesep_pos,
+                    }),
+                    .None => .None,
+                }
+                let _ = verify_schnorr_sig_bytes(
+                    sig.view_of(),
+                    pk32,
+                    tx,
+                    input_idx,
+                    spent_coins,
+                    annex,
+                    ext,
+                    mut cache,
+                )?
+                1i64
+            } else {
+                1i64
+            }
+            stack.push(encode_script_num(n + inc))
+        } else {
+            fail ScriptError.BadOpcode
+        }
+
+        if stack.len() + altstack.len() > MAX_STACK_SIZE { fail ScriptError.StackSize }
+        opcode_idx = opcode_idx + 1u32
+    }
+
+    if !vf_exec.is_empty() { fail ScriptError.UnbalancedConditional }
+}
+
+priv fn verify_witness_v0(
+    program: [u8],
+    witness: [Vec<u8>],
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+    mut cache: PrecomputedTxData,
+) needs { Sigs } fails { ScriptError } {
+    let stack = Vec.new<Vec<u8>>()
+    let exec_script = if program.len == 20u64 {
+        // P2WPKH
+        if witness.len != 2u64 { fail ScriptError.WitnessProgramMismatch }
+        stack.push(witness[0u64].clone())
+        stack.push(witness[1u64].clone())
+        make_p2pkh_script(program)
+    } else if program.len == 32u64 {
+        // P2WSH
+        if witness.len == 0u64 { fail ScriptError.WitnessProgramWitnessEmpty }
+        let ws = witness[witness.len - 1u64].view_of()
+        let h = std.crypto.sha256(ws)
+        let h_slice: [u8] = h
+        if h_slice != program { fail ScriptError.WitnessProgramMismatch }
+        for i in 0u64..(witness.len - 1u64) {
+            if witness[i].len() > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
+            stack.push(witness[i].clone())
+        }
+        ws.to_vec()
+    } else {
+        fail ScriptError.WitnessProgramWrongLength
+    }
+
+    eval_script_cached(
+        mut stack,
+        exec_script.view_of(),
+        tx,
+        input_idx,
+        spent_coins,
+        flags,
+        SigVersion.WitnessV0,
+        .None,
+        .None,
+        mut cache,
+    )?
+    if stack.len() != 1u64 { fail ScriptError.CleanStack }
+    if !cast_to_bool(stack[0u64].view_of()) { fail ScriptError.EvalFalse }
+}
+
+priv fn tap_branch_hash(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    // Lexicographic comparison: smaller hash first.
+    let a_first = true
+    for i in 0u64..32u64 {
+        if a[i] != b[i] {
+            a_first = a[i] < b[i]
+            break
+        }
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        if a_first {
+            buf[i] = a[i]
+            buf[32u64 + i] = b[i]
+        } else {
+            buf[i] = b[i]
+            buf[32u64 + i] = a[i]
+        }
+    }
+    tagged_hash("TapBranch", buf)
+}
+
+priv fn verify_taproot_v1(
+    program: [u8],
+    witness: [Vec<u8>],
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+    mut cache: PrecomputedTxData,
+) needs { Sigs } fails { ScriptError } {
+    if program.len != 32u64 { return }
+    if witness.len == 0u64 { fail ScriptError.WitnessProgramWitnessEmpty }
+
+    let out_pk32: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out_pk32[i] = program[i] }
+
+    let stack_len = witness.len
+    let annex: Option<Vec<u8>> = .None
+    if stack_len >= 2u64 && !witness[stack_len - 1u64].is_empty() && witness[stack_len - 1u64][0u64] == 0x50u8 {
+        annex = .Some(witness[stack_len - 1u64].clone())
+        stack_len = stack_len - 1u64
+    }
+
+    if stack_len == 1u64 {
+        // Key-path spend
+        let _ = verify_schnorr_sig_bytes(
+            witness[0u64].view_of(),
+            out_pk32,
+            tx,
+            input_idx,
+            spent_coins,
+            annex,
+            .None,
+            mut cache,
+        )?
+        return
+    }
+
+    // Script-path spend
+    let ctrl = witness[stack_len - 1u64].view_of()
+    let tap_script = witness[stack_len - 2u64].view_of()
+    if ctrl.len < TAPROOT_CONTROL_BASE_SIZE || ((ctrl.len - TAPROOT_CONTROL_BASE_SIZE) % 32u64) != 0u64 {
+        fail ScriptError.TaprootControlBlockInvalid
+    }
+    let path_len = (ctrl.len - TAPROOT_CONTROL_BASE_SIZE) / 32u64
+    if path_len > TAPROOT_CONTROL_MAX_NODE_COUNT {
+        fail ScriptError.TaprootControlBlockInvalid
+    }
+
+    let leaf_ver = ctrl[0u64] & 0xfeu8
+    let parity = (ctrl[0u64] & 0x01u8).to_i32()
+    let internal_pk32: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { internal_pk32[i] = ctrl[1u64 + i] }
+
+    // Leaf hash = TapLeaf(leaf_ver || compact_size(script) || script)
+    let leaf_pre = std.bytes.Bytes.new()
+    leaf_pre.push_byte(leaf_ver)
+    btc.wire.write_var_bytes(mut leaf_pre, tap_script)
+    let leaf_hash = tagged_hash("TapLeaf", leaf_pre.view_of())
+
+    let k = leaf_hash
+    for step in 0u64..path_len {
+        let sib: [u8; 32] = [0u8; 32]
+        let off = TAPROOT_CONTROL_BASE_SIZE + step * 32u64
+        for j in 0u64..32u64 { sib[j] = ctrl[off + j] }
+        k = tap_branch_hash(k, sib)
+    }
+
+    let tweak_pre: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        tweak_pre[i] = internal_pk32[i]
+        tweak_pre[32u64 + i] = k[i]
+    }
+    let tweak = tagged_hash("TapTweak", tweak_pre)
+    if !Sigs.verify_taproot_tweak(out_pk32, parity, internal_pk32, tweak) {
+        fail ScriptError.TaprootCommitmentInvalid
+    }
+
+    if leaf_ver == TAPROOT_LEAF_TAPSCRIPT {
+        let stack = Vec.with_capacity<Vec<u8>>(stack_len - 2u64)
+        for i in 0u64..(stack_len - 2u64) {
+            if witness[i].len() > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
+            stack.push(witness[i].clone())
+        }
+        eval_script_cached(
+            mut stack,
+            tap_script,
+            tx,
+            input_idx,
+            spent_coins,
+            flags,
+            SigVersion.Tapscript,
+            .Some(leaf_hash),
+            annex,
+            mut cache,
+        )?
+        if stack.len() != 1u64 { fail ScriptError.CleanStack }
+        if !cast_to_bool(stack[0u64].view_of()) { fail ScriptError.EvalFalse }
+    }
+}
+
+/// Top-level Bitcoin input script verification (Legacy, P2SH, SegWit v0, Taproot v1)
+/// using a caller-owned `PrecomputedTxData` cache shared across all inputs of `tx`.
+pub fn verify_script_cached(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+    mut cache: PrecomputedTxData,
+) needs { Sigs } fails { ScriptError } {
+    let inp = tx.inputs[input_idx]
+    let script_sig = inp.script_sig.view_of()
+    let script_pubkey = spent_coins[input_idx].script_pubkey.view_of()
+    let witness = inp.witness.view_of()
+
+    // 1. Evaluate scriptSig
+    let stack = Vec.new<Vec<u8>>()
+    eval_script_cached(mut stack, script_sig, tx, input_idx, spent_coins, flags, SigVersion.Base, .None, .None, mut cache)?
+    let stack_copy = if flags.p2sh { stack.clone() } else { Vec.new<Vec<u8>>() }
+
+    // 2. Evaluate scriptPubKey
+    eval_script_cached(mut stack, script_pubkey, tx, input_idx, spent_coins, flags, SigVersion.Base, .None, .None, mut cache)?
+    if stack.is_empty() || !cast_to_bool(stack[stack.len() - 1u64].view_of()) {
+        fail ScriptError.EvalFalse
+    }
+
+    let had_witness = false
+
+    // 3. Native witness program
+    if flags.witness {
+        if witness_program(script_pubkey) is .Some((ver, prog)) {
+            had_witness = true
+            if script_sig.len != 0u64 { fail ScriptError.WitnessMalleated }
+            if ver == 0u8 {
+                verify_witness_v0(prog.view_of(), witness, tx, input_idx, spent_coins, flags, mut cache)?
+            } else if ver == 1u8 && flags.taproot {
+                verify_taproot_v1(prog.view_of(), witness, tx, input_idx, spent_coins, flags, mut cache)?
+            }
+        }
+    }
+
+    // 4. P2SH (and P2SH-wrapped SegWit)
+    if flags.p2sh && is_p2sh(script_pubkey) {
+        if !is_push_only(script_sig) { fail ScriptError.SigPushOnly }
+        stack = move stack_copy
+        let redeem = pop_stack(mut stack)?
+        if flags.witness && (witness_program(redeem.view_of()) is .Some((ver, prog))) {
+            had_witness = true
+            if !stack.is_empty() { fail ScriptError.WitnessMalleatedP2sh }
+            if ver == 0u8 {
+                verify_witness_v0(prog.view_of(), witness, tx, input_idx, spent_coins, flags, mut cache)?
+            }
+        } else {
+            eval_script_cached(mut stack, redeem.view_of(), tx, input_idx, spent_coins, flags, SigVersion.Base, .None, .None, mut cache)?
+            if stack.is_empty() || !cast_to_bool(stack[stack.len() - 1u64].view_of()) {
+                fail ScriptError.EvalFalse
+            }
+        }
+    }
+
+    if flags.witness && !had_witness && witness.len != 0u64 {
+        fail ScriptError.WitnessUnexpected
+    }
+}
+
+/// Top-level Bitcoin input script verification (Legacy, P2SH, SegWit v0, Taproot v1).
+pub fn verify_script(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+) needs { Sigs } fails { ScriptError } {
+    let cache = PrecomputedTxData.empty()
+    verify_script_cached(tx, input_idx, spent_coins, flags, mut cache)?
+}

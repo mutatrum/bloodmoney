@@ -1,0 +1,71 @@
+bloodmoney chain=mainnet genesis=000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+Resolved 64 DNS seed peer(s) for mainnet.
+Resuming IBD from height=387997 (00000000000000000d52042695abbb8e20f655b62638b12937f000734e6a8219) via 65 candidate peers (max_peers=8) (verify_scripts=true, max_blocks=0)...
+[ibd] height=388000 blocks=3 txs=2092 (5 blk/s, 3924 tx/s) peers=4 hot=27363 cold_segs=3 cold_live=32721035 elapsed=533ms
+[ibd] height=389000 blocks=1003 txs=1268385 (3 blk/s, 4977 tx/s) peers=4 hot=101559 cold_segs=1 cold_live=32858049 elapsed=254839ms
+[ibd] height=390000 blocks=2003 txs=2668697 (4 blk/s, 5385 tx/s) peers=4 hot=313330 cold_segs=2 cold_live=33163040 elapsed=495500ms
+[ibd] height=391000 blocks=3003 txs=3714372 (4 blk/s, 5089 tx/s) peers=4 hot=381132 cold_segs=2 cold_live=33336524 elapsed=729807ms
+[ibd] height=392000 blocks=4003 txs=4773767 (4 blk/s, 5071 tx/s) peers=4 hot=158597 cold_segs=3 cold_live=33510041 elapsed=941258ms
+[ibd] height=393000 blocks=5003 txs=5872127 (4 blk/s, 5122 tx/s) peers=4 hot=382854 cold_segs=3 cold_live=33632768 elapsed=1146269ms
+[ibd] height=394000 blocks=6003 txs=7207011 (4 blk/s, 5211 tx/s) peers=4 hot=242768 cold_segs=3 cold_live=33864709 elapsed=1382830ms
+[ibd] height=395000 blocks=7003 txs=8494108 (4 blk/s, 5201 tx/s) peers=4 hot=252938 cold_segs=3 cold_live=33945594 elapsed=1633007ms
+[ibd] height=396000 blocks=8003 txs=9806854 (4 blk/s, 5229 tx/s) peers=4 hot=379511 cold_segs=2 cold_live=34065614 elapsed=1875341ms
+[ibd] height=397000 blocks=9003 txs=11025286 (4 blk/s, 5160 tx/s) peers=4 hot=381075 cold_segs=2 cold_live=33861699 elapsed=2136387ms
+[ibd] height=398000 blocks=10003 txs=12308953 (4 blk/s, 5153 tx/s) peers=4 hot=318325 cold_segs=2 cold_live=34243130 elapsed=2388572ms
+[ibd] height=399000 blocks=11003 txs=13622414 (4 blk/s, 5166 tx/s) peers=4 hot=217100 cold_segs=2 cold_live=34481870 elapsed=2636589ms
+[ibd] height=400000 blocks=12003 txs=15237156 (3 blk/s, 5015 tx/s) peers=4 hot=337752 cold_segs=3 cold_live=34875831 elapsed=3038217ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=400696)...
+[ibd] replenishing peers (consecutive_retry=0/50 at height=400960)...
+[ibd] height=401000 blocks=40 txs=70216 (1 blk/s, 1942 tx/s) peers=7 hot=231095 cold_segs=3 cold_live=35120130 elapsed=36147ms
+[ibd] height=402000 blocks=1040 txs=1356946 (2 blk/s, 3155 tx/s) peers=6 hot=132571 cold_segs=2 cold_live=35007560 elapsed=430062ms
+[ibd] height=403000 blocks=2040 txs=2598586 (2 blk/s, 3798 tx/s) peers=6 hot=373722 cold_segs=3 cold_live=35086329 elapsed=684051ms
+[ibd] height=404000 blocks=3040 txs=3964037 (2 blk/s, 3582 tx/s) peers=4 hot=380368 cold_segs=3 cold_live=35417195 elapsed=1106582ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=404003)...
+[ibd] height=405000 blocks=997 txs=1189648 (2 blk/s, 3269 tx/s) peers=4 hot=298339 cold_segs=2 cold_live=35262442 elapsed=363825ms
+[ibd] height=406000 blocks=1997 txs=2555000 (2 blk/s, 3799 tx/s) peers=4 hot=247207 cold_segs=3 cold_live=35183104 elapsed=672436ms
+[ibd] height=407000 blocks=2997 txs=3961751 (3 blk/s, 4081 tx/s) peers=4 hot=47453 cold_segs=2 cold_live=35572352 elapsed=970558ms
+[ibd] height=408000 blocks=3997 txs=5362892 (3 blk/s, 4254 tx/s) peers=4 hot=183886 cold_segs=2 cold_live=35946913 elapsed=1260644ms
+[ibd] height=409000 blocks=4997 txs=6820440 (3 blk/s, 4338 tx/s) peers=4 hot=141437 cold_segs=3 cold_live=36374773 elapsed=1572195ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=409273)...
+[ibd] height=410000 blocks=727 txs=1079039 (2 blk/s, 3902 tx/s) peers=5 hot=92508 cold_segs=2 cold_live=36915343 elapsed=276525ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=410328)...
+[ibd] height=411000 blocks=672 txs=886862 (2 blk/s, 2832 tx/s) peers=5 hot=137577 cold_segs=3 cold_live=37291792 elapsed=313055ms
+[ibd] height=412000 blocks=1672 txs=2435469 (2 blk/s, 3375 tx/s) peers=4 hot=348272 cold_segs=2 cold_live=37706334 elapsed=721501ms
+[ibd] height=413000 blocks=2672 txs=3888199 (2 blk/s, 3031 tx/s) peers=3 hot=199579 cold_segs=3 cold_live=38051387 elapsed=1282700ms
+[ibd] height=414000 blocks=3672 txs=5407559 (2 blk/s, 3291 tx/s) peers=3 hot=395091 cold_segs=3 cold_live=38213344 elapsed=1642694ms
+[ibd] height=415000 blocks=4672 txs=6925434 (2 blk/s, 3431 tx/s) peers=3 hot=99595 cold_segs=2 cold_live=38613530 elapsed=2018069ms
+[ibd] height=416000 blocks=5672 txs=8424189 (2 blk/s, 3598 tx/s) peers=3 hot=329693 cold_segs=3 cold_live=39064544 elapsed=2341089ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=416023)...
+[ibd] replenishing peers (consecutive_retry=0/50 at height=416976)...
+[ibd] height=417000 blocks=24 txs=24807 (3 blk/s, 3201 tx/s) peers=8 hot=95296 cold_segs=3 cold_live=39236971 elapsed=7749ms
+[ibd] height=418000 blocks=1024 txs=1608215 (2 blk/s, 3912 tx/s) peers=3 hot=57384 cold_segs=2 cold_live=39560364 elapsed=411023ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=418649)...
+[ibd] replenishing peers (consecutive_retry=0/50 at height=418772)...
+[ibd] height=419000 blocks=228 txs=326007 (4 blk/s, 5966 tx/s) peers=5 hot=391254 cold_segs=3 cold_live=39708725 elapsed=54642ms
+[ibd] height=420000 blocks=1228 txs=1731934 (3 blk/s, 5461 tx/s) peers=5 hot=383284 cold_segs=2 cold_live=39980264 elapsed=317124ms
+[ibd] height=421000 blocks=2228 txs=3161318 (3 blk/s, 5408 tx/s) peers=4 hot=209050 cold_segs=3 cold_live=40300371 elapsed=584475ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=421421)...
+[ibd] height=422000 blocks=579 txs=945761 (1 blk/s, 3052 tx/s) peers=3 hot=219975 cold_segs=3 cold_live=40415788 elapsed=309877ms
+[ibd] height=423000 blocks=1579 txs=2614435 (2 blk/s, 3427 tx/s) peers=3 hot=173831 cold_segs=3 cold_live=40750815 elapsed=762719ms
+[ibd] height=424000 blocks=2579 txs=4041114 (2 blk/s, 3484 tx/s) peers=3 hot=128919 cold_segs=2 cold_live=40722135 elapsed=1159689ms
+[ibd] height=425000 blocks=3579 txs=5575212 (2 blk/s, 3647 tx/s) peers=2 hot=283297 cold_segs=3 cold_live=40958477 elapsed=1528396ms
+[ibd] height=426000 blocks=4579 txs=7138731 (2 blk/s, 3900 tx/s) peers=2 hot=312227 cold_segs=2 cold_live=41138179 elapsed=1830432ms
+[ibd] height=427000 blocks=5579 txs=8646582 (2 blk/s, 3785 tx/s) peers=2 hot=331246 cold_segs=3 cold_live=41311541 elapsed=2284103ms
+[ibd] height=428000 blocks=6579 txs=10131840 (2 blk/s, 3801 tx/s) peers=2 hot=140938 cold_segs=2 cold_live=41507894 elapsed=2664885ms
+[ibd] height=429000 blocks=7579 txs=11616815 (2 blk/s, 3853 tx/s) peers=2 hot=104783 cold_segs=3 cold_live=41661072 elapsed=3014670ms
+[ibd] height=430000 blocks=8579 txs=12972953 (2 blk/s, 3874 tx/s) peers=2 hot=162758 cold_segs=3 cold_live=41642039 elapsed=3348023ms
+[ibd] height=431000 blocks=9579 txs=14451017 (2 blk/s, 3878 tx/s) peers=2 hot=330757 cold_segs=3 cold_live=41766925 elapsed=3725986ms
+[ibd] height=432000 blocks=10579 txs=15873731 (2 blk/s, 3858 tx/s) peers=2 hot=69360 cold_segs=2 cold_live=41834773 elapsed=4114196ms
+[ibd] height=433000 blocks=11579 txs=17465666 (2 blk/s, 3929 tx/s) peers=2 hot=194690 cold_segs=3 cold_live=41949766 elapsed=4444210ms
+[ibd] height=434000 blocks=12579 txs=19131958 (2 blk/s, 3979 tx/s) peers=2 hot=74720 cold_segs=3 cold_live=42202194 elapsed=4807419ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=434687)...
+[ibd] height=435000 blocks=313 txs=530475 (2 blk/s, 4115 tx/s) peers=6 hot=92345 cold_segs=2 cold_live=42323809 elapsed=128886ms
+[ibd] height=436000 blocks=1313 txs=2150157 (2 blk/s, 4210 tx/s) peers=6 hot=130182 cold_segs=3 cold_live=41917470 elapsed=510645ms
+[ibd] height=437000 blocks=2313 txs=3799391 (2 blk/s, 4289 tx/s) peers=6 hot=324046 cold_segs=3 cold_live=41793413 elapsed=885718ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=437623)...
+[ibd] replenishing peers (consecutive_retry=0/50 at height=437933)...
+[ibd] height=438000 blocks=67 txs=138615 (3 blk/s, 6870 tx/s) peers=5 hot=327424 cold_segs=3 cold_live=42024856 elapsed=20176ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=438118)...
+[ibd] height=439000 blocks=882 txs=1365300 (2 blk/s, 3334 tx/s) peers=3 hot=293632 cold_segs=2 cold_live=42158558 elapsed=409486ms
+[ibd] height=440000 blocks=1882 txs=3192442 (1 blk/s, 3330 tx/s) peers=2 hot=16566 cold_segs=2 cold_live=42619652 elapsed=958624ms
+[ibd] replenishing peers (consecutive_retry=0/50 at height=440957)...

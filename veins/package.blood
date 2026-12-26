@@ -1,0 +1,13 @@
+/// Bitcoin P2P v1 framing, message codecs, header sync, and IBD block downloader.
+Package {
+    name: "veins"
+    caps: [.Net, .Clock, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "bloodline", caps: [.Fs] }
+        Dep { name: "bloodtest", allow_ffi: true }
+        Dep { name: "written", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "badblood", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

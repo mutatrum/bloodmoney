@@ -1,0 +1,429 @@
+/// Bitcoin signature hash (sighash) computation:
+/// - Legacy (including `OP_CODESEPARATOR` stripping and the `SIGHASH_SINGLE` bug)
+/// - BIP143 SegWit v0
+/// - BIP341 / BIP342 Taproot (key-path and script-path)
+namespace btc.bloodtest;
+
+pub const SIGHASH_DEFAULT: u8 = 0x00u8
+pub const SIGHASH_ALL: u8 = 0x01u8
+pub const SIGHASH_NONE: u8 = 0x02u8
+pub const SIGHASH_SINGLE: u8 = 0x03u8
+pub const SIGHASH_ANYONECANPAY: u8 = 0x80u8
+
+priv const OP_CODESEPARATOR: u8 = 0xabu8
+
+/// Strips all `OP_CODESEPARATOR` (0xab) opcodes from a script while properly skipping
+/// over pushdata payloads (matching Bitcoin Core's `CScript::FindAndDelete` for sighash).
+pub fn strip_codeseparators(script: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(script.len)
+    let i = 0u64
+    while i < script.len {
+        let op = script[i]
+        if op == OP_CODESEPARATOR {
+            i = i + 1u64
+            continue
+        }
+        let step = if op >= 1u8 && op <= 0x4bu8 {
+            1u64 + op.to_u64()
+        } else if op == 0x4cu8 && i + 1u64 < script.len {
+            2u64 + script[i + 1u64].to_u64()
+        } else if op == 0x4du8 && i + 2u64 < script.len {
+            let n = script[i + 1u64].to_u64() | (script[i + 2u64].to_u64() << 8u64)
+            3u64 + n
+        } else if op == 0x4eu8 && i + 4u64 < script.len {
+            let n = script[i + 1u64].to_u64()
+                | (script[i + 2u64].to_u64() << 8u64)
+                | (script[i + 3u64].to_u64() << 16u64)
+                | (script[i + 4u64].to_u64() << 24u64)
+            5u64 + n
+        } else {
+            1u64
+        }
+        let end = if i + step > script.len { script.len } else { i + step }
+        for k in i..end {
+            out.push(script[k])
+        }
+        i = end
+    }
+    out
+}
+
+/// Removes all exact occurrences of `needle` at opcode boundaries in `script`
+/// (Bitcoin Core's `FindAndDelete` for legacy `OP_CHECKSIG`/`OP_CHECKMULTISIG`).
+pub fn find_and_delete(script: [u8], needle: [u8]) -> Vec<u8> {
+    if needle.len == 0u64 { return script.to_vec() }
+    let out = Vec.with_capacity<u8>(script.len)
+    let i = 0u64
+    while i < script.len {
+        if i + needle.len <= script.len {
+            let matched = for k in 0u64..needle.len {
+                if script[i + k] != needle[k] { break false }
+            } else {
+                true
+            }
+            if matched {
+                i = i + needle.len
+                continue
+            }
+        }
+        let op = script[i]
+        let step = if op >= 1u8 && op <= 0x4bu8 {
+            1u64 + op.to_u64()
+        } else if op == 0x4cu8 && i + 1u64 < script.len {
+            2u64 + script[i + 1u64].to_u64()
+        } else if op == 0x4du8 && i + 2u64 < script.len {
+            let n = script[i + 1u64].to_u64() | (script[i + 2u64].to_u64() << 8u64)
+            3u64 + n
+        } else if op == 0x4eu8 && i + 4u64 < script.len {
+            let n = script[i + 1u64].to_u64()
+                | (script[i + 2u64].to_u64() << 8u64)
+                | (script[i + 3u64].to_u64() << 16u64)
+                | (script[i + 4u64].to_u64() << 24u64)
+            5u64 + n
+        } else {
+            1u64
+        }
+        let end = if i + step > script.len { script.len } else { i + step }
+        for k in i..end {
+            out.push(script[k])
+        }
+        i = end
+    }
+    out
+}
+
+/// Legacy Bitcoin sighash (pre-SegWit). Accepts full 32-bit `hash_type` to match
+/// Bitcoin Core's `sighash.json` vectors.
+pub fn sighash_legacy(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    script_code: [u8],
+    hash_type: i32,
+) -> [u8; 32] {
+    let ht_u32 = hash_type.to_u32()
+    let base_type = (ht_u32 & 0x1fu32).to_u8()
+    let anyone_can_pay = (ht_u32 & 0x80u32) != 0u32
+
+    // Historic SIGHASH_SINGLE bug: if input_idx >= outputs.len, return uint256(1).
+    if base_type == SIGHASH_SINGLE && input_idx >= tx.outputs.len() {
+        let one: [u8; 32] = [0u8; 32]
+        one[0u64] = 1u8
+        return one
+    }
+
+    let cleaned_script = strip_codeseparators(script_code)
+    let out = std.bytes.Bytes.new()
+    btc.wire.write_i32_le(mut out, tx.version)
+
+    // Inputs
+    if anyone_can_pay {
+        btc.wire.write_compact_size(mut out, 1u64)
+        let inp = tx.inputs[input_idx]
+        btc.wire.write_hash32(mut out, inp.prevout.txid)
+        out.push_u32_le(inp.prevout.vout)
+        btc.wire.write_var_bytes(mut out, cleaned_script.view_of())
+        out.push_u32_le(inp.sequence)
+    } else {
+        btc.wire.write_compact_size(mut out, tx.inputs.len())
+        for i in 0u64..tx.inputs.len() {
+            let inp = tx.inputs[i]
+            btc.wire.write_hash32(mut out, inp.prevout.txid)
+            out.push_u32_le(inp.prevout.vout)
+            if i == input_idx {
+                btc.wire.write_var_bytes(mut out, cleaned_script.view_of())
+            } else {
+                btc.wire.write_compact_size(mut out, 0u64)
+            }
+            if i != input_idx && (base_type == SIGHASH_NONE || base_type == SIGHASH_SINGLE) {
+                out.push_u32_le(0u32)
+            } else {
+                out.push_u32_le(inp.sequence)
+            }
+        }
+    }
+
+    // Outputs
+    if base_type == SIGHASH_NONE {
+        btc.wire.write_compact_size(mut out, 0u64)
+    } else if base_type == SIGHASH_SINGLE {
+        btc.wire.write_compact_size(mut out, input_idx + 1u64)
+        for i in 0u64..input_idx {
+            btc.wire.write_i64_le(mut out, -1i64)
+            btc.wire.write_compact_size(mut out, 0u64)
+        }
+        let outp = tx.outputs[input_idx]
+        btc.wire.write_i64_le(mut out, outp.value)
+        btc.wire.write_var_bytes(mut out, outp.script_pubkey.view_of())
+    } else {
+        btc.wire.write_compact_size(mut out, tx.outputs.len())
+        for outp in tx.outputs {
+            btc.wire.write_i64_le(mut out, outp.value)
+            btc.wire.write_var_bytes(mut out, outp.script_pubkey.view_of())
+        }
+    }
+
+    out.push_u32_le(tx.lock_time)
+    out.push_u32_le(ht_u32)
+    btc.wire.sha256d(out.view_of())
+}
+
+/// Lazily populated per-transaction BIP143 (SegWit v0) and BIP341 (Taproot) sighash cache.
+/// Eliminates O(N^2) redundant SHA256/SHA256d hashing on multi-input SegWit and Taproot txs.
+pub struct PrecomputedTxData {
+    pub bip143_ready: bool,
+    pub hash_prevouts: [u8; 32],
+    pub hash_sequence: [u8; 32],
+    pub hash_outputs: [u8; 32],
+    pub bip341_ready: bool,
+    pub sha_prevouts: [u8; 32],
+    pub sha_amounts: [u8; 32],
+    pub sha_scriptpubkeys: [u8; 32],
+    pub sha_sequences: [u8; 32],
+    pub sha_outputs: [u8; 32],
+}
+
+pub fn PrecomputedTxData.empty() -> PrecomputedTxData {
+    PrecomputedTxData {
+        bip143_ready: false,
+        hash_prevouts: [0u8; 32],
+        hash_sequence: [0u8; 32],
+        hash_outputs: [0u8; 32],
+        bip341_ready: false,
+        sha_prevouts: [0u8; 32],
+        sha_amounts: [0u8; 32],
+        sha_scriptpubkeys: [0u8; 32],
+        sha_sequences: [0u8; 32],
+        sha_outputs: [0u8; 32],
+    }
+}
+
+priv fn PrecomputedTxData.ensure_bip143(mut c: PrecomputedTxData, tx: btc.wire.Tx) {
+    if c.bip143_ready { return }
+    let b_prev = std.bytes.Bytes.with_capacity(tx.inputs.len() * 36u64)
+    let b_seq = std.bytes.Bytes.with_capacity(tx.inputs.len() * 4u64)
+    for inp in tx.inputs {
+        btc.wire.write_hash32(mut b_prev, inp.prevout.txid)
+        b_prev.push_u32_le(inp.prevout.vout)
+        b_seq.push_u32_le(inp.sequence)
+    }
+    let b_out = std.bytes.Bytes.new()
+    for outp in tx.outputs {
+        btc.wire.write_i64_le(mut b_out, outp.value)
+        btc.wire.write_var_bytes(mut b_out, outp.script_pubkey.view_of())
+    }
+    c.hash_prevouts = btc.wire.sha256d(b_prev.view_of())
+    c.hash_sequence = btc.wire.sha256d(b_seq.view_of())
+    c.hash_outputs = btc.wire.sha256d(b_out.view_of())
+    c.bip143_ready = true
+}
+
+priv fn PrecomputedTxData.ensure_bip341(
+    mut c: PrecomputedTxData,
+    tx: btc.wire.Tx,
+    spent_coins: [SpentCoin],
+) {
+    if c.bip341_ready { return }
+    let b_prev = std.bytes.Bytes.with_capacity(tx.inputs.len() * 36u64)
+    let b_seq = std.bytes.Bytes.with_capacity(tx.inputs.len() * 4u64)
+    for inp in tx.inputs {
+        btc.wire.write_hash32(mut b_prev, inp.prevout.txid)
+        b_prev.push_u32_le(inp.prevout.vout)
+        b_seq.push_u32_le(inp.sequence)
+    }
+    let b_amt = std.bytes.Bytes.with_capacity(spent_coins.len * 8u64)
+    let b_spk = std.bytes.Bytes.new()
+    for coin in spent_coins {
+        btc.wire.write_i64_le(mut b_amt, coin.value)
+        btc.wire.write_var_bytes(mut b_spk, coin.script_pubkey.view_of())
+    }
+    let b_out = std.bytes.Bytes.new()
+    for outp in tx.outputs {
+        btc.wire.write_i64_le(mut b_out, outp.value)
+        btc.wire.write_var_bytes(mut b_out, outp.script_pubkey.view_of())
+    }
+    c.sha_prevouts = std.crypto.sha256(b_prev.view_of())
+    c.sha_amounts = std.crypto.sha256(b_amt.view_of())
+    c.sha_scriptpubkeys = std.crypto.sha256(b_spk.view_of())
+    c.sha_sequences = std.crypto.sha256(b_seq.view_of())
+    c.sha_outputs = std.crypto.sha256(b_out.view_of())
+    c.bip341_ready = true
+}
+
+/// BIP143 SegWit v0 signature hash using a lazily populated per-tx cache.
+pub fn sighash_segwit_v0_cached(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    script_code: [u8],
+    amount: i64,
+    hash_type: u32,
+    mut cache: PrecomputedTxData,
+) -> [u8; 32] {
+    let base_type = (hash_type & 0x1fu32).to_u8()
+    let anyone_can_pay = (hash_type & 0x80u32) != 0u32
+    let need_prevouts = !anyone_can_pay
+    let need_seq = !anyone_can_pay && base_type != SIGHASH_SINGLE && base_type != SIGHASH_NONE
+    let need_all_out = base_type != SIGHASH_SINGLE && base_type != SIGHASH_NONE
+    if need_prevouts || need_seq || need_all_out {
+        cache.ensure_bip143(tx)
+    }
+
+    let hash_prevouts = if need_prevouts { cache.hash_prevouts } else { [0u8; 32] }
+    let hash_sequence = if need_seq { cache.hash_sequence } else { [0u8; 32] }
+    let hash_outputs = if need_all_out {
+        cache.hash_outputs
+    } else if base_type == SIGHASH_SINGLE && input_idx < tx.outputs.len() {
+        let b = std.bytes.Bytes.new()
+        let outp = tx.outputs[input_idx]
+        btc.wire.write_i64_le(mut b, outp.value)
+        btc.wire.write_var_bytes(mut b, outp.script_pubkey.view_of())
+        btc.wire.sha256d(b.view_of())
+    } else {
+        [0u8; 32]
+    }
+
+    let inp = tx.inputs[input_idx]
+    let pre = std.bytes.Bytes.with_capacity(156u64 + script_code.len)
+    btc.wire.write_i32_le(mut pre, tx.version)
+    btc.wire.write_hash32(mut pre, hash_prevouts)
+    btc.wire.write_hash32(mut pre, hash_sequence)
+    btc.wire.write_hash32(mut pre, inp.prevout.txid)
+    pre.push_u32_le(inp.prevout.vout)
+    btc.wire.write_var_bytes(mut pre, script_code)
+    btc.wire.write_i64_le(mut pre, amount)
+    pre.push_u32_le(inp.sequence)
+    btc.wire.write_hash32(mut pre, hash_outputs)
+    pre.push_u32_le(tx.lock_time)
+    pre.push_u32_le(hash_type)
+    btc.wire.sha256d(pre.view_of())
+}
+
+/// BIP143 SegWit v0 signature hash.
+pub fn sighash_segwit_v0(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    script_code: [u8],
+    amount: i64,
+    hash_type: u32,
+) -> [u8; 32] {
+    let cache = PrecomputedTxData.empty()
+    sighash_segwit_v0_cached(tx, input_idx, script_code, amount, hash_type, mut cache)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SighashError {
+    InvalidHashType,
+    MissingSingleOutput,
+    MissingSpentCoins,
+}
+
+/// Optional BIP342 Tapscript extension for `sighash_taproot`.
+@derive(Copy, std.Eq, std.Show)
+pub struct TapscriptExt {
+    pub leaf_hash: [u8; 32],
+    pub key_version: u8,
+    pub codesep_pos: u32,
+}
+
+/// BIP341 / BIP342 Taproot signature hash (`TapSighash`, epoch 0) using a lazily populated cache.
+pub fn sighash_taproot_cached(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    hash_type: u8,
+    annex: Option<Vec<u8>>,
+    tapscript: Option<TapscriptExt>,
+    mut cache: PrecomputedTxData,
+) -> [u8; 32] fails { SighashError } {
+    if spent_coins.len != tx.inputs.len() { fail SighashError.MissingSpentCoins }
+
+    let output_type = if hash_type == SIGHASH_DEFAULT { SIGHASH_ALL } else { hash_type & 0x03u8 }
+    let input_type = hash_type & SIGHASH_ANYONECANPAY
+    if hash_type != SIGHASH_DEFAULT
+        && output_type != SIGHASH_ALL
+        && output_type != SIGHASH_NONE
+        && output_type != SIGHASH_SINGLE
+    {
+        fail SighashError.InvalidHashType
+    }
+    if (hash_type & 0x7cu8) != 0u8 {
+        fail SighashError.InvalidHashType
+    }
+
+    if input_type != SIGHASH_ANYONECANPAY || output_type == SIGHASH_ALL {
+        cache.ensure_bip341(tx, spent_coins)
+    }
+
+    let pre = std.bytes.Bytes.new()
+    // Epoch = 0x00
+    pre.push_byte(0x00u8)
+    // Control: hash_type
+    pre.push_byte(hash_type)
+    // Transaction data
+    btc.wire.write_i32_le(mut pre, tx.version)
+    pre.push_u32_le(tx.lock_time)
+
+    if input_type != SIGHASH_ANYONECANPAY {
+        btc.wire.write_hash32(mut pre, cache.sha_prevouts)
+        btc.wire.write_hash32(mut pre, cache.sha_amounts)
+        btc.wire.write_hash32(mut pre, cache.sha_scriptpubkeys)
+        btc.wire.write_hash32(mut pre, cache.sha_sequences)
+    }
+
+    if output_type == SIGHASH_ALL {
+        btc.wire.write_hash32(mut pre, cache.sha_outputs)
+    }
+
+    // spend_type = (ext_flag * 2) + annex_present
+    let ext_flag = if tapscript is .Some(_) { 1u8 } else { 0u8 }
+    let annex_present = if annex is .Some(_) { 1u8 } else { 0u8 }
+    pre.push_byte((ext_flag << 1u8) | annex_present)
+
+    // Input-specific data
+    if input_type == SIGHASH_ANYONECANPAY {
+        let inp = tx.inputs[input_idx]
+        let coin = spent_coins[input_idx]
+        btc.wire.write_hash32(mut pre, inp.prevout.txid)
+        pre.push_u32_le(inp.prevout.vout)
+        btc.wire.write_i64_le(mut pre, coin.value)
+        btc.wire.write_var_bytes(mut pre, coin.script_pubkey.view_of())
+        pre.push_u32_le(inp.sequence)
+    } else {
+        pre.push_u32_le(input_idx.to_u32())
+    }
+
+    if annex is .Some(ax) {
+        let b_ax = std.bytes.Bytes.new()
+        btc.wire.write_var_bytes(mut b_ax, ax.view_of())
+        btc.wire.write_hash32(mut pre, std.crypto.sha256(b_ax.view_of()))
+    }
+
+    if output_type == SIGHASH_SINGLE {
+        if input_idx >= tx.outputs.len() { fail SighashError.MissingSingleOutput }
+        let b_out = std.bytes.Bytes.new()
+        let outp = tx.outputs[input_idx]
+        btc.wire.write_i64_le(mut b_out, outp.value)
+        btc.wire.write_var_bytes(mut b_out, outp.script_pubkey.view_of())
+        btc.wire.write_hash32(mut pre, std.crypto.sha256(b_out.view_of()))
+    }
+
+    if tapscript is .Some(ext) {
+        btc.wire.write_hash32(mut pre, ext.leaf_hash)
+        pre.push_byte(ext.key_version)
+        pre.push_u32_le(ext.codesep_pos)
+    }
+
+    tagged_hash("TapSighash", pre.view_of())
+}
+
+/// BIP341 / BIP342 Taproot signature hash (`TapSighash`, epoch 0).
+pub fn sighash_taproot(
+    tx: btc.wire.Tx,
+    input_idx: u64,
+    spent_coins: [SpentCoin],
+    hash_type: u8,
+    annex: Option<Vec<u8>>,
+    tapscript: Option<TapscriptExt>,
+) -> [u8; 32] fails { SighashError } {
+    let cache = PrecomputedTxData.empty()
+    sighash_taproot_cached(tx, input_idx, spent_coins, hash_type, annex, tapscript, mut cache)?
+}

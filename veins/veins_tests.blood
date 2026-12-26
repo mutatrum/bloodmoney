@@ -1,0 +1,129 @@
+namespace btc.veins;
+
+priv fn mine_regtest_chain(count: u32) -> Vec<btc.wire.Header> {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let out = Vec.with_capacity<btc.wire.Header>(count.to_u64())
+    let prev = params.genesis.block_hash()
+    let base_time = params.genesis.time + 10u32
+    for i in 0u32..count {
+        let mr = [0u8; 32]
+        mr[0u64] = (i & 0xffu32).to_u8()
+        let nonce = 0u32
+        let mined = loop {
+            let h = btc.wire.Header {
+                version: 0x2000_0000i32,
+                prev_block: prev,
+                merkle_root: mr,
+                time: base_time + i * 10u32,
+                bits: 0x207f_ffffu32,
+                nonce,
+            }
+            if btc.bloodline.check_proof_of_work(h.block_hash(), h.bits, params.pow_limit) {
+                break h
+            }
+            nonce = nonce + 1u32
+        }
+        prev = mined.block_hash()
+        out.push(move mined)
+    }
+    out
+}
+
+test "P2P v1 frame round-trip for version, ping, getheaders, and headers" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Signet)
+    let magic = params.magic
+
+    let ver = P2pMessage.Version(VersionPayload {
+        version: PROTOCOL_VERSION,
+        services: 1u64,
+        timestamp: 1_700_000_000i64,
+        nonce: 42u64,
+        user_agent: "/bloodmoney:0.1.0/",
+        start_height: 123_456i32,
+        relay: false,
+    })
+    let f1 = encode_frame(magic, ver)
+    let (d1, n1) = decode_frame(magic, f1.view_of())?
+    assert n1 == f1.len()
+    assert d1 == ver
+
+    let locs = Vec.new<[u8; 32]>()
+    locs.push(params.genesis.block_hash())
+    let gh = P2pMessage.GetHeaders(GetHeadersPayload {
+        version: PROTOCOL_VERSION.to_u32(),
+        locators: move locs,
+        stop_hash: [0u8; 32],
+    })
+    let f2 = encode_frame(magic, gh)
+    let (d2, n2) = decode_frame(magic, f2.view_of())?
+    assert n2 == f2.len()
+    assert d2 == gh
+
+    // Corrupt checksum => BadChecksum.
+    let bad = f2.clone()
+    let orig = bad.byte(20u64)
+    bad.set(20u64, orig ^ 0xffu8)
+    let bad_cs = try decode_frame(magic, bad.view_of())
+    assert bad_cs is .Err(P2pError.BadChecksum)
+
+    // Wrong network magic => BadMagic.
+    let main_magic = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Mainnet).magic
+    let bad_m = try decode_frame(main_magic, f2.view_of())
+    assert bad_m is .Err(P2pError.BadMagic)
+}
+
+test "deterministic end-to-end header sync over SimNet.pair and MemFs" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let mined = mine_regtest_chain(12u32)
+    let expected_tip = mined[11u64].block_hash()
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.MemFs } {
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        // Pre-queue the mock peer's responses on server_fd:
+        // 1. peer's version + verack + an interleaved ping + headers response.
+        send_msg(
+            server_fd,
+            magic,
+            P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 99u64,
+                user_agent: "/mock-core:28.0/",
+                start_height: 12i32,
+                relay: false,
+            }),
+        )?
+        send_msg(server_fd, magic, P2pMessage.Verack)?
+        send_msg(server_fd, magic, P2pMessage.Ping(0xdead_beefu64))?
+        send_msg(server_fd, magic, P2pMessage.Headers(mined))?
+
+        let chain = btc.bloodline.HeaderChain.new(params.clone())
+        let stats = sync_headers_on_fd(client_fd, mut chain, 4u64, 0u32)?
+        assert stats.rounds == 1u64
+        assert stats.headers_added == 12u64
+        assert stats.tip_height == 12u32
+        assert chain.tip_hash() == expected_tip
+
+        // Verify the client sent: version, verack, getheaders, and pong(0xdead_beef).
+        let sbuf = PeerBuf.new()
+        let m1 = recv_msg(server_fd, magic, mut sbuf)?
+        let m2 = recv_msg(server_fd, magic, mut sbuf)?
+        let m3 = recv_msg(server_fd, magic, mut sbuf)?
+        let m4 = recv_msg(server_fd, magic, mut sbuf)?
+        assert m1 is P2pMessage.Version(_)
+        assert m2 is P2pMessage.Verack
+        assert m3 is P2pMessage.GetHeaders(_)
+        assert m4 is P2pMessage.Pong(0xdead_beefu64)
+
+        // Persist synced headers to MemFs and verify reload.
+        chain.save_to_file("regtest_headers.bin")?
+        let reloaded = btc.bloodline.HeaderChain.load_from_file(params, "regtest_headers.bin")?
+        assert reloaded.tip_height() == 12u32
+        assert reloaded.tip_hash() == expected_tip
+    }
+}

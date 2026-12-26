@@ -1,0 +1,76 @@
+/// Swappable signature verification service (`btc.bloodtest.Sigs`).
+/// Allows pure consensus code to swap `Sigs.Secp` (real libsecp256k1),
+/// `Sigs.AssumeValid` (wrapping layer), or `Sigs.Fake` (unit tests) at compile time.
+namespace btc.bloodtest;
+
+pub shareable service Sigs {
+    fn verify_ecdsa(
+        sig_der: [u8],
+        msghash32: [u8; 32],
+        pubkey: [u8],
+        flags: EcdsaFlags,
+    ) -> bool;
+
+    fn verify_schnorr(
+        sig64: [u8; 64],
+        msg: [u8],
+        xonly_pk32: [u8; 32],
+    ) -> bool;
+
+    fn verify_taproot_tweak(
+        tweaked_pk32: [u8; 32],
+        tweaked_parity: i32,
+        internal_pk32: [u8; 32],
+        tweak32: [u8; 32],
+    ) -> bool;
+}
+
+/// Test-only layer that accepts all signatures without touching FFI.
+pub layer Sigs.Fake: Sigs {
+    fn verify_ecdsa(
+        _sig_der: [u8],
+        _msghash32: [u8; 32],
+        _pubkey: [u8],
+        _flags: EcdsaFlags,
+    ) -> bool {
+        true
+    }
+
+    fn verify_schnorr(_sig64: [u8; 64], _msg: [u8], _xonly_pk32: [u8; 32]) -> bool {
+        true
+    }
+
+    fn verify_taproot_tweak(
+        _tweaked_pk32: [u8; 32],
+        _tweaked_parity: i32,
+        _internal_pk32: [u8; 32],
+        _tweak32: [u8; 32],
+    ) -> bool {
+        true
+    }
+}
+
+/// Production lock-free shareable layer backed by a caller-owned `SecpContext.handle()`.
+pub layer Sigs.Secp(ctx_raw: u64): Sigs needs { SecpNative } {
+    fn verify_ecdsa(
+        sig_der: [u8],
+        msghash32: [u8; 32],
+        pubkey: [u8],
+        flags: EcdsaFlags,
+    ) -> bool {
+        verify_ecdsa_der_raw(ctx_raw, sig_der, msghash32, pubkey, flags)
+    }
+
+    fn verify_schnorr(sig64: [u8; 64], msg: [u8], xonly_pk32: [u8; 32]) -> bool {
+        verify_schnorr_raw(ctx_raw, sig64, msg, xonly_pk32)
+    }
+
+    fn verify_taproot_tweak(
+        tweaked_pk32: [u8; 32],
+        tweaked_parity: i32,
+        internal_pk32: [u8; 32],
+        tweak32: [u8; 32],
+    ) -> bool {
+        verify_taproot_tweak_raw(ctx_raw, tweaked_pk32, tweaked_parity, internal_pk32, tweak32)
+    }
+}

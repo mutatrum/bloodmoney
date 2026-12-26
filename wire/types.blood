@@ -1,0 +1,336 @@
+/// Bitcoin block header, transaction (legacy + BIP141 SegWit), and block codecs.
+namespace btc.wire;
+
+/// 80-byte Bitcoin block header.
+@derive(std.Eq, std.Show)
+pub struct Header {
+    pub version: i32,
+    pub prev_block: [u8; 32],
+    pub merkle_root: [u8; 32],
+    pub time: u32,
+    pub bits: u32,
+    pub nonce: u32,
+}
+
+pub fn Header.decode(buf: [u8], mut cur: Cursor) -> Header fails { WireError } {
+    if cur.remaining(buf) < 80u64 { fail WireError.UnexpectedEof }
+    let version = read_i32_le(buf, mut cur)?
+    let prev_block = read_hash32(buf, mut cur)?
+    let merkle_root = read_hash32(buf, mut cur)?
+    let time = read_u32_le(buf, mut cur)?
+    let bits = read_u32_le(buf, mut cur)?
+    let nonce = read_u32_le(buf, mut cur)?
+    Header { version, prev_block, merkle_root, time, bits, nonce }
+}
+
+pub fn Header.decode_exact(buf: [u8]) -> Header fails { WireError } {
+    let cur = Cursor.new()
+    let h = Header.decode(buf, mut cur)?
+    let rem = cur.remaining(buf)
+    if rem != 0u64 { fail WireError.TrailingBytes { remaining: rem } }
+    h
+}
+
+pub fn Header.encode(h: Header, mut out: std.bytes.Bytes) {
+    write_i32_le(mut out, h.version)
+    write_hash32(mut out, h.prev_block)
+    write_hash32(mut out, h.merkle_root)
+    out.push_u32_le(h.time)
+    out.push_u32_le(h.bits)
+    out.push_u32_le(h.nonce)
+}
+
+pub fn Header.to_bytes(h: Header) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    h.encode(mut out)
+    out
+}
+
+/// Computes `sha256d` of the 80-byte serialized header (internal byte order).
+pub fn Header.block_hash(h: Header) -> [u8; 32] {
+    let raw = h.to_bytes()
+    sha256d(raw.view_of())
+}
+
+/// Transaction input outpoint (`txid` + `vout`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct OutPoint {
+    pub txid: [u8; 32],
+    pub vout: u32,
+}
+
+pub const NULL_OUTPOINT_VOUT: u32 = 0xffff_ffffu32
+
+pub fn OutPoint.is_null(o: OutPoint) -> bool {
+    if o.vout != NULL_OUTPOINT_VOUT { return false }
+    for i in 0u64..32u64 {
+        if o.txid[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Transaction input (with optional BIP141 witness stack).
+@derive(std.Eq, std.Show)
+pub struct TxIn {
+    pub prevout: OutPoint,
+    pub script_sig: Vec<u8>,
+    pub sequence: u32,
+    pub witness: Vec<Vec<u8>>,
+}
+
+/// Transaction output.
+@derive(std.Eq, std.Show)
+pub struct TxOut {
+    pub value: i64,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Bitcoin transaction (legacy or BIP141 SegWit).
+@derive(std.Eq, std.Show)
+pub struct Tx {
+    pub version: i32,
+    pub inputs: Vec<TxIn>,
+    pub outputs: Vec<TxOut>,
+    pub lock_time: u32,
+}
+
+pub fn Tx.has_witness(tx: Tx) -> bool {
+    for inp in tx.inputs {
+        if !inp.witness.is_empty() { return true }
+    }
+    false
+}
+
+pub fn Tx.is_coinbase(tx: Tx) -> bool {
+    tx.inputs.len() == 1u64 && tx.inputs[0u64].prevout.is_null()
+}
+
+priv fn decode_txin(buf: [u8], mut cur: Cursor) -> TxIn fails { WireError } {
+    let txid = read_hash32(buf, mut cur)?
+    let vout = read_u32_le(buf, mut cur)?
+    let script_sig = read_var_bytes(buf, mut cur, MAX_BLOCK_SERIALIZED_SIZE)?
+    let sequence = read_u32_le(buf, mut cur)?
+    TxIn {
+        prevout: OutPoint { txid, vout },
+        script_sig,
+        sequence,
+        witness: Vec.new<Vec<u8>>(),
+    }
+}
+
+priv fn decode_txout(buf: [u8], mut cur: Cursor) -> TxOut fails { WireError } {
+    let value = read_i64_le(buf, mut cur)?
+    let script_pubkey = read_var_bytes(buf, mut cur, MAX_BLOCK_SERIALIZED_SIZE)?
+    TxOut { value, script_pubkey }
+}
+
+/// Decodes a Bitcoin transaction (legacy or BIP141 SegWit).
+///
+/// Enforces BIP141 strictness: if the `0x00` witness marker is present,
+/// `flag` must be `0x01` and at least one input must carry a non-empty witness stack.
+pub fn Tx.decode(buf: [u8], mut cur: Cursor) -> Tx fails { WireError } {
+    let version = read_i32_le(buf, mut cur)?
+    let first_count = read_compact_size(buf, mut cur)?
+
+    let is_segwit = false
+    let vin_count = first_count
+    if first_count == 0u64 {
+        let flag = read_u8(buf, mut cur)?
+        if flag != 1u8 {
+            fail WireError.InvalidWitnessFlag { flag }
+        }
+        is_segwit = true
+        vin_count = read_compact_size(buf, mut cur)?
+    }
+
+    if vin_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    // Each TxIn is at least 41 bytes (32 txid + 4 vout + 1 script len + 4 seq).
+    if cur.remaining(buf) / 41u64 < vin_count { fail WireError.UnexpectedEof }
+
+    let inputs = Vec.with_capacity<TxIn>(vin_count)
+    for _ in 0u64..vin_count {
+        inputs.push(decode_txin(buf, mut cur)?)
+    }
+
+    let vout_count = read_compact_size(buf, mut cur)?
+    if vout_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    // Each TxOut is at least 9 bytes (8 value + 1 script len).
+    if cur.remaining(buf) / 9u64 < vout_count { fail WireError.UnexpectedEof }
+
+    let outputs = Vec.with_capacity<TxOut>(vout_count)
+    for _ in 0u64..vout_count {
+        outputs.push(decode_txout(buf, mut cur)?)
+    }
+
+    if is_segwit {
+        let any_witness = false
+        for inp in mut inputs {
+            let stack_len = read_compact_size(buf, mut cur)?
+            if stack_len > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+            if cur.remaining(buf) < stack_len { fail WireError.UnexpectedEof }
+            if stack_len > 0u64 {
+                any_witness = true
+                let stack = Vec.with_capacity<Vec<u8>>(stack_len)
+                for _ in 0u64..stack_len {
+                    stack.push(read_var_bytes(buf, mut cur, MAX_BLOCK_SERIALIZED_SIZE)?)
+                }
+                inp.witness = move stack
+            }
+        }
+        if !any_witness {
+            fail WireError.EmptyWitnessPayload
+        }
+    }
+
+    let lock_time = read_u32_le(buf, mut cur)?
+    Tx { version, inputs, outputs, lock_time }
+}
+
+pub fn Tx.decode_exact(buf: [u8]) -> Tx fails { WireError } {
+    let cur = Cursor.new()
+    let tx = Tx.decode(buf, mut cur)?
+    let rem = cur.remaining(buf)
+    if rem != 0u64 { fail WireError.TrailingBytes { remaining: rem } }
+    tx
+}
+
+/// Encodes the transaction in legacy (non-witness) format, used for `txid` and base weight.
+pub fn Tx.encode_legacy(tx: Tx, mut out: std.bytes.Bytes) {
+    write_i32_le(mut out, tx.version)
+    write_compact_size(mut out, tx.inputs.len())
+    for inp in tx.inputs {
+        write_hash32(mut out, inp.prevout.txid)
+        out.push_u32_le(inp.prevout.vout)
+        write_var_bytes(mut out, inp.script_sig.view_of())
+        out.push_u32_le(inp.sequence)
+    }
+    write_compact_size(mut out, tx.outputs.len())
+    for outp in tx.outputs {
+        write_i64_le(mut out, outp.value)
+        write_var_bytes(mut out, outp.script_pubkey.view_of())
+    }
+    out.push_u32_le(tx.lock_time)
+}
+
+/// Encodes the transaction in canonical wire format (BIP141 witness format iff `has_witness()`).
+pub fn Tx.encode(tx: Tx, mut out: std.bytes.Bytes) {
+    let has_wit = tx.has_witness()
+    if !has_wit {
+        tx.encode_legacy(mut out)
+        return
+    }
+    write_i32_le(mut out, tx.version)
+    out.push_byte(0x00u8)
+    out.push_byte(0x01u8)
+    write_compact_size(mut out, tx.inputs.len())
+    for inp in tx.inputs {
+        write_hash32(mut out, inp.prevout.txid)
+        out.push_u32_le(inp.prevout.vout)
+        write_var_bytes(mut out, inp.script_sig.view_of())
+        out.push_u32_le(inp.sequence)
+    }
+    write_compact_size(mut out, tx.outputs.len())
+    for outp in tx.outputs {
+        write_i64_le(mut out, outp.value)
+        write_var_bytes(mut out, outp.script_pubkey.view_of())
+    }
+    for inp in tx.inputs {
+        write_compact_size(mut out, inp.witness.len())
+        for item in inp.witness {
+            write_var_bytes(mut out, item.view_of())
+        }
+    }
+    out.push_u32_le(tx.lock_time)
+}
+
+pub fn Tx.to_bytes(tx: Tx) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    tx.encode(mut out)
+    out
+}
+
+/// Transaction ID (`sha256d` of legacy non-witness serialization, internal byte order).
+pub fn Tx.txid(tx: Tx) -> [u8; 32] {
+    let out = std.bytes.Bytes.new()
+    tx.encode_legacy(mut out)
+    sha256d(out.view_of())
+}
+
+/// Witness transaction ID (`sha256d` of witness serialization; equals `txid` if no witness).
+/// Note: for BIP141 witness commitment trees, the coinbase slot uses `[0u8; 32]` instead.
+pub fn Tx.wtxid(tx: Tx) -> [u8; 32] {
+    let out = std.bytes.Bytes.new()
+    tx.encode(mut out)
+    sha256d(out.view_of())
+}
+
+/// BIP141 transaction weight: `base_size * 3 + total_size`.
+pub fn Tx.weight(tx: Tx) -> u64 {
+    let base = std.bytes.Bytes.new()
+    tx.encode_legacy(mut base)
+    if !tx.has_witness() {
+        return base.len() * 4u64
+    }
+    let full = std.bytes.Bytes.new()
+    tx.encode(mut full)
+    base.len() * 3u64 + full.len()
+}
+
+/// Virtual size (`ceil(weight / 4)`).
+pub fn Tx.vsize(tx: Tx) -> u64 {
+    (tx.weight() + 3u64) / 4u64
+}
+
+/// Full Bitcoin block (80-byte header + transaction list).
+@derive(std.Eq, std.Show)
+pub struct Block {
+    pub header: Header,
+    pub txs: Vec<Tx>,
+}
+
+pub fn Block.decode(buf: [u8], mut cur: Cursor) -> Block fails { WireError } {
+    let header = Header.decode(buf, mut cur)?
+    let tx_count = read_compact_size(buf, mut cur)?
+    if tx_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    // Minimal tx is at least 10 bytes (4 version + 1 vin + 1 vout + 4 locktime).
+    if cur.remaining(buf) / 10u64 < tx_count { fail WireError.UnexpectedEof }
+    let txs = Vec.with_capacity<Tx>(tx_count)
+    for _ in 0u64..tx_count {
+        txs.push(Tx.decode(buf, mut cur)?)
+    }
+    Block { header, txs }
+}
+
+pub fn Block.decode_exact(buf: [u8]) -> Block fails { WireError } {
+    let cur = Cursor.new()
+    let b = Block.decode(buf, mut cur)?
+    let rem = cur.remaining(buf)
+    if rem != 0u64 { fail WireError.TrailingBytes { remaining: rem } }
+    b
+}
+
+pub fn Block.encode(b: Block, mut out: std.bytes.Bytes) {
+    b.header.encode(mut out)
+    write_compact_size(mut out, b.txs.len())
+    for tx in b.txs {
+        tx.encode(mut out)
+    }
+}
+
+pub fn Block.to_bytes(b: Block) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    b.encode(mut out)
+    out
+}
+
+/// BIP141 block weight: `(header + tx_count + sum(base_tx_size)) * 3 + total_size`.
+pub fn Block.weight(b: Block) -> u64 {
+    let base = std.bytes.Bytes.new()
+    b.header.encode(mut base)
+    write_compact_size(mut base, b.txs.len())
+    for tx in b.txs {
+        tx.encode_legacy(mut base)
+    }
+    let full = b.to_bytes()
+    base.len() * 3u64 + full.len()
+}

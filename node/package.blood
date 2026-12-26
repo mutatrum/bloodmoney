@@ -1,0 +1,14 @@
+/// bloodmoney node CLI entry point.
+Package {
+    name: "node"
+    entry: "btc.node.main"
+    caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Env]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "bloodline", caps: [.Fs] }
+        Dep { name: "bloodtest", allow_ffi: true }
+        Dep { name: "written", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "badblood", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "veins", caps: [.Net, .Clock, .Fs, .Stdio, .Scheduler], allow_ffi: true }
+    ]
+}

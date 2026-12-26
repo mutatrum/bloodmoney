@@ -1,0 +1,10 @@
+/// Block connect/disconnect, rolling undo log, fork reorgs, parallel script verification, and chain events.
+Package {
+    name: "badblood"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "bloodtest", allow_ffi: true }
+        Dep { name: "written", caps: [.Fs, .Scheduler], allow_ffi: true }
+    ]
+}

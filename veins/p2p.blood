@@ -1,0 +1,367 @@
+/// Bitcoin P2P v1 message framing and codecs (`version`, `verack`, `ping`, `pong`,
+/// `getheaders`, `headers`, `sendheaders`).
+namespace btc.veins;
+
+pub const PROTOCOL_VERSION: i32 = 70016i32
+pub const HEADER_ENVELOPE_LEN: u64 = 24u64
+pub const MAX_P2P_PAYLOAD_LEN: u64 = 4_000_000u64
+pub const MAX_HEADERS_PER_MSG: u64 = 2000u64
+pub const MSG_BLOCK: u32 = 2u32
+pub const MSG_WITNESS_BLOCK: u32 = 0x4000_0002u32
+
+@derive(Copy, std.Eq, std.Show)
+pub struct InvVector {
+    pub kind: u32,
+    pub hash: [u8; 32],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum P2pError {
+    BadMagic,
+    BadChecksum,
+    PayloadTooLarge { len: u64 },
+    UnexpectedEof,
+    ProtocolViolation,
+    MalformedPayload,
+}
+
+@derive(std.Eq, std.Show)
+pub struct VersionPayload {
+    pub version: i32,
+    pub services: u64,
+    pub timestamp: i64,
+    pub nonce: u64,
+    pub user_agent: str,
+    pub start_height: i32,
+    pub relay: bool,
+}
+
+@derive(std.Eq)
+pub struct GetHeadersPayload {
+    pub version: u32,
+    pub locators: Vec<[u8; 32]>,
+    pub stop_hash: [u8; 32],
+}
+
+@derive(std.Eq)
+pub enum P2pMessage {
+    Version(VersionPayload),
+    Verack,
+    Ping(u64),
+    Pong(u64),
+    SendHeaders,
+    GetHeaders(GetHeadersPayload),
+    Headers(Vec<btc.wire.Header>),
+    GetData(Vec<InvVector>),
+    NotFound(Vec<InvVector>),
+    Block(btc.wire.Block),
+    Unknown { command: str, payload: Vec<u8> },
+}
+
+/// First 4 bytes of `sha256d(payload)`.
+pub fn payload_checksum(payload: [u8]) -> [u8; 4] {
+    let h = btc.wire.sha256d(payload)
+    [h[0u64], h[1u64], h[2u64], h[3u64]]
+}
+
+priv fn command_name(msg: P2pMessage) -> str {
+    match msg {
+        P2pMessage.Version(_) => "version",
+        P2pMessage.Verack => "verack",
+        P2pMessage.Ping(_) => "ping",
+        P2pMessage.Pong(_) => "pong",
+        P2pMessage.SendHeaders => "sendheaders",
+        P2pMessage.GetHeaders(_) => "getheaders",
+        P2pMessage.Headers(_) => "headers",
+        P2pMessage.GetData(_) => "getdata",
+        P2pMessage.NotFound(_) => "notfound",
+        P2pMessage.Block(_) => "block",
+        P2pMessage.Unknown { command, .. } => command.clone(),
+    }
+}
+
+priv fn write_net_addr_blank(mut out: std.bytes.Bytes) {
+    // 26 bytes: services(8) + ipv6(16) + port(2)
+    for _ in 0u64..26u64 {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn encode_payload(msg: P2pMessage, mut out: std.bytes.Bytes) {
+    match msg {
+        P2pMessage.Version(v) => {
+            btc.wire.write_i32_le(mut out, v.version)
+            out.push_u64_le(v.services)
+            btc.wire.write_i64_le(mut out, v.timestamp)
+            write_net_addr_blank(mut out)
+            write_net_addr_blank(mut out)
+            out.push_u64_le(v.nonce)
+            let ua_bytes: [u8] = v.user_agent
+            btc.wire.write_var_bytes(mut out, ua_bytes)
+            btc.wire.write_i32_le(mut out, v.start_height)
+            out.push_byte(if v.relay { 1u8 } else { 0u8 })
+        },
+        P2pMessage.Verack => {},
+        P2pMessage.SendHeaders => {},
+        P2pMessage.Ping(nonce) => {
+            out.push_u64_le(nonce)
+        },
+        P2pMessage.Pong(nonce) => {
+            out.push_u64_le(nonce)
+        },
+        P2pMessage.GetHeaders(gh) => {
+            out.push_u32_le(gh.version)
+            btc.wire.write_compact_size(mut out, gh.locators.len())
+            for h in gh.locators {
+                btc.wire.write_hash32(mut out, h)
+            }
+            btc.wire.write_hash32(mut out, gh.stop_hash)
+        },
+        P2pMessage.Headers(hs) => {
+            btc.wire.write_compact_size(mut out, hs.len())
+            for h in hs {
+                h.encode(mut out)
+                out.push_byte(0u8) // tx_count = 0 in P2P headers messages
+            }
+        },
+        P2pMessage.GetData(invs) | P2pMessage.NotFound(invs) => {
+            btc.wire.write_compact_size(mut out, invs.len())
+            for inv in invs {
+                out.push_u32_le(inv.kind)
+                btc.wire.write_hash32(mut out, inv.hash)
+            }
+        },
+        P2pMessage.Block(blk) => {
+            blk.encode(mut out)
+        },
+        P2pMessage.Unknown { payload, .. } => {
+            out.push_bytes(payload.view_of())
+        },
+    }
+}
+
+/// Encodes a full P2P v1 framed message (24-byte header + payload).
+pub fn encode_frame(magic: [u8; 4], msg: P2pMessage) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    encode_payload(msg, mut payload)
+
+    let out = std.bytes.Bytes.with_capacity(HEADER_ENVELOPE_LEN + payload.len())
+    let m: [u8] = magic
+    out.push_bytes(m)
+
+    let cmd = command_name(msg)
+    let cmd_bytes: [u8] = cmd
+    let n = if cmd_bytes.len > 12u64 { 12u64 } else { cmd_bytes.len }
+    out.push_bytes(cmd_bytes[0u64..n])
+    for _ in n..12u64 {
+        out.push_byte(0u8)
+    }
+
+    out.push_u32_le(payload.len().to_u32())
+    let csum = payload_checksum(payload.view_of())
+    let cs: [u8] = csum
+    out.push_bytes(cs)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+priv fn decode_command(raw12: [u8]) -> str {
+    let end = 0u64
+    while end < 12u64 && raw12[end] != 0u8 {
+        end = end + 1u64
+    }
+    let b = std.bytes.Bytes.with_capacity(end)
+    b.push_bytes(raw12[0u64..end])
+    b.into_str_lossy()
+}
+
+priv fn decode_version_payload(buf: [u8]) -> VersionPayload fails { P2pError } {
+    let cur = btc.wire.Cursor.new()
+    let res = try {
+        let version = btc.wire.read_i32_le(buf, mut cur)?
+        let services = btc.wire.read_u64_le(buf, mut cur)?
+        let timestamp = btc.wire.read_i64_le(buf, mut cur)?
+        // Skip addr_recv (26 bytes) + addr_from (26 bytes)
+        if cur.remaining(buf) < 52u64 { fail btc.wire.WireError.UnexpectedEof }
+        cur.offset = cur.offset + 52u64
+        let nonce = btc.wire.read_u64_le(buf, mut cur)?
+        let ua_vec = btc.wire.read_var_bytes(buf, mut cur, 1024u64)?
+        let ua_bytes = std.bytes.Bytes.from_vec(move ua_vec)
+        let user_agent = ua_bytes.into_str_lossy()
+        let start_height = btc.wire.read_i32_le(buf, mut cur)?
+        let relay = if cur.remaining(buf) >= 1u64 {
+            btc.wire.read_u8(buf, mut cur)? != 0u8
+        } else {
+            true
+        }
+        VersionPayload { version, services, timestamp, nonce, user_agent, start_height, relay }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+priv fn decode_getheaders_payload(buf: [u8]) -> GetHeadersPayload fails { P2pError } {
+    let cur = btc.wire.Cursor.new()
+    let res = try {
+        let version = btc.wire.read_u32_le(buf, mut cur)?
+        let count = btc.wire.read_compact_size(buf, mut cur)?
+        if count > 1024u64 { fail btc.wire.WireError.LimitExceeded }
+        if cur.remaining(buf) / 32u64 < count { fail btc.wire.WireError.UnexpectedEof }
+        let locators = Vec.with_capacity<[u8; 32]>(count)
+        for _ in 0u64..count {
+            locators.push(btc.wire.read_hash32(buf, mut cur)?)
+        }
+        let stop_hash = btc.wire.read_hash32(buf, mut cur)?
+        GetHeadersPayload { version, locators, stop_hash }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+priv fn decode_headers_payload(buf: [u8]) -> Vec<btc.wire.Header> fails { P2pError } {
+    let cur = btc.wire.Cursor.new()
+    let res = try {
+        let count = btc.wire.read_compact_size(buf, mut cur)?
+        if count > MAX_HEADERS_PER_MSG { fail btc.wire.WireError.LimitExceeded }
+        if cur.remaining(buf) / 81u64 < count { fail btc.wire.WireError.UnexpectedEof }
+        let headers = Vec.with_capacity<btc.wire.Header>(count)
+        for _ in 0u64..count {
+            let h = btc.wire.Header.decode(buf, mut cur)?
+            let tx_count = btc.wire.read_compact_size(buf, mut cur)?
+            if tx_count != 0u64 { fail btc.wire.WireError.LimitExceeded }
+            headers.push(move h)
+        }
+        headers
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+/// Decodes a P2P payload given its command name.
+pub fn decode_payload(command: str, payload: [u8]) -> P2pMessage fails { P2pError } {
+    if command == "version" {
+        return P2pMessage.Version(decode_version_payload(payload)?)
+    }
+    if command == "verack" {
+        return P2pMessage.Verack
+    }
+    if command == "sendheaders" {
+        return P2pMessage.SendHeaders
+    }
+    if command == "ping" {
+        let cur = btc.wire.Cursor.new()
+        let nonce = match try btc.wire.read_u64_le(payload, mut cur) {
+            .Ok(v) => v,
+            .Err(_) => fail P2pError.MalformedPayload,
+        }
+        return P2pMessage.Ping(nonce)
+    }
+    if command == "pong" {
+        let cur = btc.wire.Cursor.new()
+        let nonce = match try btc.wire.read_u64_le(payload, mut cur) {
+            .Ok(v) => v,
+            .Err(_) => fail P2pError.MalformedPayload,
+        }
+        return P2pMessage.Pong(nonce)
+    }
+    if command == "getheaders" {
+        return P2pMessage.GetHeaders(decode_getheaders_payload(payload)?)
+    }
+    if command == "headers" {
+        return P2pMessage.Headers(decode_headers_payload(payload)?)
+    }
+    if command == "getdata" || command == "notfound" {
+        let cur = btc.wire.Cursor.new()
+        let res = try {
+            let count = btc.wire.read_compact_size(payload, mut cur)?
+            if count > 50_000u64 { fail btc.wire.WireError.LimitExceeded }
+            if cur.remaining(payload) / 36u64 < count { fail btc.wire.WireError.UnexpectedEof }
+            let invs = Vec.with_capacity<InvVector>(count)
+            for _ in 0u64..count {
+                let kind = btc.wire.read_u32_le(payload, mut cur)?
+                let hash = btc.wire.read_hash32(payload, mut cur)?
+                invs.push(InvVector { kind, hash })
+            }
+            invs
+        }
+        return match res {
+            .Ok(v) => if command == "getdata" {
+                P2pMessage.GetData(move v)
+            } else {
+                P2pMessage.NotFound(move v)
+            },
+            .Err(_) => fail P2pError.MalformedPayload,
+        }
+    }
+    if command == "block" {
+        return match try btc.wire.Block.decode_exact(payload) {
+            .Ok(b) => P2pMessage.Block(move b),
+            .Err(_) => fail P2pError.MalformedPayload,
+        }
+    }
+    P2pMessage.Unknown { command: command.clone(), payload: payload.to_vec() }
+}
+
+/// Raw framed P2P v1 message before payload checksum verification and wire decoding.
+/// Allows deferring heavy `"block"` SHA256d checksum + `Block.decode_exact` to `std.tasks.par_map`.
+pub struct RawP2pFrame {
+    pub command: str,
+    pub checksum: [u8; 4],
+    pub payload: Vec<u8>,
+}
+
+/// Verifies a `RawP2pFrame`'s 4-byte SHA256d checksum and decodes its payload.
+pub fn decode_raw_frame(frame: RawP2pFrame) -> P2pMessage fails { P2pError } {
+    let payload = frame.payload.view_of()
+    let expected_csum = payload_checksum(payload)
+    for i in 0u64..4u64 {
+        if frame.checksum[i] != expected_csum[i] { fail P2pError.BadChecksum }
+    }
+    decode_payload(frame.command, payload)?
+}
+
+/// Verifies checksum and decodes a raw `"block"` payload into a `btc.wire.Block`.
+pub fn decode_raw_block_frame(frame: RawP2pFrame) -> btc.wire.Block fails { P2pError } {
+    let payload = frame.payload.view_of()
+    let expected_csum = payload_checksum(payload)
+    for i in 0u64..4u64 {
+        if frame.checksum[i] != expected_csum[i] { fail P2pError.BadChecksum }
+    }
+    match try btc.wire.Block.decode_exact(payload) {
+        .Ok(b) => b,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+/// Decodes one complete P2P v1 frame from `buf` (validating magic, length, and checksum).
+pub fn decode_frame(magic: [u8; 4], buf: [u8]) -> (P2pMessage, u64) fails { P2pError } {
+    if buf.len < HEADER_ENVELOPE_LEN { fail P2pError.UnexpectedEof }
+    for i in 0u64..4u64 {
+        if buf[i] != magic[i] { fail P2pError.BadMagic }
+    }
+    let cmd = decode_command(buf[4u64..16u64])
+    let cur = btc.wire.Cursor.at(16u64)
+    let payload_len = match try btc.wire.read_u32_le(buf, mut cur) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => fail P2pError.UnexpectedEof,
+    }
+    if payload_len > MAX_P2P_PAYLOAD_LEN {
+        fail P2pError.PayloadTooLarge { len: payload_len }
+    }
+    let total_len = HEADER_ENVELOPE_LEN + payload_len
+    if buf.len < total_len { fail P2pError.UnexpectedEof }
+
+    let payload = buf[HEADER_ENVELOPE_LEN..total_len]
+    let expected_csum = payload_checksum(payload)
+    for i in 0u64..4u64 {
+        if buf[20u64 + i] != expected_csum[i] { fail P2pError.BadChecksum }
+    }
+    let msg = decode_payload(cmd, payload)?
+    (msg, total_len)
+}

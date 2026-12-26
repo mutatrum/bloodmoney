@@ -1,0 +1,356 @@
+namespace btc.veins;
+
+priv fn mine_ibd_block(prev_hash: [u8; 32], height: u32, time: u32) -> btc.wire.Block {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let sig = btc.bloodtest.encode_bip34_height(height)
+    if sig.len() < 2u64 { sig.push(0x00u8) }
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+        script_sig: move sig,
+        sequence: 0xffff_ffffu32,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8) // OP_1
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: move spk })
+    let cb = btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
+    let txs = Vec.new<btc.wire.Tx>()
+    txs.push(move cb)
+
+    let hashes = Vec.new<[u8; 32]>()
+    hashes.push(txs[0u64].txid())
+    let mr = btc.wire.compute_merkle_root(hashes.view_of()).root
+
+    let nonce = 0u32
+    let hdr = loop {
+        let h = btc.wire.Header {
+            version: 0x2000_0000i32,
+            prev_block: prev_hash,
+            merkle_root: mr,
+            time,
+            bits: 0x207f_ffffu32,
+            nonce,
+        }
+        if btc.bloodline.check_proof_of_work(h.block_hash(), h.bits, params.pow_limit) {
+            break h
+        }
+        nonce = nonce + 1u32
+    }
+    btc.wire.Block { header: hdr, txs }
+}
+
+test "deterministic end-to-end IBD with out-of-order blocks over SimNet.pair and MemFs" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+
+    // Build genesis block matching Regtest genesis header + 5 mined blocks on top.
+    let gen_cb_hex = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+    let gen_cb_raw = std.enc.hex_decode_vec(gen_cb_hex)?
+    let gen_txs = Vec.new<btc.wire.Tx>()
+    gen_txs.push(btc.wire.Tx.decode_exact(gen_cb_raw.view_of())?)
+    let blk0 = btc.wire.Block { header: params.genesis.clone(), txs: gen_txs }
+
+    let base_t = params.genesis.time + 10u32
+    let blk1 = mine_ibd_block(blk0.header.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let blk3 = mine_ibd_block(blk2.header.block_hash(), 3u32, base_t + 20u32)
+    let blk4 = mine_ibd_block(blk3.header.block_hash(), 4u32, base_t + 30u32)
+    let blk5 = mine_ibd_block(blk4.header.block_hash(), 5u32, base_t + 40u32)
+
+    let tip5_hash = blk5.header.block_hash()
+    let b3_cb_txid = blk3.txs[0u64].txid()
+
+    let hdrs = Vec.new<btc.wire.Header>()
+    hdrs.push(blk1.header.clone())
+    hdrs.push(blk2.header.clone())
+    hdrs.push(blk3.header.clone())
+    hdrs.push(blk4.header.clone())
+    hdrs.push(blk5.header.clone())
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        // Pre-queue peer messages: version, verack, headers(1..=5), then blocks OUT OF ORDER + ping!
+        send_msg(
+            server_fd,
+            magic,
+            P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 7u64,
+                user_agent: "/mock-ibd:28.0/",
+                start_height: 5i32,
+                relay: false,
+            }),
+        )?
+        send_msg(server_fd, magic, P2pMessage.Verack)?
+        send_msg(server_fd, magic, P2pMessage.Headers(hdrs))?
+        // Out-of-order block delivery: 3, 5, ping, 1, 4, 2! (genesis height 0 is pre-initialized)
+        send_msg(server_fd, magic, P2pMessage.Block(blk3))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk5))?
+        send_msg(server_fd, magic, P2pMessage.Ping(0x1234_5678u64))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk1))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk4))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk2))?
+
+        let hchain = btc.bloodline.HeaderChain.new(params)
+        let cs = btc.badblood.ChainState.open("ibd_utxo", 100u64, 288u64)?
+        defer cs.close()
+
+        let cfg = IbdConfig {
+            batch_window: 16u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+
+        let stats = ibd_sync_on_fd(client_fd, mut hchain, mut cs, cfg)?
+        assert stats.headers_synced == 5u64
+        assert stats.blocks_connected == 5u64
+        assert stats.tip_height == 5u32
+        assert cs.tip_hash == tip5_hash
+
+        // Verify persisted generational UTXO store reloads cleanly with block 3's coinbase intact.
+        let reloaded = btc.badblood.ChainState.open("ibd_utxo", 100u64, 288u64)?
+        defer reloaded.close()
+        assert reloaded.tip_height == 5u32
+        assert reloaded.tip_hash == tip5_hash
+        assert reloaded.utxo.get(btc.wire.OutPoint { txid: b3_cb_txid, vout: 0u32 })? is .Some(_)
+    }
+}
+
+test "Resumable IBD checkpoints headers.bin, reloads ChainState, and seeds block_times" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let blk3 = mine_ibd_block(blk2.header.block_hash(), 3u32, base_t + 20u32)
+    let blk4 = mine_ibd_block(blk3.header.block_hash(), 4u32, base_t + 30u32)
+    let blk5 = mine_ibd_block(blk4.header.block_hash(), 5u32, base_t + 40u32)
+    let tip5_hash = blk5.header.block_hash()
+
+    let hdrs = Vec.new<btc.wire.Header>()
+    hdrs.push(blk1.header.clone())
+    hdrs.push(blk2.header.clone())
+    hdrs.push(blk3.header.clone())
+    hdrs.push(blk4.header.clone())
+    hdrs.push(blk5.header.clone())
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        // Session 1: sync headers + blocks 1..=3, checkpoint headers.bin, flush UTXO.
+        {
+            let (c1, s1) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move c1)
+            defer std.sys.Net.close_quiet(move s1)
+
+            send_msg(s1, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 11u64,
+                user_agent: "/mock-resume-1/",
+                start_height: 5i32,
+                relay: false,
+            }))?
+            send_msg(s1, magic, P2pMessage.Verack)?
+            send_msg(s1, magic, P2pMessage.Headers(hdrs))?
+            send_msg(s1, magic, P2pMessage.Block(blk1))?
+            send_msg(s1, magic, P2pMessage.Block(blk2))?
+            send_msg(s1, magic, P2pMessage.Block(blk3))?
+
+            let hc1 = btc.bloodline.HeaderChain.new(params.clone())
+            let cs1 = btc.badblood.ChainState.open("ibd_resume_utxo", 100u64, 288u64)?
+            defer cs1.close()
+            let cfg1 = IbdConfig {
+                batch_window: 16u64,
+                max_header_rounds: 4u64,
+                max_blocks: 3u64,
+                halving_interval: 150u32,
+                verify_scripts: true,
+                progress_every: 0u64,
+                now_unix: 0u32,
+                headers_path: "resume_headers.bin",
+                max_reconnects: 0u64,
+            }
+            let st1 = ibd_sync_on_fd(c1, mut hc1, mut cs1, cfg1)?
+            assert st1.blocks_connected == 3u64
+            assert st1.tip_height == 3u32
+        }
+
+        // Session 2: reload headers.bin and ChainState from disk, resume blocks 4..=5.
+        let hc2 = btc.bloodline.HeaderChain.load_from_file(params, "resume_headers.bin")?
+        assert hc2.tip_height() == 5u32
+        let cs2 = btc.badblood.ChainState.open("ibd_resume_utxo", 100u64, 288u64)?
+        defer cs2.close()
+        assert cs2.tip_height == 3u32
+        assert cs2.block_times.is_empty()
+
+        let (c2, s2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c2)
+        defer std.sys.Net.close_quiet(move s2)
+
+        send_msg(s2, magic, P2pMessage.Version(VersionPayload {
+            version: PROTOCOL_VERSION,
+            services: 1u64,
+            timestamp: 1_700_000_000i64,
+            nonce: 12u64,
+            user_agent: "/mock-resume-2/",
+            start_height: 5i32,
+            relay: false,
+        }))?
+        send_msg(s2, magic, P2pMessage.Verack)?
+        send_msg(s2, magic, P2pMessage.Headers(Vec.new<btc.wire.Header>()))?
+        send_msg(s2, magic, P2pMessage.Block(blk4))?
+        send_msg(s2, magic, P2pMessage.Block(blk5))?
+
+        let cfg2 = IbdConfig {
+            batch_window: 16u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "resume_headers.bin",
+            max_reconnects: 0u64,
+        }
+        let st2 = ibd_sync_on_fd(c2, mut hc2, mut cs2, cfg2)?
+        assert st2.blocks_connected == 2u64
+        assert st2.tip_height == 5u32
+        assert cs2.tip_hash == tip5_hash
+        assert cs2.block_times.len() == 6u64
+    }
+}
+
+test "Multi-peer IBD downloads disjoint blocks across 2 SimNet peers and reorders cleanly" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let blk3 = mine_ibd_block(blk2.header.block_hash(), 3u32, base_t + 20u32)
+    let blk4 = mine_ibd_block(blk3.header.block_hash(), 4u32, base_t + 30u32)
+    let blk5 = mine_ibd_block(blk4.header.block_hash(), 5u32, base_t + 40u32)
+    let tip5_hash = blk5.header.block_hash()
+
+    let hdrs = Vec.new<btc.wire.Header>()
+    hdrs.push(blk1.header.clone())
+    hdrs.push(blk2.header.clone())
+    hdrs.push(blk3.header.clone())
+    hdrs.push(blk4.header.clone())
+    hdrs.push(blk5.header.clone())
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let cs = btc.badblood.ChainState.open("ibd_multi_utxo", 100u64, 288u64)?
+        defer cs.close()
+
+        let (c1, s1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        let fds = Vec.new<std.os.Fd>()
+        fds.push_linear(move c1)
+        let (c2, s2) = try {
+            std.sim.SimNet.pair()?
+        } catch {
+            e => {
+                close_fd_vec(move fds)
+                fail e
+            },
+        }
+        defer std.sys.Net.close_quiet(move s2)
+        fds.push_linear(move c2)
+
+        let setup_res = try {
+            // Peer 1: advertises height 5, serves headers + blocks 1, 3, 5.
+            send_msg(s1, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 21u64,
+                user_agent: "/mock-multi-1/",
+                start_height: 5i32,
+                relay: false,
+            }))?
+            send_msg(s1, magic, P2pMessage.Verack)?
+            send_msg(s1, magic, P2pMessage.Headers(hdrs))?
+            send_msg(s1, magic, P2pMessage.Block(blk5))?
+            send_msg(s1, magic, P2pMessage.Block(blk1))?
+            send_msg(s1, magic, P2pMessage.Block(blk3))?
+
+            // Peer 2: advertises height 4, serves blocks 2, 4 out of order.
+            send_msg(s2, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 22u64,
+                user_agent: "/mock-multi-2/",
+                start_height: 4i32,
+                relay: false,
+            }))?
+            send_msg(s2, magic, P2pMessage.Verack)?
+            send_msg(s2, magic, P2pMessage.Block(blk4))?
+            send_msg(s2, magic, P2pMessage.Block(blk2))?
+        }
+        if setup_res is .Err(e) {
+            close_fd_vec(move fds)
+            fail e
+        }
+
+        let cfg = IbdConfig {
+            batch_window: 3u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+        let st = ibd_sync_multi_fds(move fds, mut hc, mut cs, cfg)?
+        assert st.headers_synced == 5u64
+        assert st.blocks_connected == 5u64
+        assert st.tip_height == 5u32
+        assert cs.tip_hash == tip5_hash
+    }
+}

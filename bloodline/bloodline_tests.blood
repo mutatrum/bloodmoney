@@ -1,0 +1,151 @@
+namespace btc.bloodline;
+
+/// Mines a synthetic regtest header on top of `prev_hash` (very fast at 0x207fffff).
+priv fn mine_regtest_header(prev_hash: [u8; 32], time: u32, extra_nonce: u32) -> btc.wire.Header {
+    let params = ChainParams.for_chain(ChainId.Regtest)
+    let mr = [0u8; 32]
+    mr[0u64] = (extra_nonce & 0xffu32).to_u8()
+    mr[1u64] = ((extra_nonce >> 8u32) & 0xffu32).to_u8()
+    let nonce = 0u32
+    loop {
+        let h = btc.wire.Header {
+            version: 0x2000_0000i32,
+            prev_block: prev_hash,
+            merkle_root: mr,
+            time,
+            bits: 0x207f_ffffu32,
+            nonce,
+        }
+        if check_proof_of_work(h.block_hash(), h.bits, params.pow_limit) {
+            break h
+        }
+        nonce = nonce + 1u32
+    }
+}
+
+test "genesis hashes match Bitcoin Core and BIP95 across all 6 networks" {
+    let main_p = ChainParams.for_chain(ChainId.Mainnet)
+    assert btc.wire.hash_to_display_hex(main_p.genesis.block_hash())
+        == "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+    assert check_proof_of_work(main_p.genesis.block_hash(), main_p.genesis.bits, main_p.pow_limit)
+
+    let t3_p = ChainParams.for_chain(ChainId.Testnet3)
+    assert btc.wire.hash_to_display_hex(t3_p.genesis.block_hash())
+        == "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943"
+    assert check_proof_of_work(t3_p.genesis.block_hash(), t3_p.genesis.bits, t3_p.pow_limit)
+
+    let t4_p = ChainParams.for_chain(ChainId.Testnet4)
+    assert btc.wire.hash_to_display_hex(t4_p.genesis.block_hash())
+        == "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"
+    assert check_proof_of_work(t4_p.genesis.block_hash(), t4_p.genesis.bits, t4_p.pow_limit)
+
+    let t5_p = ChainParams.for_chain(ChainId.Testnet5)
+    assert btc.wire.hash_to_display_hex(t5_p.genesis.block_hash())
+        == "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497"
+    assert check_proof_of_work(t5_p.genesis.block_hash(), t5_p.genesis.bits, t5_p.pow_limit)
+
+    let sig_p = ChainParams.for_chain(ChainId.Signet)
+    assert btc.wire.hash_to_display_hex(sig_p.genesis.block_hash())
+        == "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"
+    assert check_proof_of_work(sig_p.genesis.block_hash(), sig_p.genesis.bits, sig_p.pow_limit)
+
+    let reg_p = ChainParams.for_chain(ChainId.Regtest)
+    assert btc.wire.hash_to_display_hex(reg_p.genesis.block_hash())
+        == "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
+    assert check_proof_of_work(reg_p.genesis.block_hash(), reg_p.genesis.bits, reg_p.pow_limit)
+}
+
+test "compact target round-trip and negative/overflow detection" {
+    let bits_list: [u32; 4] = [0x1d00_ffffu32, 0x1e03_77aeu32, 0x207f_ffffu32, 0x1703_a30cu32]
+    for b in bits_list {
+        let ct = compact_to_target(b)
+        assert !ct.negative && !ct.overflow && !ct.target.is_zero()
+        assert target_to_compact(ct.target) == b
+    }
+
+    let neg = compact_to_target(0x1d80_ffffu32)
+    assert neg.negative
+
+    let ovf = compact_to_target(0x2301_0000u32)
+    assert ovf.overflow
+
+    // Genesis block work at 0x1d00ffff is 0x100010001 (4295032833).
+    assert block_work(0x1d00_ffffu32) == uint.U256.from_u64(0x1_0001_0001u64)
+}
+
+test "difficulty retarget clamps at 4x bounds and respects pow_limit" {
+    let main_p = ChainParams.for_chain(ChainId.Mainnet)
+    // Exact target timespan => bits unchanged.
+    let same = calculate_next_work_required(
+        0x1b04_04cbu32,
+        1_000_000u32 + TARGET_TIMESPAN,
+        1_000_000u32,
+        main_p.pow_limit,
+    )
+    assert same == 0x1b04_04cbu32
+
+    // Extremely fast blocks (1 second) => clamped to 1/4 timespan (4x harder).
+    let harder = calculate_next_work_required(
+        0x1b04_04cbu32,
+        1_000_001u32,
+        1_000_000u32,
+        main_p.pow_limit,
+    )
+    assert compact_to_target(harder).target.lt(compact_to_target(0x1b04_04cbu32).target)
+
+    // Extremely slow blocks starting at pow_limit => clamped to pow_limit.
+    let clamped = calculate_next_work_required(
+        0x1d00_ffffu32,
+        1_000_000u32 + TARGET_TIMESPAN * 10u32,
+        1_000_000u32,
+        main_p.pow_limit,
+    )
+    assert clamped == 0x1d00_ffffu32
+}
+
+test "HeaderChain tracks best fork, rejects stale MTP, builds locator, and persists via MemFs" {
+    let params = ChainParams.for_chain(ChainId.Regtest)
+    let chain = HeaderChain.new(params.clone())
+    let base_time = params.genesis.time + 10u32
+
+    // Mine a 15-block main chain.
+    let prev = chain.tip_hash()
+    for i in 0u32..15u32 {
+        let h = mine_regtest_header(prev, base_time + i * 10u32, i)
+        let added = chain.add_header(h, 0u32)?
+        assert added
+        prev = chain.tip_hash()
+    }
+    assert chain.tip_height() == 15u32
+
+    // Reject a header with timestamp <= MTP.
+    let mtp = chain.median_time_past(chain.best_idx)
+    let stale = mine_regtest_header(chain.tip_hash(), mtp, 999u32)
+    let stale_res = try chain.add_header(stale, 0u32)
+    assert stale_res is .Err(HeaderError.TimeTooOld { .. })
+
+    // Competing 2-block fork off genesis has less chainwork -> does not replace best tip.
+    let fork_prev = params.genesis.block_hash()
+    for i in 0u32..2u32 {
+        let fh = mine_regtest_header(fork_prev, base_time + 5u32 + i * 10u32, 500u32 + i)
+        let added = chain.add_header(fh, 0u32)?
+        assert added
+        fork_prev = fh.block_hash()
+    }
+    assert chain.tip_height() == 15u32
+
+    // Block locator starts at tip and ends at genesis.
+    let loc = chain.block_locator()
+    assert loc.len() > 10u64
+    assert loc[0u64] == chain.tip_hash()
+    assert loc[loc.len() - 1u64] == params.genesis.block_hash()
+
+    // Persist to in-memory filesystem and reload.
+    provide { std.sys.MemFs } {
+        chain.save_to_file("headers.bin")?
+        let reloaded = HeaderChain.load_from_file(params, "headers.bin")?
+        assert reloaded.tip_height() == 15u32
+        assert reloaded.tip_hash() == chain.tip_hash()
+        assert reloaded.tip_chainwork() == chain.tip_chainwork()
+    }
+}

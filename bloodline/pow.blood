@@ -1,0 +1,117 @@
+/// Proof-of-Work target encoding, work calculation, and 2016-block retargeting.
+namespace btc.bloodline;
+
+pub const DIFFICULTY_ADJUSTMENT_INTERVAL: u32 = 2016u32
+pub const TARGET_TIMESPAN: u32 = 1_209_600u32
+pub const TARGET_SPACING: u32 = 600u32
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CompactTarget {
+    pub target: uint.U256,
+    pub negative: bool,
+    pub overflow: bool,
+}
+
+/// Decodes Bitcoin's compact `nBits` format into a 256-bit target, matching
+/// Bitcoin Core's `arith_uint256::SetCompact`.
+pub fn compact_to_target(bits: u32) -> CompactTarget {
+    let size = bits >> 24u32
+    let word = bits & 0x007f_ffffu32
+    let target = if size <= 3u32 {
+        let shift = (8u32 * (3u32 - size))
+        uint.U256.from_u32(word >> shift)
+    } else {
+        let shift = (8u32 * (size - 3u32)).to_u64()
+        uint.U256.from_u32(word).shl(shift)
+    }
+    let negative = (word != 0u32) && ((bits & 0x0080_0000u32) != 0u32)
+    let overflow = (word != 0u32)
+        && ((size > 34u32)
+            || (word > 0xffu32 && size > 33u32)
+            || (word > 0xffffu32 && size > 32u32))
+    CompactTarget { target, negative, overflow }
+}
+
+/// Encodes a 256-bit target into Bitcoin's compact `nBits` format, matching
+/// Bitcoin Core's `arith_uint256::GetCompact`.
+pub fn target_to_compact(target: uint.U256) -> u32 {
+    if target.is_zero() { return 0u32 }
+    let size = target.byte_len().to_u32()
+    let compact = if size <= 3u32 {
+        let shift = (8u32 * (3u32 - size)).to_u64()
+        (target.low_u64() << shift).to_u32()
+    } else {
+        let shift = (8u32 * (size - 3u32)).to_u64()
+        target.shr(shift).low_u64().to_u32()
+    }
+    if (compact & 0x0080_0000u32) != 0u32 {
+        compact = compact >> 8u32
+        size = size + 1u32
+    }
+    (compact & 0x007f_ffffu32) | (size << 24u32)
+}
+
+/// Converts a 32-byte internal-order block hash to an unsigned 256-bit integer.
+pub fn hash_to_u256(hash: [u8; 32]) -> uint.U256 {
+    uint.U256.from_le_bytes(hash)
+}
+
+/// Verifies that `bits` is a valid non-negative, non-overflowing target <= `pow_limit`
+/// and that `hash <= target`.
+pub fn check_proof_of_work(hash: [u8; 32], bits: u32, pow_limit: uint.U256) -> bool {
+    let ct = compact_to_target(bits)
+    if ct.negative || ct.overflow || ct.target.is_zero() {
+        return false
+    }
+    if ct.target.gt(pow_limit) {
+        return false
+    }
+    hash_to_u256(hash).le(ct.target)
+}
+
+/// Computes the expected work for a block with compact target `bits`, matching
+/// Bitcoin Core's `GetBlockProof`: `(~target / (target + 1)) + 1`.
+pub fn block_work(bits: u32) -> uint.U256 {
+    let ct = compact_to_target(bits)
+    if ct.negative || ct.overflow || ct.target.is_zero() {
+        return uint.U256.ZERO
+    }
+    if ct.target == uint.U256.MAX {
+        return uint.U256.ONE
+    }
+    let denom = ct.target.wrapping_add(uint.U256.ONE)
+    let quot = ct.target.bit_not().div(denom) ?? uint.U256.ZERO
+    quot.wrapping_add(uint.U256.ONE)
+}
+
+/// Computes the new compact `nBits` at a 2016-block retarget boundary.
+/// `first_time` is the timestamp of the first block in the 2016-block window
+/// (height `h - 2016`, matching Bitcoin's off-by-one retarget rule).
+pub fn calculate_next_work_required(
+    prev_bits: u32,
+    prev_time: u32,
+    first_time: u32,
+    pow_limit: uint.U256,
+) -> u32 {
+    let raw_span = if prev_time >= first_time {
+        (prev_time - first_time).to_u64()
+    } else {
+        0u64
+    }
+    let min_span = (TARGET_TIMESPAN / 4u32).to_u64()
+    let max_span = (TARGET_TIMESPAN * 4u32).to_u64()
+    let actual_span = if raw_span < min_span {
+        min_span
+    } else if raw_span > max_span {
+        max_span
+    } else {
+        raw_span
+    }
+
+    let prev_target = compact_to_target(prev_bits).target
+    let wide = uint.U256.mul_wide(prev_target, uint.U256.from_u64(actual_span))
+    let (new_target, _) = uint.U512.div_rem_u256(wide, uint.U256.from_u32(TARGET_TIMESPAN))
+        ?? (pow_limit, uint.U256.ZERO)
+    let clamped = if new_target.gt(pow_limit) { pow_limit } else { new_target }
+    target_to_compact(clamped)
+}

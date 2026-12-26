@@ -1,0 +1,204 @@
+/// Pure Bitcoin wire primitives: double-SHA256, hex display helpers,
+/// canonical CompactSize, and bounds-checked little-endian cursor/writers.
+namespace btc.wire;
+
+/// Maximum serialized payload size accepted for a single transaction or block
+/// (4,000,000 bytes, matching BIP141 max block weight).
+pub const MAX_BLOCK_SERIALIZED_SIZE: u64 = 4_000_000u64
+
+/// Maximum CompactSize count accepted for vector allocations in wire decoding.
+/// A 4 MB block can hold at most ~100k minimal inputs/outputs/txs; capping at
+/// `MAX_BLOCK_SERIALIZED_SIZE` prevents OOM on hostile or fuzzed inputs.
+pub const MAX_VECTOR_COUNT: u64 = 4_000_000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WireError {
+    UnexpectedEof,
+    NonMinimalCompactSize,
+    InvalidWitnessFlag { flag: u8 },
+    EmptyWitnessPayload,
+    TrailingBytes { remaining: u64 },
+    LimitExceeded,
+}
+
+/// Byte cursor over a borrowed `[u8]` slice.
+@derive(Copy, std.Eq, std.Show)
+pub struct Cursor {
+    pub offset: u64,
+}
+
+pub fn Cursor.new() -> Cursor {
+    Cursor { offset: 0u64 }
+}
+
+pub fn Cursor.at(offset: u64) -> Cursor {
+    Cursor { offset }
+}
+
+pub fn Cursor.remaining(cur: Cursor, buf: [u8]) -> u64 {
+    if cur.offset >= buf.len { 0u64 } else { buf.len - cur.offset }
+}
+
+/// Double SHA-256 (`SHA256(SHA256(data))`), returned in internal byte order.
+pub fn sha256d(data: [u8]) -> [u8; 32] {
+    let first = std.crypto.sha256(data)
+    std.crypto.sha256(first)
+}
+
+/// Reverses a 32-byte hash between internal byte order and Bitcoin display order.
+pub fn reverse_hash32(h: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = h[31u64 - i]
+    }
+    out
+}
+
+/// Formats a 32-byte internal-order hash as lowercase display-order hex (block explorer order).
+pub fn hash_to_display_hex(h: [u8; 32]) -> str {
+    std.enc.hex_32(reverse_hash32(h))
+}
+
+/// Parses a 64-character display-order hex hash into internal byte order.
+pub fn hash_from_display_hex(s: str) -> [u8; 32] fails { std.Malformed } {
+    let raw = std.enc.hex_decode_vec(s)?
+    if raw.len() != 32u64 {
+        fail std.Malformed { at: s.len }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = raw[31u64 - i]
+    }
+    out
+}
+
+/// Reads a single byte.
+pub fn read_u8(buf: [u8], mut cur: Cursor) -> u8 fails { WireError } {
+    if cur.offset >= buf.len { fail WireError.UnexpectedEof }
+    let v = buf[cur.offset]
+    cur.offset = cur.offset + 1u64
+    v
+}
+
+/// Reads a little-endian `u32`.
+pub fn read_u32_le(buf: [u8], mut cur: Cursor) -> u32 fails { WireError } {
+    if cur.remaining(buf) < 4u64 { fail WireError.UnexpectedEof }
+    let o = cur.offset
+    let v = buf[o].to_u32()
+        | (buf[o + 1u64].to_u32() << 8u32)
+        | (buf[o + 2u64].to_u32() << 16u32)
+        | (buf[o + 3u64].to_u32() << 24u32)
+    cur.offset = o + 4u64
+    v
+}
+
+/// Reads a little-endian `i32`.
+pub fn read_i32_le(buf: [u8], mut cur: Cursor) -> i32 fails { WireError } {
+    read_u32_le(buf, mut cur)?.to_i32()
+}
+
+/// Reads a little-endian `u64`.
+pub fn read_u64_le(buf: [u8], mut cur: Cursor) -> u64 fails { WireError } {
+    if cur.remaining(buf) < 8u64 { fail WireError.UnexpectedEof }
+    let o = cur.offset
+    let v = buf[o].to_u64()
+        | (buf[o + 1u64].to_u64() << 8u64)
+        | (buf[o + 2u64].to_u64() << 16u64)
+        | (buf[o + 3u64].to_u64() << 24u64)
+        | (buf[o + 4u64].to_u64() << 32u64)
+        | (buf[o + 5u64].to_u64() << 40u64)
+        | (buf[o + 6u64].to_u64() << 48u64)
+        | (buf[o + 7u64].to_u64() << 56u64)
+    cur.offset = o + 8u64
+    v
+}
+
+/// Reads a little-endian `i64`.
+pub fn read_i64_le(buf: [u8], mut cur: Cursor) -> i64 fails { WireError } {
+    read_u64_le(buf, mut cur)?.to_i64()
+}
+
+/// Reads a 32-byte array.
+pub fn read_hash32(buf: [u8], mut cur: Cursor) -> [u8; 32] fails { WireError } {
+    if cur.remaining(buf) < 32u64 { fail WireError.UnexpectedEof }
+    let out: [u8; 32] = [0u8; 32]
+    let o = cur.offset
+    for i in 0u64..32u64 {
+        out[i] = buf[o + i]
+    }
+    cur.offset = o + 32u64
+    out
+}
+
+/// Reads a canonical Bitcoin CompactSize integer.
+pub fn read_compact_size(buf: [u8], mut cur: Cursor) -> u64 fails { WireError } {
+    let tag = read_u8(buf, mut cur)?
+    if tag < 0xfdu8 {
+        return tag.to_u64()
+    }
+    if tag == 0xfdu8 {
+        if cur.remaining(buf) < 2u64 { fail WireError.UnexpectedEof }
+        let o = cur.offset
+        let v = buf[o].to_u64() | (buf[o + 1u64].to_u64() << 8u64)
+        cur.offset = o + 2u64
+        if v < 0xfdu64 { fail WireError.NonMinimalCompactSize }
+        return v
+    }
+    if tag == 0xfeu8 {
+        let v = read_u32_le(buf, mut cur)?.to_u64()
+        if v <= 0xffffu64 { fail WireError.NonMinimalCompactSize }
+        return v
+    }
+    let v = read_u64_le(buf, mut cur)?
+    if v <= 0xffff_ffffu64 { fail WireError.NonMinimalCompactSize }
+    v
+}
+
+/// Reads a CompactSize-prefixed byte vector (bounded by `max_len` and remaining buffer).
+pub fn read_var_bytes(buf: [u8], mut cur: Cursor, max_len: u64) -> Vec<u8> fails { WireError } {
+    let len = read_compact_size(buf, mut cur)?
+    if len > max_len { fail WireError.LimitExceeded }
+    if cur.remaining(buf) < len { fail WireError.UnexpectedEof }
+    let o = cur.offset
+    let v = buf[o..o + len].to_vec()
+    cur.offset = o + len
+    v
+}
+
+/// Writes a canonical Bitcoin CompactSize integer.
+pub fn write_compact_size(mut out: std.bytes.Bytes, v: u64) {
+    if v < 0xfdu64 {
+        out.push_byte(v.to_u8())
+    } else if v <= 0xffffu64 {
+        out.push_byte(0xfdu8)
+        out.push_u16_le(v.to_u16())
+    } else if v <= 0xffff_ffffu64 {
+        out.push_byte(0xfeu8)
+        out.push_u32_le(v.to_u32())
+    } else {
+        out.push_byte(0xffu8)
+        out.push_u64_le(v)
+    }
+}
+
+/// Writes a little-endian `i32`.
+pub fn write_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+/// Writes a little-endian `i64`.
+pub fn write_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.to_u64())
+}
+
+/// Writes a 32-byte hash.
+pub fn write_hash32(mut out: std.bytes.Bytes, h: [u8; 32]) {
+    let s: [u8] = h
+    out.push_bytes(s)
+}
+
+/// Writes a CompactSize-prefixed byte slice.
+pub fn write_var_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    write_compact_size(mut out, data.len)
+    out.push_bytes(data)
+}

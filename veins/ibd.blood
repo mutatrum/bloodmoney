@@ -1,0 +1,375 @@
+/// End-to-end Initial Block Download (IBD): header sync + height-window `getdata`
+/// + out-of-order reorder buffer + height-gated soft-fork flags + sequential
+/// `ChainState.connect_block` + progress logging + UTXO flush.
+namespace btc.veins;
+
+@derive(std.Eq, std.Show)
+pub struct IbdConfig {
+    pub batch_window: u64,
+    pub max_header_rounds: u64,
+    pub max_blocks: u64,
+    pub halving_interval: u32,
+    pub verify_scripts: bool,
+    pub progress_every: u64,
+    pub now_unix: u32,
+    pub headers_path: str,
+    pub max_reconnects: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct IbdStats {
+    pub headers_synced: u64,
+    pub blocks_connected: u64,
+    pub total_txs: u64,
+    pub tip_height: u32,
+}
+
+/// Returns the consensus `ScriptFlags` active at `height` for `chain_id`,
+/// matching Bitcoin Core's historical soft-fork activation heights so pre-BIP66
+/// lax-DER and pre-P2SH/SegWit/Taproot blocks validate cleanly from genesis.
+pub fn flags_for_height(chain_id: btc.bloodline.ChainId, height: u32) -> btc.bloodtest.ScriptFlags {
+    match chain_id {
+        btc.bloodline.ChainId.Mainnet => btc.bloodtest.ScriptFlags {
+            p2sh: height >= 173_805u32,
+            dersig: height >= 363_725u32,
+            low_s: false,
+            nulldummy: height >= 481_824u32,
+            cltv: height >= 388_381u32,
+            csv: height >= 419_328u32,
+            witness: height >= 481_824u32,
+            minimaldata: false,
+            minimalif: false,
+            nullfail: height >= 481_824u32,
+            taproot: height >= 709_632u32,
+        },
+        btc.bloodline.ChainId.Testnet3 => btc.bloodtest.ScriptFlags {
+            p2sh: height >= 514u32,
+            dersig: height >= 330_776u32,
+            low_s: false,
+            nulldummy: height >= 834_624u32,
+            cltv: height >= 581_885u32,
+            csv: height >= 770_112u32,
+            witness: height >= 834_624u32,
+            minimaldata: false,
+            minimalif: false,
+            nullfail: height >= 834_624u32,
+            taproot: height >= 2_032_291u32,
+        },
+        _ => btc.bloodtest.ScriptFlags.consensus_all(),
+    }
+}
+
+/// Returns both script-level and block-level consensus flags active at `height` for `chain_id`.
+pub fn block_flags_for_height(chain_id: btc.bloodline.ChainId, height: u32) -> btc.bloodtest.BlockFlags {
+    let script = flags_for_height(chain_id, height)
+    match chain_id {
+        btc.bloodline.ChainId.Mainnet => {
+            let bip34 = height >= 227_931u32
+            let bip30 = !bip34 && height != 91_842u32 && height != 91_880u32
+            btc.bloodtest.BlockFlags { script, bip34, bip30 }
+        },
+        btc.bloodline.ChainId.Testnet3 => {
+            let bip34 = height >= 21_111u32
+            btc.bloodtest.BlockFlags { script, bip34, bip30: !bip34 }
+        },
+        _ => btc.bloodtest.BlockFlags { script, bip34: height >= 1u32, bip30: false },
+    }
+}
+
+priv fn log_ibd_progress(
+    chainstate: btc.badblood.ChainState,
+    blocks_connected: u64,
+    total_txs: u64,
+    start_ns: u64,
+) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let now_ns = std.sys.Clock.now()
+    let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 1u64 }
+    let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+    let blk_per_s = (blocks_connected * 1000u64) / eff_ms
+    let tx_per_s = (total_txs * 1000u64) / eff_ms
+    let cold_live = 0u64
+    for s in 0u64..chainstate.utxo.segments.len() {
+        cold_live = cold_live + (chainstate.utxo.segments[s].count - chainstate.utxo.segments[s].spent_count)
+    }
+    std.sys.Stdio.write_out(
+        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s) hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms\n"
+    )?
+}
+
+/// Runs full IBD (handshake -> headers sync -> batched block download with reorder buffer ->
+/// block validation/connect -> UTXO flush) over an already-open socket `fd`.
+pub fn ibd_sync_on_fd(
+    fd: std.os.Fd,
+    mut header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.badblood.ChainState,
+    cfg: IbdConfig,
+) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+    btc.badblood.ConnectError,
+    btc.written.StoreError,
+} {
+    let magic = header_chain.params.magic
+    let chain_id = header_chain.params.id
+    let buf = PeerBuf.new()
+    let _peer_ver = handshake(
+        fd,
+        magic,
+        mut buf,
+        header_chain.tip_height().to_i32(),
+        0x626c_6f6f_646d_6f6eu64,
+        cfg.now_unix.to_i64(),
+    )?
+
+    // Phase 1: Headers-first sync.
+    let headers_synced = 0u64
+    let rounds = 0u64
+    while rounds < cfg.max_header_rounds {
+        let locators = header_chain.block_locator()
+        send_msg(
+            fd,
+            magic,
+            P2pMessage.GetHeaders(GetHeadersPayload {
+                version: PROTOCOL_VERSION.to_u32(),
+                locators,
+                stop_hash: [0u8; 32],
+            }),
+        )?
+        let batch_len = 0u64
+        let got_headers = false
+        while !got_headers {
+            let msg = recv_msg(fd, magic, mut buf)?
+            match msg {
+                P2pMessage.Headers(hs) => {
+                    batch_len = hs.len()
+                    for h in hs {
+                        if header_chain.add_header(h, cfg.now_unix)? {
+                            headers_synced = headers_synced + 1u64
+                        }
+                    }
+                    got_headers = true
+                },
+                P2pMessage.Ping(p) => {
+                    send_msg(fd, magic, P2pMessage.Pong(p))?
+                },
+                _ => {},
+            }
+        }
+        rounds = rounds + 1u64
+        if headers_synced > 0u64 && cfg.headers_path != "" && (rounds % 50u64) == 0u64 {
+            header_chain.save_to_file(cfg.headers_path)?
+        }
+        if batch_len < MAX_HEADERS_PER_MSG { break }
+    }
+    if headers_synced > 0u64 && cfg.headers_path != "" {
+        header_chain.save_to_file(cfg.headers_path)?
+    }
+
+    // Phase 2: Height-window block download with out-of-order reorder buffer.
+    // Genesis (height 0) is hardcoded by consensus (coinbase unspendable); never request block 0 over P2P.
+    let active_path = header_chain.active_path_hashes()
+    let active_times = header_chain.active_path_times()
+    if !chainstate.has_genesis {
+        chainstate.tip_hash = header_chain.params.genesis.block_hash()
+        chainstate.tip_height = 0u32
+        chainstate.has_genesis = true
+    } else if chainstate.tip_height.to_u64() >= active_path.len()
+        || active_path[chainstate.tip_height.to_u64()] != chainstate.tip_hash
+    {
+        fail btc.badblood.ConnectError.BadPrevBlock
+    }
+    // Seed historical block timestamps on fresh start or resume so BIP113 and BIP68 MTP work immediately.
+    if chainstate.block_times.len() <= chainstate.tip_height.to_u64() {
+        let seeded = Vec.with_capacity<u32>(chainstate.tip_height.to_u64() + 1u64)
+        for h in 0u64..=chainstate.tip_height.to_u64() {
+            seeded.push(active_times[h])
+        }
+        chainstate.block_times = move seeded
+    }
+    let next_height = chainstate.tip_height.to_u64() + 1u64
+    let target_end = if cfg.max_blocks > 0u64 && next_height + cfg.max_blocks < active_path.len() {
+        next_height + cfg.max_blocks
+    } else {
+        active_path.len()
+    }
+    let blocks_connected = 0u64
+    let total_txs = 0u64
+    let reorder = Map.new<uint.U256, btc.wire.Block>()
+    let win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
+    let refill_at = win / 2u64
+    let start_ns = std.sys.Clock.now()
+
+    let target_connect = next_height
+    let requested_height = next_height
+
+    while target_connect < target_end {
+        // Keep the pipeline full: whenever in-flight drops to <= win/2, request up to `win` ahead.
+        let in_flight = requested_height - target_connect
+        if requested_height < target_end && in_flight <= refill_at {
+            let req_end = if target_connect + win < target_end {
+                target_connect + win
+            } else {
+                target_end
+            }
+            if req_end > requested_height {
+                let invs = Vec.with_capacity<InvVector>(req_end - requested_height)
+                for h in requested_height..req_end {
+                    invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: active_path[h] })
+                }
+                send_msg(fd, magic, P2pMessage.GetData(move invs))?
+                requested_height = req_end
+            }
+        }
+
+        let want_key = uint.U256.from_le_bytes(active_path[target_connect])
+        if reorder.remove(want_key) is .Some(blk) {
+            let h_u32 = target_connect.to_u32()
+            let ntx = blk.txs.len()
+            chainstate.connect_block(
+                blk,
+                h_u32,
+                cfg.halving_interval,
+                block_flags_for_height(chain_id, h_u32),
+                cfg.verify_scripts,
+            )?
+            chainstate.events.clear()
+            blocks_connected = blocks_connected + 1u64
+            total_txs = total_txs + ntx
+            target_connect = target_connect + 1u64
+            if cfg.progress_every > 0u64 && (chainstate.tip_height.to_u64() % cfg.progress_every) == 0u64 {
+                log_ibd_progress(chainstate, blocks_connected, total_txs, start_ns)?
+            }
+            continue
+        }
+
+        let msg = recv_msg(fd, magic, mut buf)?
+        match msg {
+            P2pMessage.Block(blk) => {
+                let bhash_key = uint.U256.from_le_bytes(blk.header.block_hash())
+                if bhash_key == want_key {
+                    let h_u32 = target_connect.to_u32()
+                    let ntx = blk.txs.len()
+                    chainstate.connect_block(
+                        blk,
+                        h_u32,
+                        cfg.halving_interval,
+                        block_flags_for_height(chain_id, h_u32),
+                        cfg.verify_scripts,
+                    )?
+                    chainstate.events.clear()
+                    blocks_connected = blocks_connected + 1u64
+                    total_txs = total_txs + ntx
+                    target_connect = target_connect + 1u64
+                    if cfg.progress_every > 0u64 && (chainstate.tip_height.to_u64() % cfg.progress_every) == 0u64 {
+                        log_ibd_progress(chainstate, blocks_connected, total_txs, start_ns)?
+                    }
+                } else {
+                    let _ = reorder.insert(bhash_key, move blk)
+                }
+            },
+            P2pMessage.Ping(p) => {
+                send_msg(fd, magic, P2pMessage.Pong(p))?
+            },
+            _ => {},
+        }
+    }
+
+    if blocks_connected > 0u64 {
+        chainstate.flush()?
+    }
+
+    IbdStats {
+        headers_synced,
+        blocks_connected,
+        total_txs,
+        tip_height: chainstate.tip_height,
+    }
+}
+
+/// Connects to `addr` over TCP and runs full IBD, automatically reconnecting up to
+/// `cfg.max_reconnects` times on `UnexpectedEof` or transient socket I/O errors while
+/// preserving validated headers and in-progress `chainstate`.
+pub fn ibd_sync_from_addr(
+    addr: std.sys.SocketAddr,
+    mut header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.badblood.ChainState,
+    cfg: IbdConfig,
+) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+    btc.badblood.ConnectError,
+    btc.written.StoreError,
+} {
+    let start_tip = chainstate.tip_height.to_u64()
+    let total_headers = 0u64
+    let total_blocks = 0u64
+    let total_txs = 0u64
+    let attempt = 0u64
+    let timeout = std.os.Timespec { sec: 15i64, nsec: 0i64 }
+
+    loop {
+        let done_blocks = if chainstate.tip_height.to_u64() > start_tip {
+            chainstate.tip_height.to_u64() - start_tip
+        } else {
+            0u64
+        }
+        if cfg.max_blocks > 0u64 && done_blocks >= cfg.max_blocks {
+            break
+        }
+        let rem_blocks = if cfg.max_blocks > 0u64 {
+            cfg.max_blocks - done_blocks
+        } else {
+            0u64
+        }
+        let attempt_cfg = IbdConfig {
+            batch_window: cfg.batch_window,
+            max_header_rounds: cfg.max_header_rounds,
+            max_blocks: rem_blocks,
+            halving_interval: cfg.halving_interval,
+            verify_scripts: cfg.verify_scripts,
+            progress_every: cfg.progress_every,
+            now_unix: cfg.now_unix,
+            headers_path: cfg.headers_path.clone(),
+            max_reconnects: cfg.max_reconnects,
+        }
+
+        if attempt >= cfg.max_reconnects {
+            let fd = std.sys.Net.connect(addr, .Some(timeout))?
+            defer std.sys.Net.close_quiet(move fd)
+            let stats = ibd_sync_on_fd(fd, mut header_chain, mut chainstate, attempt_cfg)?
+            total_headers = total_headers + stats.headers_synced
+            total_blocks = total_blocks + stats.blocks_connected
+            total_txs = total_txs + stats.total_txs
+            break
+        }
+
+        let succeeded = try {
+            let fd = std.sys.Net.connect(addr, .Some(timeout))?
+            defer std.sys.Net.close_quiet(move fd)
+            let stats = ibd_sync_on_fd(fd, mut header_chain, mut chainstate, attempt_cfg)?
+            total_headers = total_headers + stats.headers_synced
+            total_blocks = total_blocks + stats.blocks_connected
+            total_txs = total_txs + stats.total_txs
+            true
+        } catch {
+            P2pError.UnexpectedEof => false,
+            std.sys.IoError { .. } => false,
+            _ => ?,
+        }
+
+        if succeeded { break }
+        attempt = attempt + 1u64
+        std.sys.Stdio.write_out(
+            "[ibd] peer disconnected (retry $attempt/${cfg.max_reconnects} at height=${chainstate.tip_height}, headers=${header_chain.tip_height()}); reconnecting...\n"
+        )?
+    }
+
+    IbdStats {
+        headers_synced: total_headers,
+        blocks_connected: total_blocks,
+        total_txs,
+        tip_height: chainstate.tip_height,
+    }
+}

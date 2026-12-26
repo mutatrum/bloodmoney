@@ -1,0 +1,16 @@
+/// Consensus service interfaces (`Coins`, `Sigs`).
+namespace btc.bloodline;
+
+/// A single unspent transaction output.
+@derive(std.Eq, std.Show)
+pub struct Coin {
+    pub value: u64,
+    pub height: u32,
+    pub is_coinbase: bool,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Service boundary for UTXO storage (`Coins.Mem`, `Coins.Kv`, generational store, etc.).
+pub service Coins {
+    fn get_coin(outpoint: btc.wire.OutPoint) -> Option<Coin>
+}

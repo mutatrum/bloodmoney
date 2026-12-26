@@ -1,0 +1,115 @@
+namespace btc.written;
+
+priv fn make_outpoint(id: u32, vout: u32) -> btc.wire.OutPoint {
+    let txid: [u8; 32] = [0u8; 32]
+    txid[0u64] = (id & 0xffu32).to_u8()
+    txid[1u64] = ((id >> 8u32) & 0xffu32).to_u8()
+    txid[2u64] = ((id >> 16u32) & 0xffu32).to_u8()
+    btc.wire.OutPoint { txid, vout }
+}
+
+priv fn make_entry(val: i64, height: u32) -> UtxoEntry {
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8) // OP_1
+    UtxoEntry { value: val, height, is_coinbase: false, script_pubkey: move spk }
+}
+
+test "GenUtxoStore hot churn, cold ReadMap flush, compaction, and crash-safe reload via MemFs" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_db", 100u64)?
+        defer store.close()
+
+        // 1. Hot-only churn: insert and immediately spend -> never flushed to disk.
+        let op_ephemeral = make_outpoint(999u32, 0u32)
+        store.put(op_ephemeral, make_entry(1234i64, 1u32))
+        assert store.get(op_ephemeral)? is .Some(_)
+        let spent_eph = store.spend(op_ephemeral)?
+        assert spent_eph is .Some(_)
+        assert store.get(op_ephemeral)? is .None
+        assert store.hot.len() == 0u64
+
+        // 2. Flush MAX_COLD_SEGMENTS + 1 distinct equal-sized generations -> triggers automatic merge compaction to 1 segment.
+        let tip1: [u8; 32] = [1u8; 32]
+        let gens = (MAX_COLD_SEGMENTS + 1u64).to_u32()
+        for gen in 1u32..=gens {
+            for k in 0u32..5u32 {
+                let id = gen * 100u32 + k
+                store.put(make_outpoint(id, k), make_entry((id * 10u32).to_i64(), gen))
+            }
+            tip1[0u64] = gen.to_u8()
+            store.flush(tip1, gen)?
+        }
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].count == (MAX_COLD_SEGMENTS + 1u64) * 5u64
+
+        // 3. Spend >= 40% of cold coins (20 of 45) -> flush triggers compaction down to 25 live coins.
+        for gen in 1u32..=4u32 {
+            for k in 0u32..5u32 {
+                let _ = store.spend(make_outpoint(gen * 100u32 + k, k))?
+            }
+        }
+        let tip5: [u8; 32] = [5u8; 32]
+        store.flush(tip5, 5u32)?
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].count == (MAX_COLD_SEGMENTS + 1u64) * 5u64 - 20u64
+        assert store.get(make_outpoint(100u32, 0u32))? is .None
+        let live_coin = store.get(make_outpoint(500u32, 0u32))?
+        assert live_coin is .Some(_)
+
+        // 4. Stage an un-flushed hot write, then reopen from MemFs (simulating crash before MANIFEST swap).
+        store.put(make_outpoint(777u32, 0u32), make_entry(777i64, 6u32))
+        let reopened = GenUtxoStore.open("utxo_db", 100u64)?
+        defer reopened.close()
+        assert reopened.tip_hash == tip5
+        assert reopened.tip_height == 5u32
+        assert reopened.get(make_outpoint(777u32, 0u32))? is .None
+        assert reopened.get(make_outpoint(500u32, 0u32))? is .Some(_)
+        assert reopened.get(make_outpoint(100u32, 0u32))? is .None
+    }
+}
+
+test "Sparse cold-segment index hits exact stride boundaries and misses cleanly across 1,100 UTXOs" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_sparse", 2000u64)?
+        defer store.close()
+
+        // Insert 1,100 UTXOs (spans 3 sparse blocks: 0..511, 512..1023, 1024..1099).
+        for k in 1u32..=1100u32 {
+            store.put(make_outpoint(k * 2u32, 0u32), make_entry(k.to_i64() * 1000i64, k))
+        }
+        store.flush([9u8; 32], 1100u32)?
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].sparse_keys.len() == 3u64
+
+        // Probe first, stride boundaries (511, 512, 513, 1023, 1024, 1025), and last.
+        for k in 1u32..=1100u32 {
+            if k == 1u32 || k == 511u32 || k == 512u32 || k == 513u32 || k == 1023u32 || k == 1024u32 || k == 1025u32 || k == 1100u32 {
+                let got = store.get(make_outpoint(k * 2u32, 0u32))?
+                assert got is .Some(_)
+            }
+        }
+        // Misses: below min, odd keys between present even keys, and above max.
+        assert store.get(make_outpoint(0u32, 0u32))? is .None
+        assert store.get(make_outpoint(1025u32, 0u32))? is .None
+        assert store.get(make_outpoint(9999u32, 0u32))? is .None
+
+        // Parallel batch cold lookup (`get_cold_batch`) across 16 keys (hits + misses).
+        let batch_keys = Vec.new<OutPointKey>()
+        for k in 1u32..=12u32 {
+            batch_keys.push(OutPointKey.from_outpoint(make_outpoint(k * 2u32, 0u32)))
+        }
+        batch_keys.push(OutPointKey.from_outpoint(make_outpoint(0u32, 0u32)))
+        batch_keys.push(OutPointKey.from_outpoint(make_outpoint(1025u32, 0u32)))
+        batch_keys.push(OutPointKey.from_outpoint(make_outpoint(9999u32, 0u32)))
+        provide { std.tasks.Tasks.Deterministic } {
+            let res = store.get_cold_batch(batch_keys.view_of())
+            assert res.len() == 15u64
+            for i in 0u64..12u64 {
+                assert res[i] is .Ok(.Some(_))
+            }
+            assert res[12u64] is .Ok(.None)
+            assert res[13u64] is .Ok(.None)
+            assert res[14u64] is .Ok(.None)
+        }
+    }
+}

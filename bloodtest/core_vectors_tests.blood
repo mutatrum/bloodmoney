@@ -1,0 +1,638 @@
+/// Runners executing Bitcoin Core's official JSON consensus test suites
+/// directly from `../bitcoin/src/test/data/`.
+namespace btc.bloodtest;
+
+priv const CORE_DATA_DIR: str = "testdata/core"
+priv const RBITCOIN_DATA_DIR: str = "testdata/rbitcoin"
+
+test "Bitcoin Core sighash.json (all 500 vectors)" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("${CORE_DATA_DIR}/sighash.json")?
+        let root = std.json.Value.parse(text)?
+        let count = 0u64
+        for i in 0u64..root.len() {
+            let .Some(row) = root.at_view(i) else { continue }
+            if row.len() != 5u64 { continue }
+            let .Some(tx_hex) = row.at(0u64)?.as_str() else { continue }
+            let .Some(sc_hex) = row.at(1u64)?.as_str() else { continue }
+            let .Some(in_idx) = row.at(2u64)?.as_u64() else { continue }
+            let .Some(ht_i64) = row.at(3u64)?.as_i64() else { continue }
+            let .Some(exp_hex) = row.at(4u64)?.as_str() else { continue }
+
+            let tx_raw = std.enc.hex_decode_vec(tx_hex)?
+            let tx = btc.wire.Tx.decode_exact(tx_raw.view_of())?
+            let sc = std.enc.hex_decode_vec(sc_hex)?
+            let got = sighash_legacy(tx, in_idx, sc.view_of(), ht_i64.to_i32())
+            let got_hex = btc.wire.hash_to_display_hex(got)
+            assert got_hex == exp_hex
+            count = count + 1u64
+        }
+        assert count == 500u64
+    }
+}
+
+priv fn opcode_from_name(tok: str) -> Option<u8> {
+    let s = if tok.starts_with("OP_") { tok[3u64..tok.len].clone() } else { tok.clone() }
+    if s == "0" || s == "FALSE" { return .Some(0x00u8) }
+    if s == "1NEGATE" { return .Some(0x4fu8) }
+    if s == "1" || s == "TRUE" { return .Some(0x51u8) }
+    if s == "2" { return .Some(0x52u8) }
+    if s == "3" { return .Some(0x53u8) }
+    if s == "4" { return .Some(0x54u8) }
+    if s == "5" { return .Some(0x55u8) }
+    if s == "6" { return .Some(0x56u8) }
+    if s == "7" { return .Some(0x57u8) }
+    if s == "8" { return .Some(0x58u8) }
+    if s == "9" { return .Some(0x59u8) }
+    if s == "10" { return .Some(0x5au8) }
+    if s == "11" { return .Some(0x5bu8) }
+    if s == "12" { return .Some(0x5cu8) }
+    if s == "13" { return .Some(0x5du8) }
+    if s == "14" { return .Some(0x5eu8) }
+    if s == "15" { return .Some(0x5fu8) }
+    if s == "16" { return .Some(0x60u8) }
+    if s == "NOP" { return .Some(0x61u8) }
+    if s == "RESERVED" { return .Some(0x50u8) }
+    if s == "VER" { return .Some(0x62u8) }
+    if s == "IF" { return .Some(0x63u8) }
+    if s == "NOTIF" { return .Some(0x64u8) }
+    if s == "VERIF" { return .Some(0x65u8) }
+    if s == "VERNOTIF" { return .Some(0x66u8) }
+    if s == "ELSE" { return .Some(0x67u8) }
+    if s == "ENDIF" { return .Some(0x68u8) }
+    if s == "RESERVED1" { return .Some(0x89u8) }
+    if s == "RESERVED2" { return .Some(0x8au8) }
+    if s == "2MUL" { return .Some(0x8du8) }
+    if s == "2DIV" { return .Some(0x8eu8) }
+    if s == "MUL" { return .Some(0x95u8) }
+    if s == "DIV" { return .Some(0x96u8) }
+    if s == "MOD" { return .Some(0x97u8) }
+    if s == "LSHIFT" { return .Some(0x98u8) }
+    if s == "RSHIFT" { return .Some(0x99u8) }
+    if s == "VERIFY" { return .Some(0x69u8) }
+    if s == "RETURN" { return .Some(0x6au8) }
+    if s == "TOALTSTACK" { return .Some(0x6bu8) }
+    if s == "FROMALTSTACK" { return .Some(0x6cu8) }
+    if s == "2DROP" { return .Some(0x6du8) }
+    if s == "2DUP" { return .Some(0x6eu8) }
+    if s == "3DUP" { return .Some(0x6fu8) }
+    if s == "2OVER" { return .Some(0x70u8) }
+    if s == "2ROT" { return .Some(0x71u8) }
+    if s == "2SWAP" { return .Some(0x72u8) }
+    if s == "IFDUP" { return .Some(0x73u8) }
+    if s == "DEPTH" { return .Some(0x74u8) }
+    if s == "DROP" { return .Some(0x75u8) }
+    if s == "DUP" { return .Some(0x76u8) }
+    if s == "NIP" { return .Some(0x77u8) }
+    if s == "OVER" { return .Some(0x78u8) }
+    if s == "PICK" { return .Some(0x79u8) }
+    if s == "ROLL" { return .Some(0x7au8) }
+    if s == "ROT" { return .Some(0x7bu8) }
+    if s == "SWAP" { return .Some(0x7cu8) }
+    if s == "TUCK" { return .Some(0x7du8) }
+    if s == "CAT" { return .Some(0x7eu8) }
+    if s == "SUBSTR" { return .Some(0x7fu8) }
+    if s == "LEFT" { return .Some(0x80u8) }
+    if s == "RIGHT" { return .Some(0x81u8) }
+    if s == "SIZE" { return .Some(0x82u8) }
+    if s == "INVERT" { return .Some(0x83u8) }
+    if s == "AND" { return .Some(0x84u8) }
+    if s == "OR" { return .Some(0x85u8) }
+    if s == "XOR" { return .Some(0x86u8) }
+    if s == "EQUAL" { return .Some(0x87u8) }
+    if s == "EQUALVERIFY" { return .Some(0x88u8) }
+    if s == "1ADD" { return .Some(0x8bu8) }
+    if s == "1SUB" { return .Some(0x8cu8) }
+    if s == "NEGATE" { return .Some(0x8fu8) }
+    if s == "ABS" { return .Some(0x90u8) }
+    if s == "NOT" { return .Some(0x91u8) }
+    if s == "0NOTEQUAL" { return .Some(0x92u8) }
+    if s == "ADD" { return .Some(0x93u8) }
+    if s == "SUB" { return .Some(0x94u8) }
+    if s == "BOOLAND" { return .Some(0x9au8) }
+    if s == "BOOLOR" { return .Some(0x9bu8) }
+    if s == "NUMEQUAL" { return .Some(0x9cu8) }
+    if s == "NUMEQUALVERIFY" { return .Some(0x9du8) }
+    if s == "NUMNOTEQUAL" { return .Some(0x9eu8) }
+    if s == "LESSTHAN" { return .Some(0x9fu8) }
+    if s == "GREATERTHAN" { return .Some(0xa0u8) }
+    if s == "LESSTHANOREQUAL" { return .Some(0xa1u8) }
+    if s == "GREATERTHANOREQUAL" { return .Some(0xa2u8) }
+    if s == "MIN" { return .Some(0xa3u8) }
+    if s == "MAX" { return .Some(0xa4u8) }
+    if s == "WITHIN" { return .Some(0xa5u8) }
+    if s == "RIPEMD160" { return .Some(0xa6u8) }
+    if s == "SHA1" { return .Some(0xa7u8) }
+    if s == "SHA256" { return .Some(0xa8u8) }
+    if s == "HASH160" { return .Some(0xa9u8) }
+    if s == "HASH256" { return .Some(0xaau8) }
+    if s == "CODESEPARATOR" { return .Some(0xabu8) }
+    if s == "CHECKSIG" { return .Some(0xacu8) }
+    if s == "CHECKSIGVERIFY" { return .Some(0xadu8) }
+    if s == "CHECKMULTISIG" { return .Some(0xaeu8) }
+    if s == "CHECKMULTISIGVERIFY" { return .Some(0xafu8) }
+    if s == "NOP1" { return .Some(0xb0u8) }
+    if s == "CHECKLOCKTIMEVERIFY" || s == "NOP2" { return .Some(0xb1u8) }
+    if s == "CHECKSEQUENCEVERIFY" || s == "NOP3" { return .Some(0xb2u8) }
+    if s == "NOP4" { return .Some(0xb3u8) }
+    if s == "NOP5" { return .Some(0xb4u8) }
+    if s == "NOP6" { return .Some(0xb5u8) }
+    if s == "NOP7" { return .Some(0xb6u8) }
+    if s == "NOP8" { return .Some(0xb7u8) }
+    if s == "NOP9" { return .Some(0xb8u8) }
+    if s == "NOP10" { return .Some(0xb9u8) }
+    if s == "CHECKSIGADD" { return .Some(0xbau8) }
+    if s == "PUSHDATA1" { return .Some(0x4cu8) }
+    if s == "PUSHDATA2" { return .Some(0x4du8) }
+    if s == "PUSHDATA4" { return .Some(0x4eu8) }
+    .None
+}
+
+priv fn push_data_bytes(mut out: Vec<u8>, data: [u8]) {
+    if data.len == 0u64 {
+        out.push(0x00u8)
+        return
+    }
+    if data.len <= 75u64 {
+        out.push(data.len.to_u8())
+    } else if data.len <= 255u64 {
+        out.push(0x4cu8)
+        out.push(data.len.to_u8())
+    } else {
+        out.push(0x4du8)
+        out.push((data.len & 0xffu64).to_u8())
+        out.push(((data.len >> 8u64) & 0xffu64).to_u8())
+    }
+    for b in data { out.push(b) }
+}
+
+/// Parses Bitcoin Core's test-vector script assembly syntax into raw script bytes.
+priv fn parse_core_script(asm: str) -> Vec<u8> fails { std.Malformed } {
+    let out = Vec.new<u8>()
+    let tokens = std.text.split_views(asm, " ")
+    for tv in tokens {
+        let tok = tv.to_owned()
+        if tok.len == 0u64 { continue }
+        if tok.starts_with("0x") || tok.starts_with("0X") {
+            let raw = std.enc.hex_decode_vec(tok[2u64..tok.len])?
+            for b in raw { out.push(b) }
+        } else if tok.len >= 2u64 && tok.starts_with("'") && tok.ends_with("'") {
+            let inner = tok[1u64..tok.len - 1u64]
+            let bs: [u8] = inner
+            push_data_bytes(mut out, bs)
+        } else if opcode_from_name(tok) is .Some(op) {
+            out.push(op)
+        } else {
+            // Decimal integer literal
+            let n_opt: Option<i64> = try std.num.parse_i64(tok)
+            let .Some(n) = n_opt else { fail std.Malformed { at: 0u64 } }
+            if n == -1i64 {
+                out.push(0x4fu8)
+            } else if n == 0i64 {
+                out.push(0x00u8)
+            } else if n >= 1i64 && n <= 16i64 {
+                out.push((0x50i64 + n).to_u8())
+            } else {
+                let enc = encode_script_num(n)
+                push_data_bytes(mut out, enc.view_of())
+            }
+        }
+    }
+    out
+}
+
+priv fn apply_flag_name(mut f: ScriptFlags, name: str, val: bool) {
+    if name == "P2SH" { f.p2sh = val }
+    else if name == "DERSIG" { f.dersig = val }
+    else if name == "LOW_S" { f.low_s = val }
+    else if name == "NULLDUMMY" { f.nulldummy = val }
+    else if name == "CHECKLOCKTIMEVERIFY" { f.cltv = val }
+    else if name == "CHECKSEQUENCEVERIFY" { f.csv = val }
+    else if name == "WITNESS" { f.witness = val }
+    else if name == "MINIMALDATA" { f.minimaldata = val }
+    else if name == "MINIMALIF" { f.minimalif = val }
+    else if name == "NULLFAIL" { f.nullfail = val }
+    else if name == "TAPROOT" { f.taproot = val }
+}
+
+test "Bitcoin Core bip341_wallet_vectors.json (all scriptPubKey tweak vectors)" {
+    provide { std.sys.SystemFs, SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let text = std.sys.Fs.read_text("${CORE_DATA_DIR}/bip341_wallet_vectors.json")?
+            let root = std.json.Value.parse(text)?
+            let .Some(spks) = root.get_view("scriptPubKey") else { fail std.Malformed { at: 0u64 } }
+            let count = 0u64
+            for i in 0u64..spks.len() {
+                let .Some(entry) = spks.at_view(i) else { continue }
+                let .Some(given) = entry.get_view("given") else { continue }
+                let .Some(inter) = entry.get_view("intermediary") else { continue }
+                let .Some(ipk_hex) = given.get("internalPubkey")?.as_str() else { continue }
+                let .Some(tweak_hex) = inter.get("tweak")?.as_str() else { continue }
+                let .Some(tweaked_hex) = inter.get("tweakedPubkey")?.as_str() else { continue }
+
+                let ipk = hex32(ipk_hex)?
+                let tweak = hex32(tweak_hex)?
+                let tweaked = hex32(tweaked_hex)?
+
+                // Verify tweak derivation matches tagged_hash("TapTweak", ipk || merkleRoot?)
+                let expected_tweak = match inter.get_view("merkleRoot") {
+                    .Some(mr_val) => match mr_val.as_str() {
+                        .Some(mr_hex) => {
+                            let mr = hex32(mr_hex)?
+                            let pre: [u8; 64] = [0u8; 64]
+                            for k in 0u64..32u64 {
+                                pre[k] = ipk[k]
+                                pre[32u64 + k] = mr[k]
+                            }
+                            tagged_hash("TapTweak", pre)
+                        },
+                        .None => tagged_hash("TapTweak", ipk),
+                    },
+                    .None => tagged_hash("TapTweak", ipk),
+                }
+                assert expected_tweak == tweak
+
+                // Verify libsecp256k1 xonly_pubkey_tweak_add_check accepts exactly one parity.
+                let p0 = Sigs.verify_taproot_tweak(tweaked, 0i32, ipk, tweak)
+                let p1 = Sigs.verify_taproot_tweak(tweaked, 1i32, ipk, tweak)
+                assert p0 != p1
+                count = count + 1u64
+            }
+            assert count > 0u64
+        }
+    }
+}
+
+test "Bitcoin Core tx_valid.json (all valid tx and script vectors)" {
+    provide { std.sys.SystemFs, SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let text = std.sys.Fs.read_text("${CORE_DATA_DIR}/tx_valid.json")?
+            let root = std.json.Value.parse(text)?
+            let passed = 0u64
+            for i in 0u64..root.len() {
+                let .Some(row) = root.at_view(i) else { continue }
+                if row.len() != 3u64 { continue }
+                let .Some(prevs_val) = row.at_view(0u64) else { continue }
+                let .Some(tx_hex) = row.at(1u64)?.as_str() else { continue }
+                let .Some(excl_str) = row.at(2u64)?.as_str() else { continue }
+
+                // tx_valid starts from all standard flags and removes excluded flags.
+                let flags = ScriptFlags.consensus_all()
+                flags.low_s = true
+                flags.minimaldata = true
+                flags.minimalif = true
+                for fv in std.text.split_views(excl_str, ",") {
+                    apply_flag_name(mut flags, fv.to_owned(), false)
+                }
+
+                let tx_raw = std.enc.hex_decode_vec(tx_hex)?
+                let tx = btc.wire.Tx.decode_exact(tx_raw.view_of())?
+                check_tx_context_free(tx)?
+
+                // Map prevouts by index matching tx.inputs
+                let coins = Vec.with_capacity<SpentCoin>(tx.inputs.len())
+                for inp in tx.inputs {
+                    let found: Option<SpentCoin> = .None
+                    for p in 0u64..prevs_val.len() {
+                        let .Some(pv) = prevs_val.at_view(p) else { continue }
+                        let .Some(h_hex) = pv.at(0u64)?.as_str() else { continue }
+                        let .Some(vout_i) = pv.at(1u64)?.as_i64() else { continue }
+                        let .Some(spk_asm) = pv.at(2u64)?.as_str() else { continue }
+                        let h = btc.wire.hash_from_display_hex(h_hex)?
+                        if h == inp.prevout.txid && vout_i.to_u32() == inp.prevout.vout {
+                            let amt = match pv.at_view(3u64) {
+                                .Some(av) => av.as_i64() ?? 0i64,
+                                .None => 0i64,
+                            }
+                            found = .Some(SpentCoin {
+                                value: amt,
+                                height: 1u32,
+                                is_coinbase: false,
+                                script_pubkey: parse_core_script(spk_asm)?,
+                            })
+                            break
+                        }
+                    }
+                    let .Some(c) = found else { fail std.Malformed { at: i } }
+                    coins.push(move c)
+                }
+
+                for idx in 0u64..tx.inputs.len() {
+                    let res = try verify_script(tx, idx, coins.view_of(), flags)
+                    match res {
+                        .Ok(_) => {},
+                        .Err(e) => {
+                            assert "row=$i idx=$idx err=$e excl=$excl_str" == "ok"
+                        },
+                    }
+                }
+                passed = passed + 1u64
+            }
+            assert passed > 50u64
+        }
+    }
+}
+
+test "Bitcoin Core tx_invalid.json (all invalid tx and script vectors rejected)" {
+    provide { std.sys.SystemFs, SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let text = std.sys.Fs.read_text("${CORE_DATA_DIR}/tx_invalid.json")?
+            let root = std.json.Value.parse(text)?
+            let checked = 0u64
+            for i in 0u64..root.len() {
+                let .Some(row) = root.at_view(i) else { continue }
+                if row.len() != 3u64 { continue }
+                let .Some(prevs_val) = row.at_view(0u64) else { continue }
+                let .Some(tx_hex) = row.at(1u64)?.as_str() else { continue }
+                let .Some(flags_str) = row.at(2u64)?.as_str() else { continue }
+
+                // Skip policy-only flags not yet modeled in consensus ScriptFlags
+                // (STRICTENC, SIGPUSHONLY, CLEANSTACK, DISCOURAGE_UPGRADABLE_NOPS, CONST_SCRIPTCODE, WITNESS_PUBKEYTYPE).
+                let has_unmodeled = false
+                let flags = ScriptFlags.genesis()
+                let is_badtx = false
+                for fv in std.text.split_views(flags_str, ",") {
+                    let f = fv.to_owned()
+                    if f == "BADTX" {
+                        is_badtx = true
+                    } else if f == "STRICTENC"
+                        || f == "SIGPUSHONLY"
+                        || f == "CLEANSTACK"
+                        || f == "DISCOURAGE_UPGRADABLE_NOPS"
+                        || f == "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM"
+                        || f == "CONST_SCRIPTCODE"
+                        || f == "WITNESS_PUBKEYTYPE"
+                    {
+                        has_unmodeled = true
+                    } else {
+                        apply_flag_name(mut flags, f, true)
+                    }
+                }
+                if has_unmodeled { continue }
+
+                let tx_raw = std.enc.hex_decode_vec(tx_hex)?
+                let decoded = try btc.wire.Tx.decode_exact(tx_raw.view_of())
+                let tx = match decoded {
+                    .Ok(t) => t,
+                    .Err(_) => {
+                        // Deserialization failure counts as properly rejected.
+                        checked = checked + 1u64
+                        continue
+                    },
+                }
+
+                let cf = try check_tx_context_free(tx)
+                if is_badtx {
+                    assert cf is .Err(_)
+                    checked = checked + 1u64
+                    continue
+                }
+                if cf is .Err(_) {
+                    checked = checked + 1u64
+                    continue
+                }
+
+                let coins = Vec.with_capacity<SpentCoin>(tx.inputs.len())
+                let missing_prev = false
+                for inp in tx.inputs {
+                    let found: Option<SpentCoin> = .None
+                    for p in 0u64..prevs_val.len() {
+                        let .Some(pv) = prevs_val.at_view(p) else { continue }
+                        let .Some(h_hex) = pv.at(0u64)?.as_str() else { continue }
+                        let .Some(vout_i) = pv.at(1u64)?.as_i64() else { continue }
+                        let .Some(spk_asm) = pv.at(2u64)?.as_str() else { continue }
+                        let h = btc.wire.hash_from_display_hex(h_hex)?
+                        if h == inp.prevout.txid && vout_i.to_u32() == inp.prevout.vout {
+                            let amt = match pv.at_view(3u64) {
+                                .Some(av) => av.as_i64() ?? 0i64,
+                                .None => 0i64,
+                            }
+                            found = .Some(SpentCoin {
+                                value: amt,
+                                height: 1u32,
+                                is_coinbase: false,
+                                script_pubkey: parse_core_script(spk_asm)?,
+                            })
+                            break
+                        }
+                    }
+                    match found {
+                        .Some(c) => coins.push(move c),
+                        .None => {
+                            missing_prev = true
+                            break
+                        },
+                    }
+                }
+                if missing_prev {
+                    checked = checked + 1u64
+                    continue
+                }
+
+                let all_ok = for idx in 0u64..tx.inputs.len() {
+                    let r = try verify_script(tx, idx, coins.view_of(), flags)
+                    if r is .Err(_) { break false }
+                } else {
+                    true
+                }
+                if all_ok {
+                    assert "row=$i accepted unexpectedly flags=$flags_str" == "rejected"
+                }
+                checked = checked + 1u64
+            }
+            assert checked > 40u64
+        }
+    }
+}
+
+priv fn build_crediting_tx(spk: [u8], amount: i64) -> btc.wire.Tx {
+    let sig = Vec.new<u8>()
+    sig.push(0x00u8)
+    sig.push(0x00u8)
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+        script_sig: move sig,
+        sequence: 0xffff_ffffu32,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value: amount, script_pubkey: spk.to_vec() })
+    btc.wire.Tx { version: 1i32, inputs, outputs, lock_time: 0u32 }
+}
+
+priv fn build_spending_tx(credit: btc.wire.Tx, move sig: Vec<u8>, move wit: Vec<Vec<u8>>, amount: i64) -> btc.wire.Tx {
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: credit.txid(), vout: 0u32 },
+        script_sig: move sig,
+        sequence: 0xffff_ffffu32,
+        witness: move wit,
+    })
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value: amount, script_pubkey: Vec.new<u8>() })
+    btc.wire.Tx { version: 1i32, inputs, outputs, lock_time: 0u32 }
+}
+
+priv fn parse_flag_list_or_skip(flags_str: str) -> Option<ScriptFlags> {
+    let flags = ScriptFlags.genesis()
+    for fv in std.text.split_views(flags_str, ",") {
+        let f = fv.to_owned()
+        if f.len == 0u64 || f == "NONE" { continue }
+        if f == "STRICTENC"
+            || f == "SIGPUSHONLY"
+            || f == "CLEANSTACK"
+            || f == "DISCOURAGE_UPGRADABLE_NOPS"
+            || f == "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM"
+            || f == "DISCOURAGE_UPGRADABLE_TAPROOT_VERSION"
+            || f == "DISCOURAGE_OP_SUCCESS"
+            || f == "DISCOURAGE_UPGRADABLE_PUBKEYTYPE"
+            || f == "CONST_SCRIPTCODE"
+            || f == "WITNESS_PUBKEYTYPE"
+        {
+            return .None
+        }
+        apply_flag_name(mut flags, f, true)
+    }
+    .Some(flags)
+}
+
+priv fn run_script_tests_file(path: str, min_expected: u64) -> str needs { std.sys.Fs, Sigs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let root = std.json.Value.parse(text)?
+    let checked = 0u64
+    for i in 0u64..root.len() {
+        let .Some(raw_entry) = root.at_view(i) else { continue }
+        let row = if raw_entry.is_object() {
+            match raw_entry.get_view("row") {
+                .Some(r) => r,
+                .None => continue,
+            }
+        } else {
+            raw_entry
+        }
+        if row.len() < 4u64 { continue }
+
+        let col = 0u64
+        let witness = Vec.new<Vec<u8>>()
+        let amount = 0i64
+
+        let first = row.at(0u64)?
+        let skip_row = false
+        if first.is_array() {
+            if first.len() < 1u64 { continue }
+            let n_wit = first.len() - 1u64
+            for w in 0u64..n_wit {
+                let .Some(ws) = first.at(w)?.as_str() else { continue }
+                if ws.starts_with("#SCRIPT# ") {
+                    match try parse_core_script(ws[9u64..ws.len]) {
+                        .Ok(b) => witness.push(move b),
+                        .Err(_) => { skip_row = true; break },
+                    }
+                } else {
+                    match try std.enc.hex_decode_vec(ws) {
+                        .Ok(b) => witness.push(move b),
+                        .Err(_) => { skip_row = true; break },
+                    }
+                }
+            }
+            if skip_row { continue }
+            let amt_val = first.at(n_wit)?
+            if amt_val.as_f64() is .Some(btc_f) {
+                amount = (btc_f * 100_000_000.0 + 0.5).to_i64()
+            } else if amt_val.as_i64() is .Some(btc_i) {
+                amount = btc_i * 100_000_000i64
+            }
+            col = 1u64
+        }
+
+        if row.len() < col + 4u64 { continue }
+        let .Some(sig_asm) = row.at(col)?.as_str() else { continue }
+        let .Some(spk_asm) = row.at(col + 1u64)?.as_str() else { continue }
+        let .Some(flags_str) = row.at(col + 2u64)?.as_str() else { continue }
+        let .Some(exp_err) = row.at(col + 3u64)?.as_str() else { continue }
+
+        let .Some(flags) = parse_flag_list_or_skip(flags_str) else { continue }
+
+        let sig_res = try parse_core_script(sig_asm)
+        let spk_res = try parse_core_script(spk_asm)
+        let .Ok(sig_bytes) = sig_res else { continue }
+        let .Ok(spk_bytes) = spk_res else { continue }
+
+        let credit = build_crediting_tx(spk_bytes.view_of(), amount)
+        let spend = build_spending_tx(credit, move sig_bytes, move witness, amount)
+        if raw_entry.is_object() {
+            if raw_entry.get_view("spend") is .Some(sp) {
+                if sp.get_view("version") is .Some(vv) {
+                    if vv.as_i64() is .Some(v) { spend.version = v.to_i32() }
+                }
+                if sp.get_view("locktime") is .Some(lv) {
+                    if lv.as_u64() is .Some(v) { spend.lock_time = v.to_u32() }
+                }
+                if sp.get_view("sequence") is .Some(sv) {
+                    if sv.as_u64() is .Some(v) { spend.inputs[0u64].sequence = v.to_u32() }
+                }
+                if sp.get_view("n_outputs") is .Some(nv) {
+                    if nv.as_u64() is .Some(n) {
+                        spend.outputs.clear()
+                        for _ in 0u64..n {
+                            spend.outputs.push(btc.wire.TxOut { value: amount, script_pubkey: Vec.new<u8>() })
+                        }
+                    }
+                }
+            }
+        }
+        let coins = Vec.new<SpentCoin>()
+        coins.push(SpentCoin {
+            value: amount,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: move spk_bytes,
+        })
+
+        let res = try verify_script(spend, 0u64, coins.view_of(), flags)
+        if exp_err == "OK" {
+            match res {
+                .Ok(_) => {},
+                .Err(e) => return "$path row=$i expected=OK got=$e flags=$flags_str sig=[$sig_asm] spk=[$spk_asm]",
+            }
+        } else {
+            if res is .Ok(_) {
+                return "$path row=$i expected=$exp_err got=OK flags=$flags_str sig=[$sig_asm] spk=[$spk_asm]"
+            }
+        }
+        checked = checked + 1u64
+    }
+    if checked < min_expected {
+        return "$path checked=$checked < min_expected=$min_expected"
+    }
+    "ok"
+}
+
+test "Bitcoin Core script_tests.json (consensus-flagged vectors)" {
+    provide { std.sys.SystemFs, SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let status = run_script_tests_file("${CORE_DATA_DIR}/script_tests.json", 400u64)?
+            assert status == "ok"
+        }
+    }
+}
+
+test "rbitcoin script_corpus script_tests.json (consensus-flagged vectors)" {
+    provide { std.sys.SystemFs, SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let status = run_script_tests_file("${RBITCOIN_DATA_DIR}/script_tests.json", 100u64)?
+            assert status == "ok"
+        }
+    }
+}

@@ -1,0 +1,5 @@
+/// Pure Bitcoin wire codecs, primitives, and double-SHA256 / Merkle helpers.
+Package {
+    name: "wire"
+    caps: []
+}

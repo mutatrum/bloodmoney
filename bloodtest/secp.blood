@@ -1,0 +1,282 @@
+/// Narrow trusted FFI bindings to Bitcoin Core's `libsecp256k1` for ECDSA (strict + lax DER),
+/// lower-S normalization, BIP340 Schnorr verification, and BIP341 Taproot tweak verification.
+namespace btc.bloodtest;
+
+priv const CONTEXT_FLAG_VERIFY: u32 = 0x0101u32
+
+/// Linear handle owning a `secp256k1_context *` for verification.
+@repr(transparent)
+pub linear struct SecpContext {
+    priv raw: u64,
+}
+
+/// Narrow `extern service` binding only verification symbols from `libsecp256k1`.
+/// Read-only verification calls take the raw `const secp256k1_context *` handle (`u64`)
+/// so `Sigs.Secp` can be `shareable` and lock-free across `std.tasks.par_map` workers
+/// while `SecpContext` retains linear ownership of creation/destruction.
+pub shareable extern service SecpNative {
+    priv fn context_create(flags: u32) -> Option<SecpContext> = "secp256k1_context_create";
+    priv fn context_destroy(ctx: SecpContext) = "secp256k1_context_destroy";
+
+    priv fn ec_pubkey_parse(
+        ctx: u64,
+        @ptr mut pubkey: [u8],
+        input: [u8],
+    ) -> i32 = "secp256k1_ec_pubkey_parse";
+
+    priv fn ecdsa_signature_parse_compact(
+        ctx: u64,
+        @ptr mut sig: [u8],
+        @ptr input64: [u8],
+    ) -> i32 = "secp256k1_ecdsa_signature_parse_compact";
+
+    priv fn ecdsa_signature_parse_der(
+        ctx: u64,
+        @ptr mut sig: [u8],
+        input: [u8],
+    ) -> i32 = "secp256k1_ecdsa_signature_parse_der";
+
+    priv fn ecdsa_signature_normalize(
+        ctx: u64,
+        @ptr mut sigout: [u8],
+        @ptr sigin: [u8],
+    ) -> i32 = "secp256k1_ecdsa_signature_normalize";
+
+    priv fn ecdsa_verify(
+        ctx: u64,
+        @ptr sig: [u8],
+        @ptr msghash32: [u8],
+        @ptr pubkey: [u8],
+    ) -> i32 = "secp256k1_ecdsa_verify";
+
+    priv fn xonly_pubkey_parse(
+        ctx: u64,
+        @ptr mut pubkey: [u8],
+        @ptr input32: [u8],
+    ) -> i32 = "secp256k1_xonly_pubkey_parse";
+
+    priv fn xonly_pubkey_tweak_add_check(
+        ctx: u64,
+        @ptr tweaked_pubkey32: [u8],
+        tweaked_pk_parity: i32,
+        @ptr internal_pubkey: [u8],
+        @ptr tweak32: [u8],
+    ) -> i32 = "secp256k1_xonly_pubkey_tweak_add_check";
+
+    priv fn schnorrsig_verify(
+        ctx: u64,
+        @ptr sig64: [u8],
+        msg: [u8],
+        @ptr pubkey: [u8],
+    ) -> i32 = "secp256k1_schnorrsig_verify";
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SecpError {
+    ContextCreateFailed,
+}
+
+pub fn SecpContext.open() -> SecpContext needs { SecpNative } fails { SecpError } {
+    match SecpNative.context_create(CONTEXT_FLAG_VERIFY) {
+        .Some(ctx) => ctx,
+        .None => fail SecpError.ContextCreateFailed,
+    }
+}
+
+pub fn SecpContext.close(move ctx: SecpContext) needs { SecpNative } {
+    SecpNative.context_destroy(ctx)
+    let SecpContext { raw } = ctx
+    let _ = raw
+}
+
+/// Returns the read-only `const secp256k1_context *` handle for use in `Sigs.Secp`.
+/// Caller must keep `ctx` alive (via `defer ctx.close()`) for the duration of the `provide` block.
+pub fn SecpContext.handle(ctx: SecpContext) -> u64 {
+    ctx.raw
+}
+
+/// Pure-Blood port of Bitcoin Core's `ecdsa_signature_parse_der_lax` (`contrib/lax_der_parsing.c`).
+/// Extracts `(r, s)` into a 64-byte compact buffer (or returns `false` if structurally unparseable).
+/// Overflowing `r`/`s` values (> 32 bytes after stripping leading zeros) yield an all-zero compact
+/// signature that parses cleanly but always fails verification, matching Core's consensus behavior.
+pub fn parse_der_lax_to_compact(input: [u8]) -> Option<[u8; 64]> {
+    let inputlen = input.len
+    let pos = 0u64
+
+    // Sequence tag byte (0x30)
+    if pos == inputlen || input[pos] != 0x30u8 { return .None }
+    pos = pos + 1u64
+
+    // Sequence length bytes
+    if pos == inputlen { return .None }
+    let lenbyte = input[pos].to_u64()
+    pos = pos + 1u64
+    if (lenbyte & 0x80u64) != 0u64 {
+        lenbyte = lenbyte - 0x80u64
+        if lenbyte > inputlen - pos { return .None }
+        pos = pos + lenbyte
+    }
+
+    // Integer tag byte for R (0x02)
+    if pos == inputlen || input[pos] != 0x02u8 { return .None }
+    pos = pos + 1u64
+
+    // Integer length for R
+    if pos == inputlen { return .None }
+    let rlen = 0u64
+    lenbyte = input[pos].to_u64()
+    pos = pos + 1u64
+    if (lenbyte & 0x80u64) != 0u64 {
+        lenbyte = lenbyte - 0x80u64
+        if lenbyte > inputlen - pos { return .None }
+        while lenbyte > 0u64 && input[pos] == 0u8 {
+            pos = pos + 1u64
+            lenbyte = lenbyte - 1u64
+        }
+        if lenbyte >= 8u64 { return .None }
+        while lenbyte > 0u64 {
+            rlen = (rlen << 8u64) + input[pos].to_u64()
+            pos = pos + 1u64
+            lenbyte = lenbyte - 1u64
+        }
+    } else {
+        rlen = lenbyte
+    }
+    if rlen > inputlen - pos { return .None }
+    let rpos = pos
+    pos = pos + rlen
+
+    // Integer tag byte for S (0x02)
+    if pos == inputlen || input[pos] != 0x02u8 { return .None }
+    pos = pos + 1u64
+
+    // Integer length for S
+    if pos == inputlen { return .None }
+    let slen = 0u64
+    lenbyte = input[pos].to_u64()
+    pos = pos + 1u64
+    if (lenbyte & 0x80u64) != 0u64 {
+        lenbyte = lenbyte - 0x80u64
+        if lenbyte > inputlen - pos { return .None }
+        while lenbyte > 0u64 && input[pos] == 0u8 {
+            pos = pos + 1u64
+            lenbyte = lenbyte - 1u64
+        }
+        if lenbyte >= 8u64 { return .None }
+        while lenbyte > 0u64 {
+            slen = (slen << 8u64) + input[pos].to_u64()
+            pos = pos + 1u64
+            lenbyte = lenbyte - 1u64
+        }
+    } else {
+        slen = lenbyte
+    }
+    if slen > inputlen - pos { return .None }
+    let spos = pos
+
+    // Strip leading zero bytes in R and S
+    while rlen > 0u64 && input[rpos] == 0u8 {
+        rlen = rlen - 1u64
+        rpos = rpos + 1u64
+    }
+    while slen > 0u64 && input[spos] == 0u8 {
+        slen = slen - 1u64
+        spos = spos + 1u64
+    }
+
+    let tmpsig: [u8; 64] = [0u8; 64]
+    if rlen > 32u64 || slen > 32u64 {
+        return .Some(tmpsig)
+    }
+    for i in 0u64..rlen {
+        tmpsig[32u64 - rlen + i] = input[rpos + i]
+    }
+    for i in 0u64..slen {
+        tmpsig[64u64 - slen + i] = input[spos + i]
+    }
+    .Some(tmpsig)
+}
+
+/// Verification policy flags for ECDSA DER verification.
+@derive(Copy, std.Eq, std.Show)
+pub struct EcdsaFlags {
+    pub strict_der: bool,
+    pub require_low_s: bool,
+}
+
+/// Verifies a DER-encoded ECDSA signature against a 32-byte sighash and SEC1 public key.
+/// - `flags.strict_der`: when `true` (BIP66), uses `secp256k1_ecdsa_signature_parse_der`;
+///   when `false` (pre-BIP66), uses `parse_der_lax_to_compact`.
+/// - `flags.require_low_s`: when `true`, rejects high-S signatures; when `false` (consensus),
+///   normalizes high-S to lower-S before calling `secp256k1_ecdsa_verify`.
+pub fn verify_ecdsa_der_raw(
+    ctx: u64,
+    sig_der: [u8],
+    msghash32: [u8; 32],
+    pubkey_bytes: [u8],
+    flags: EcdsaFlags,
+) -> bool needs { SecpNative } {
+    if pubkey_bytes.len != 33u64 && pubkey_bytes.len != 65u64 {
+        return false
+    }
+    let pk: [u8; 64] = [0u8; 64]
+    if SecpNative.ec_pubkey_parse(ctx, mut pk, pubkey_bytes) != 1i32 {
+        return false
+    }
+
+    let sig: [u8; 64] = [0u8; 64]
+    if flags.strict_der {
+        if SecpNative.ecdsa_signature_parse_der(ctx, mut sig, sig_der) != 1i32 {
+            return false
+        }
+    } else {
+        let compact = match parse_der_lax_to_compact(sig_der) {
+            .Some(c) => c,
+            .None => return false,
+        }
+        if SecpNative.ecdsa_signature_parse_compact(ctx, mut sig, compact) != 1i32 {
+            return false
+        }
+    }
+
+    let norm: [u8; 64] = [0u8; 64]
+    let was_high_s = SecpNative.ecdsa_signature_normalize(ctx, mut norm, sig)
+    if flags.require_low_s && was_high_s != 0i32 {
+        return false
+    }
+    SecpNative.ecdsa_verify(ctx, norm, msghash32, pk) == 1i32
+}
+
+/// Verifies a 64-byte BIP340 Schnorr signature against `msg` and a 32-byte x-only pubkey.
+pub fn verify_schnorr_raw(
+    ctx: u64,
+    sig64: [u8; 64],
+    msg: [u8],
+    xonly_pk32: [u8; 32],
+) -> bool needs { SecpNative } {
+    let xpk: [u8; 64] = [0u8; 64]
+    if SecpNative.xonly_pubkey_parse(ctx, mut xpk, xonly_pk32) != 1i32 {
+        return false
+    }
+    SecpNative.schnorrsig_verify(ctx, sig64, msg, xpk) == 1i32
+}
+
+/// Verifies a BIP341 Taproot output key commitment:
+/// checks that `tweaked_pk32` (with parity `tweaked_parity` in `{0, 1}`) equals
+/// `internal_pk32 + tweak32 * G`.
+pub fn verify_taproot_tweak_raw(
+    ctx: u64,
+    tweaked_pk32: [u8; 32],
+    tweaked_parity: i32,
+    internal_pk32: [u8; 32],
+    tweak32: [u8; 32],
+) -> bool needs { SecpNative } {
+    if tweaked_parity != 0i32 && tweaked_parity != 1i32 {
+        return false
+    }
+    let ipk: [u8; 64] = [0u8; 64]
+    if SecpNative.xonly_pubkey_parse(ctx, mut ipk, internal_pk32) != 1i32 {
+        return false
+    }
+    SecpNative.xonly_pubkey_tweak_add_check(ctx, tweaked_pk32, tweaked_parity, ipk, tweak32) == 1i32
+}

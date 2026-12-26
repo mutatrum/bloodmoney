@@ -1,0 +1,9 @@
+/// Consensus rules, PoW / difficulty retargeting, HeaderChain, and Coins service.
+Package {
+    name: "bloodline"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

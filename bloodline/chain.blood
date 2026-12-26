@@ -1,0 +1,442 @@
+/// Chain parameters, HeaderChain tree, MTP, block locator, and header persistence.
+namespace btc.bloodline;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ChainId {
+    Mainnet,
+    Testnet3,
+    Testnet4,
+    Testnet5,
+    Signet,
+    Regtest,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChainParams {
+    pub id: ChainId,
+    pub magic: [u8; 4],
+    pub default_port: u16,
+    pub pow_limit: uint.U256,
+    pub pow_limit_bits: u32,
+    pub pow_no_retargeting: bool,
+    pub allow_min_difficulty_blocks: bool,
+    pub enforce_bip94: bool,
+    pub genesis: btc.wire.Header,
+}
+
+priv fn genesis_merkle_root() -> [u8; 32] {
+    // 3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a (internal order)
+    [
+        0x3bu8, 0xa3u8, 0xedu8, 0xfdu8, 0x7au8, 0x7bu8, 0x12u8, 0xb2u8,
+        0x7au8, 0xc7u8, 0x2cu8, 0x3eu8, 0x67u8, 0x76u8, 0x8fu8, 0x61u8,
+        0x7fu8, 0xc8u8, 0x1bu8, 0xc3u8, 0x88u8, 0x8au8, 0x51u8, 0x32u8,
+        0x3au8, 0x9fu8, 0xb8u8, 0xaau8, 0x4bu8, 0x1eu8, 0x5eu8, 0x4au8,
+    ]
+}
+
+priv fn testnet4_merkle_root() -> [u8; 32] {
+    // display: 7aa0a7ae1e223414cb807e40cd57e667b718e42aaf9306db9102fe28912b7b4e
+    [
+        0x4eu8, 0x7bu8, 0x2bu8, 0x91u8, 0x28u8, 0xfeu8, 0x02u8, 0x91u8,
+        0xdbu8, 0x06u8, 0x93u8, 0xafu8, 0x2au8, 0xe4u8, 0x18u8, 0xb7u8,
+        0x67u8, 0xe6u8, 0x57u8, 0xcdu8, 0x40u8, 0x7eu8, 0x80u8, 0xcbu8,
+        0x14u8, 0x34u8, 0x22u8, 0x1eu8, 0xaeu8, 0xa7u8, 0xa0u8, 0x7au8,
+    ]
+}
+
+priv fn testnet5_merkle_root() -> [u8; 32] {
+    // display: 8c5899b65c5b0834adb17af314e22a9bf067e7ed8144c37967b5ec56b5a6e28d
+    [
+        0x8du8, 0xe2u8, 0xa6u8, 0xb5u8, 0x56u8, 0xecu8, 0xb5u8, 0x67u8,
+        0x79u8, 0xc3u8, 0x44u8, 0x81u8, 0xedu8, 0xe7u8, 0x67u8, 0xf0u8,
+        0x9bu8, 0x2au8, 0xe2u8, 0x14u8, 0xf3u8, 0x7au8, 0xb1u8, 0xadu8,
+        0x34u8, 0x08u8, 0x5bu8, 0x5cu8, 0xb6u8, 0x99u8, 0x58u8, 0x8cu8,
+    ]
+}
+
+pub fn ChainParams.for_chain(id: ChainId) -> ChainParams {
+    let mr = genesis_merkle_root()
+    match id {
+        ChainId.Mainnet => ChainParams {
+            id,
+            magic: [0xf9u8, 0xbeu8, 0xb4u8, 0xd9u8],
+            default_port: 8333u16,
+            pow_limit: compact_to_target(0x1d00_ffffu32).target,
+            pow_limit_bits: 0x1d00_ffffu32,
+            pow_no_retargeting: false,
+            allow_min_difficulty_blocks: false,
+            enforce_bip94: false,
+            genesis: btc.wire.Header {
+                version: 1i32,
+                prev_block: [0u8; 32],
+                merkle_root: mr,
+                time: 1_231_006_505u32,
+                bits: 0x1d00_ffffu32,
+                nonce: 2_083_236_893u32,
+            },
+        },
+        ChainId.Testnet3 => ChainParams {
+            id,
+            magic: [0x0bu8, 0x11u8, 0x09u8, 0x07u8],
+            default_port: 18333u16,
+            pow_limit: compact_to_target(0x1d00_ffffu32).target,
+            pow_limit_bits: 0x1d00_ffffu32,
+            pow_no_retargeting: false,
+            allow_min_difficulty_blocks: true,
+            enforce_bip94: false,
+            genesis: btc.wire.Header {
+                version: 1i32,
+                prev_block: [0u8; 32],
+                merkle_root: mr,
+                time: 1_296_688_602u32,
+                bits: 0x1d00_ffffu32,
+                nonce: 414_098_458u32,
+            },
+        },
+        ChainId.Testnet4 => ChainParams {
+            id,
+            magic: [0x1cu8, 0x16u8, 0x3fu8, 0x28u8],
+            default_port: 48333u16,
+            pow_limit: compact_to_target(0x1d00_ffffu32).target,
+            pow_limit_bits: 0x1d00_ffffu32,
+            pow_no_retargeting: false,
+            allow_min_difficulty_blocks: true,
+            enforce_bip94: true,
+            genesis: btc.wire.Header {
+                version: 1i32,
+                prev_block: [0u8; 32],
+                merkle_root: testnet4_merkle_root(),
+                time: 1_714_777_860u32,
+                bits: 0x1d00_ffffu32,
+                nonce: 393_743_547u32,
+            },
+        },
+        ChainId.Testnet5 => ChainParams {
+            id,
+            magic: [0x46u8, 0x49u8, 0x56u8, 0x45u8], // "FIVE" (BIP 95)
+            default_port: 18353u16,
+            pow_limit: compact_to_target(0x1a0f_ffffu32).target,
+            pow_limit_bits: 0x1a0f_ffffu32,
+            pow_no_retargeting: false,
+            allow_min_difficulty_blocks: false,
+            enforce_bip94: false,
+            genesis: btc.wire.Header {
+                version: 0x2230_c000i32,
+                prev_block: [0u8; 32],
+                merkle_root: testnet5_merkle_root(),
+                time: 1_794_632_593u32,
+                bits: 0x1a0f_ffffu32,
+                nonce: 0x653d_9131u32,
+            },
+        },
+        ChainId.Signet => ChainParams {
+            id,
+            magic: [0x0au8, 0x03u8, 0xcfu8, 0x40u8],
+            default_port: 38333u16,
+            pow_limit: compact_to_target(0x1e03_77aeu32).target,
+            pow_limit_bits: 0x1e03_77aeu32,
+            pow_no_retargeting: false,
+            allow_min_difficulty_blocks: false,
+            enforce_bip94: false,
+            genesis: btc.wire.Header {
+                version: 1i32,
+                prev_block: [0u8; 32],
+                merkle_root: mr,
+                time: 1_598_918_400u32,
+                bits: 0x1e03_77aeu32,
+                nonce: 52_613_770u32,
+            },
+        },
+        ChainId.Regtest => ChainParams {
+            id,
+            magic: [0xfau8, 0xbfu8, 0xb5u8, 0xdau8],
+            default_port: 18444u16,
+            pow_limit: compact_to_target(0x207f_ffffu32).target,
+            pow_limit_bits: 0x207f_ffffu32,
+            pow_no_retargeting: true,
+            allow_min_difficulty_blocks: true,
+            enforce_bip94: false,
+            genesis: btc.wire.Header {
+                version: 1i32,
+                prev_block: [0u8; 32],
+                merkle_root: mr,
+                time: 1_296_688_602u32,
+                bits: 0x207f_ffffu32,
+                nonce: 2u32,
+            },
+        },
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HeaderError {
+    UnknownParent,
+    BadProofOfWork,
+    BadDifficultyBits { expected: u32, got: u32 },
+    TimeTooOld { time: u32, mtp: u32 },
+    TimeTooFarInFuture { time: u32, max_time: u32 },
+    CorruptStore,
+}
+
+/// One validated header node in the in-RAM header tree.
+@derive(std.Eq, std.Show)
+pub struct HeaderNode {
+    pub header: btc.wire.Header,
+    pub hash: [u8; 32],
+    pub height: u32,
+    pub chainwork: uint.U256,
+    pub parent_idx: u64,
+}
+
+/// In-RAM header tree with best-chainwork tip tracking and persistence.
+pub struct HeaderChain {
+    pub params: ChainParams,
+    pub nodes: Vec<HeaderNode>,
+    pub index: Map<uint.U256, u64>,
+    pub best_idx: u64,
+}
+
+pub fn HeaderChain.new(params: ChainParams) -> HeaderChain {
+    let gen_hash = params.genesis.block_hash()
+    let gen_work = block_work(params.genesis.bits)
+    let nodes = Vec.new<HeaderNode>()
+    nodes.push(HeaderNode {
+        header: params.genesis.clone(),
+        hash: gen_hash,
+        height: 0u32,
+        chainwork: gen_work,
+        parent_idx: 0u64,
+    })
+    let index = Map.new<uint.U256, u64>()
+    let _ = index.insert(hash_to_u256(gen_hash), 0u64)
+    HeaderChain { params: params.clone(), nodes, index, best_idx: 0u64 }
+}
+
+pub fn HeaderChain.tip_height(c: HeaderChain) -> u32 {
+    c.nodes[c.best_idx].height
+}
+
+pub fn HeaderChain.tip_hash(c: HeaderChain) -> [u8; 32] {
+    c.nodes[c.best_idx].hash
+}
+
+pub fn HeaderChain.tip_chainwork(c: HeaderChain) -> uint.U256 {
+    c.nodes[c.best_idx].chainwork
+}
+
+pub fn HeaderChain.contains(c: HeaderChain, hash: [u8; 32]) -> bool {
+    c.index.get_view(hash_to_u256(hash)) is .Some(_)
+}
+
+/// Walks back `steps` ancestors from `idx` (clamped at genesis).
+pub fn HeaderChain.ancestor_idx(c: HeaderChain, start_idx: u64, steps: u32) -> u64 {
+    let cur = start_idx
+    let rem = steps
+    while rem > 0u32 && cur != 0u64 {
+        cur = c.nodes[cur].parent_idx
+        rem = rem - 1u32
+    }
+    cur
+}
+
+/// Computes Median Time Past (median of up to 11 timestamps ending at `idx`).
+pub fn HeaderChain.median_time_past(c: HeaderChain, idx: u64) -> u32 {
+    let times = Vec.with_capacity<u32>(11u64)
+    let cur = idx
+    let count = 0u64
+    while count < 11u64 {
+        times.push(c.nodes[cur].header.time)
+        if cur == 0u64 { break }
+        cur = c.nodes[cur].parent_idx
+        count = count + 1u64
+    }
+    // Insertion sort on <= 11 elements.
+    let i = 1u64
+    while i < times.len() {
+        let key = times[i]
+        let j = i
+        while j > 0u64 && times[j - 1u64] > key {
+            times[j] = times[j - 1u64]
+            j = j - 1u64
+        }
+        times[j] = key
+        i = i + 1u64
+    }
+    times[times.len() / 2u64]
+}
+
+/// Expected `nBits` for a child of `parent_idx` with timestamp `block_time`.
+/// Implements mainnet retargeting, testnet3/4 20-minute min-difficulty fallback,
+/// and testnet4 BIP94 retarget base selection.
+pub fn HeaderChain.expected_bits(c: HeaderChain, parent_idx: u64, block_time: u32) -> u32 {
+    let parent = c.nodes[parent_idx]
+    let next_height = parent.height + 1u32
+    if (next_height % DIFFICULTY_ADJUSTMENT_INTERVAL) != 0u32 {
+        if c.params.allow_min_difficulty_blocks {
+            if c.params.pow_no_retargeting {
+                return parent.header.bits
+            }
+            if block_time > parent.header.time.saturating_add(TARGET_SPACING * 2u32) {
+                return c.params.pow_limit_bits
+            }
+            let cur = parent_idx
+            while cur != 0u64
+                && (c.nodes[cur].height % DIFFICULTY_ADJUSTMENT_INTERVAL) != 0u32
+                && c.nodes[cur].header.bits == c.params.pow_limit_bits
+            {
+                cur = c.nodes[cur].parent_idx
+            }
+            return c.nodes[cur].header.bits
+        }
+        return parent.header.bits
+    }
+    if c.params.pow_no_retargeting {
+        return parent.header.bits
+    }
+    let first_idx = c.ancestor_idx(parent_idx, DIFFICULTY_ADJUSTMENT_INTERVAL - 1u32)
+    let first_time = c.nodes[first_idx].header.time
+    let base_bits = if c.params.enforce_bip94 {
+        c.nodes[first_idx].header.bits
+    } else {
+        parent.header.bits
+    }
+    calculate_next_work_required(
+        base_bits,
+        parent.header.time,
+        first_time,
+        c.params.pow_limit,
+    )
+}
+
+/// Validates and inserts a header. Returns `true` if newly added, `false` if already known.
+/// `now_unix` is the current wall/simulated clock time (pass `0` to skip the +2h future check).
+pub fn HeaderChain.add_header(
+    mut c: HeaderChain,
+    header: btc.wire.Header,
+    now_unix: u32,
+) -> bool fails { HeaderError } {
+    let hash = header.block_hash()
+    let hash_key = hash_to_u256(hash)
+    if c.index.get_view(hash_key) is .Some(_) {
+        return false
+    }
+
+    let parent_idx: u64 = match c.index.get_view(hash_to_u256(header.prev_block)) {
+        .Some(idx) => idx.to_owned(),
+        .None => fail HeaderError.UnknownParent,
+    }
+
+    if !check_proof_of_work(hash, header.bits, c.params.pow_limit) {
+        fail HeaderError.BadProofOfWork
+    }
+
+    let expected = c.expected_bits(parent_idx, header.time)
+    if header.bits != expected {
+        fail HeaderError.BadDifficultyBits { expected, got: header.bits }
+    }
+
+    let mtp = c.median_time_past(parent_idx)
+    if header.time <= mtp {
+        fail HeaderError.TimeTooOld { time: header.time, mtp }
+    }
+
+    if now_unix > 0u32 {
+        let max_time = now_unix.saturating_add(7200u32)
+        if header.time > max_time {
+            fail HeaderError.TimeTooFarInFuture { time: header.time, max_time }
+        }
+    }
+
+    let parent_height = c.nodes[parent_idx].height
+    let parent_work = c.nodes[parent_idx].chainwork
+    let new_work = parent_work.wrapping_add(block_work(header.bits))
+    let new_idx = c.nodes.len()
+    c.nodes.push(HeaderNode {
+        header: header.clone(),
+        hash,
+        height: parent_height + 1u32,
+        chainwork: new_work,
+        parent_idx,
+    })
+    let _ = c.index.insert(hash_key, new_idx)
+
+    if new_work.gt(c.nodes[c.best_idx].chainwork) {
+        c.best_idx = new_idx
+    }
+    true
+}
+
+/// Returns the ordered block hashes along the active best chain from height `0` to `tip_height`.
+pub fn HeaderChain.active_path_hashes(c: HeaderChain) -> Vec<[u8; 32]> {
+    let rev = Vec.new<[u8; 32]>()
+    let idx = c.best_idx
+    loop {
+        rev.push(c.nodes[idx].hash)
+        if idx == 0u64 { break }
+        idx = c.nodes[idx].parent_idx
+    }
+    rev.reverse()
+    rev
+}
+
+/// Returns the ordered block timestamps along the active best chain from height `0` to `tip_height`.
+pub fn HeaderChain.active_path_times(c: HeaderChain) -> Vec<u32> {
+    let rev = Vec.new<u32>()
+    let idx = c.best_idx
+    loop {
+        rev.push(c.nodes[idx].header.time)
+        if idx == 0u64 { break }
+        idx = c.nodes[idx].parent_idx
+    }
+    rev.reverse()
+    rev
+}
+
+/// Builds a Bitcoin P2P block locator (dense near tip, then exponentially stepped back to genesis).
+pub fn HeaderChain.block_locator(c: HeaderChain) -> Vec<[u8; 32]> {
+    let out = Vec.new<[u8; 32]>()
+    let idx = c.best_idx
+    let step = 1u32
+    let count = 0u32
+    loop {
+        out.push(c.nodes[idx].hash)
+        if idx == 0u64 { break }
+        if count >= 10u32 {
+            step = step.saturating_mul(2u32)
+        }
+        idx = c.ancestor_idx(idx, step)
+        count = count + 1u32
+    }
+    out
+}
+
+/// Persists all headers after genesis as concatenated 80-byte records using atomic write.
+pub fn HeaderChain.save_to_file(c: HeaderChain, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = if c.nodes.len() > 1u64 { c.nodes.len() - 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(count * 80u64)
+    let i = 1u64
+    while i < c.nodes.len() {
+        c.nodes[i].header.encode(mut out)
+        i = i + 1u64
+    }
+    std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+/// Loads persisted 80-byte headers from `path` into a fresh `HeaderChain`, validating every header.
+pub fn HeaderChain.load_from_file(
+    params: ChainParams,
+    path: str,
+) -> HeaderChain needs { std.sys.Fs } fails { std.sys.IoError, HeaderError, btc.wire.WireError } {
+    let chain = HeaderChain.new(params)
+    let raw = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut raw)?
+    if (raw.len() % 80u64) != 0u64 {
+        fail HeaderError.CorruptStore
+    }
+    let cur = btc.wire.Cursor.new()
+    while cur.remaining(raw.view_of()) >= 80u64 {
+        let h = btc.wire.Header.decode(raw.view_of(), mut cur)?
+        let _ = chain.add_header(h, 0u32)?
+    }
+    chain
+}

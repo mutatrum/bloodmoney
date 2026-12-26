@@ -1,0 +1,227 @@
+namespace btc.wire;
+
+test "sha256d of empty bytes matches known vector" {
+    let empty: [u8; 0] = []
+    let h = sha256d(empty)
+    // SHA256(SHA256("")) = 5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456
+    assert std.enc.hex_32(h) == "5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456"
+}
+
+test "compact size canonical boundaries and non-minimal rejection" {
+    let vals: [u64; 8] = [
+        0u64, 1u64, 252u64, 253u64, 0xffffu64, 0x1_0000u64, 0xffff_ffffu64, 0x1_0000_0000u64
+    ]
+    for v in vals {
+        let buf = std.bytes.Bytes.new()
+        write_compact_size(mut buf, v)
+        let cur = Cursor.new()
+        let decoded = read_compact_size(buf.view_of(), mut cur)?
+        assert decoded == v
+        assert cur.offset == buf.len()
+    }
+
+    // 0xfd 0xfc 0x00 encodes 252 non-minimally.
+    let bad2: [u8; 3] = [0xfdu8, 0xfcu8, 0x00u8]
+    let res2 = try {
+        let cur = Cursor.new()
+        read_compact_size(bad2, mut cur)?
+    }
+    assert res2 is .Err(WireError.NonMinimalCompactSize)
+
+    // 0xfe 0xff 0xff 0x00 0x00 encodes 65535 non-minimally.
+    let bad4: [u8; 5] = [0xfeu8, 0xffu8, 0xffu8, 0x00u8, 0x00u8]
+    let res4 = try {
+        let cur = Cursor.new()
+        read_compact_size(bad4, mut cur)?
+    }
+    assert res4 is .Err(WireError.NonMinimalCompactSize)
+}
+
+test "mainnet genesis block decode, hashes, merkle root, and exact round-trip" {
+    let hex = "01000000"
+    hex.push("0000000000000000000000000000000000000000000000000000000000000000")
+    hex.push("3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a")
+    hex.push("29ab5f49ffff001d1dac2b7c")
+    hex.push("01")
+    hex.push("0100000001")
+    hex.push("0000000000000000000000000000000000000000000000000000000000000000ffffffff")
+    hex.push("4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73")
+    hex.push("ffffffff01")
+    hex.push("00f2052a01000000")
+    hex.push("434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac")
+    hex.push("00000000")
+
+    let raw = std.enc.hex_decode_vec(hex)?
+    assert raw.len() == 285u64
+
+    let block = Block.decode_exact(raw.view_of())?
+    assert block.header.version == 1i32
+    assert block.header.time == 1231006505u32
+    assert block.header.bits == 0x1d00_ffffu32
+    assert block.header.nonce == 2083236893u32
+    assert hash_to_display_hex(block.header.block_hash())
+        == "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+
+    assert block.txs.len() == 1u64
+    assert block.txs[0u64].is_coinbase()
+    assert !block.txs[0u64].has_witness()
+    assert block.txs[0u64].outputs[0u64].value == 5_000_000_000i64
+
+    let txid_hex = hash_to_display_hex(block.txs[0u64].txid())
+    assert txid_hex == "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+    assert block.txs[0u64].txid() == block.txs[0u64].wtxid()
+
+    let mr = block.compute_merkle_root()
+    assert !mr.mutated
+    assert mr.root == block.header.merkle_root
+
+    let reencoded = block.to_bytes()
+    assert reencoded.view_of() == raw.view_of()
+    assert block.weight() == 285u64 * 4u64
+}
+
+test "segwit tx decode, distinct txid/wtxid, weight, and empty-witness rejection" {
+    let txid_in = hash_from_display_hex("0000000000000000000000000000000000000000000000000000000000000001")?
+    let wit_stack = Vec.new<Vec<u8>>()
+    let item1 = Vec.new<u8>()
+    item1.push(0x30u8)
+    item1.push(0x44u8)
+    wit_stack.push(move item1)
+    let item2 = Vec.new<u8>()
+    item2.push(0x02u8)
+    wit_stack.push(move item2)
+
+    let spk = Vec.new<u8>()
+    spk.push(0x00u8)
+    spk.push(0x14u8)
+    for i in 0u64..20u64 {
+        spk.push(i.to_u8())
+    }
+
+    let inputs = Vec.new<TxIn>()
+    inputs.push(TxIn {
+        prevout: OutPoint { txid: txid_in, vout: 0u32 },
+        script_sig: Vec.new<u8>(),
+        sequence: 0xffff_fffdu32,
+        witness: move wit_stack,
+    })
+    let outputs = Vec.new<TxOut>()
+    outputs.push(TxOut { value: 100_000i64, script_pubkey: move spk })
+
+    let tx = Tx { version: 2i32, inputs, outputs, lock_time: 800_000u32 }
+    assert tx.has_witness()
+    assert !tx.is_coinbase()
+
+    let wire = tx.to_bytes()
+    let decoded = Tx.decode_exact(wire.view_of())?
+    assert decoded == tx
+    assert decoded.txid() != decoded.wtxid()
+
+    let base = std.bytes.Bytes.new()
+    tx.encode_legacy(mut base)
+    assert tx.weight() == base.len() * 3u64 + wire.len()
+    assert tx.weight() < wire.len() * 4u64
+
+    // Build a malformed SegWit tx (marker=0x00, flag=0x01, but 0 witness items).
+    let bad = std.bytes.Bytes.new()
+    write_i32_le(mut bad, 2i32)
+    bad.push_byte(0x00u8)
+    bad.push_byte(0x01u8)
+    write_compact_size(mut bad, 1u64)
+    write_hash32(mut bad, txid_in)
+    bad.push_u32_le(0u32)
+    write_compact_size(mut bad, 0u64)
+    bad.push_u32_le(0xffff_ffffu32)
+    write_compact_size(mut bad, 1u64)
+    write_i64_le(mut bad, 1000i64)
+    write_compact_size(mut bad, 0u64)
+    // Empty witness stack for the sole input:
+    write_compact_size(mut bad, 0u64)
+    bad.push_u32_le(0u32)
+
+    let res = try Tx.decode_exact(bad.view_of())
+    assert res is .Err(WireError.EmptyWitnessPayload)
+}
+
+test "merkle root detects CVE-2012-2459 duplicate-tail mutation" {
+    let a = sha256d("tx_a")
+    let b = sha256d("tx_b")
+    let c = sha256d("tx_c")
+
+    let three: [[u8; 32]; 3] = [a, b, c]
+    let four_dup: [[u8; 32]; 4] = [a, b, c, c]
+
+    let r3 = compute_merkle_root(three)
+    let r4 = compute_merkle_root(four_dup)
+    assert !r3.mutated
+    assert r4.mutated
+    assert r3.root == r4.root
+}
+
+test "prop: compact_size round-trips across all width classes" (seed: u64, mut random: std.Tape) {
+    let class = random.pick(4u64)
+    let v = if class == 0u64 {
+        random.uint_span(0u64, 252u64)
+    } else if class == 1u64 {
+        random.uint_span(253u64, 0xffffu64)
+    } else if class == 2u64 {
+        random.uint_span(0x1_0000u64, 0xffff_ffffu64)
+    } else {
+        random.uint_span(0x1_0000_0000u64, 0xffff_ffff_ffff_ffffu64)
+    }
+    let buf = std.bytes.Bytes.new()
+    write_compact_size(mut buf, v)
+    let cur = Cursor.new()
+    let got = read_compact_size(buf.view_of(), mut cur)?
+    assert got == v
+    assert cur.offset == buf.len()
+}
+
+test "prop: header encode/decode round-trip" (seed: u64, mut random: std.Tape) {
+    let prev: [u8; 32] = [0u8; 32]
+    let mr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        prev[i] = random.pick(256u64).to_u8()
+        mr[i] = random.pick(256u64).to_u8()
+    }
+    let h = Header {
+        version: random.int_span(-1000i64, 1_000_000i64).to_i32(),
+        prev_block: prev,
+        merkle_root: mr,
+        time: random.uint_span(0u64, 0xffff_ffffu64).to_u32(),
+        bits: random.uint_span(0u64, 0xffff_ffffu64).to_u32(),
+        nonce: random.uint_span(0u64, 0xffff_ffffu64).to_u32(),
+    }
+    let raw = h.to_bytes()
+    assert raw.len() == 80u64
+    let got = Header.decode_exact(raw.view_of())?
+    assert got == h
+}
+
+test "prop: decode_tx and decode_block never trap on arbitrary bytes" (seed: u64, mut random: std.Tape) {
+    let len = random.pick(256u64)
+    let raw = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        raw.push_byte(random.pick(256u64).to_u8())
+    }
+    let tx_res = try {
+        let tx = Tx.decode_exact(raw.view_of())?
+        let re = tx.to_bytes()
+        let tx2 = Tx.decode_exact(re.view_of())?
+        tx2 == tx
+    }
+    assert match tx_res {
+        .Ok(eq) => eq,
+        .Err(_) => true,
+    }
+    let blk_res = try {
+        let b = Block.decode_exact(raw.view_of())?
+        let re = b.to_bytes()
+        let b2 = Block.decode_exact(re.view_of())?
+        b2 == b
+    }
+    assert match blk_res {
+        .Ok(eq) => eq,
+        .Err(_) => true,
+    }
+}

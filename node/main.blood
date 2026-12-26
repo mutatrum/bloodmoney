@@ -1,0 +1,244 @@
+/// bloodmoney CLI entry point: full IBD node (headers + blocks + generational UTXO store).
+namespace btc.node;
+
+priv fn parse_chain_id(name: str) -> btc.bloodline.ChainId {
+    if name == "mainnet" || name == "main" { return btc.bloodline.ChainId.Mainnet }
+    if name == "testnet3" || name == "testnet" { return btc.bloodline.ChainId.Testnet3 }
+    if name == "testnet4" { return btc.bloodline.ChainId.Testnet4 }
+    if name == "testnet5" { return btc.bloodline.ChainId.Testnet5 }
+    if name == "regtest" { return btc.bloodline.ChainId.Regtest }
+    btc.bloodline.ChainId.Signet
+}
+
+priv fn parse_peer_list(raw: str, mut out: Vec<std.sys.SocketAddr>) {
+    let bytes = std.bytes.of_str(raw)
+    let start = 0u64
+    let i = 0u64
+    while i <= bytes.len() {
+        let is_sep = i == bytes.len() || bytes[i] == 0x2cu8 || bytes[i] == 0x20u8
+        if is_sep {
+            if i > start {
+                let tok = raw[start..i]
+                match try std.sys.SocketAddr.parse(tok) {
+                    .Ok(addr) => out.push(addr),
+                    .Err(_) => {},
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let chain_name = std.sys.Env.var("BLOODMONEY_CHAIN") ?? "signet"
+    let chain_id = parse_chain_id(chain_name)
+    let params = btc.bloodline.ChainParams.for_chain(chain_id)
+    let gen_hex = btc.wire.hash_to_display_hex(params.genesis.block_hash())
+    std.sys.Stdio.write_out("bloodmoney chain=$chain_name genesis=$gen_hex\n")?
+
+    let addrs = Vec.new<std.sys.SocketAddr>()
+    if std.sys.Env.var("BLOODMONEY_PEERS") is .Some(raw_peers) {
+        parse_peer_list(raw_peers, mut addrs)
+    }
+    if std.sys.Env.var("BLOODMONEY_PEER") is .Some(raw_peer) {
+        parse_peer_list(raw_peer, mut addrs)
+    }
+    let use_dns_seeds = match std.sys.Env.var("BLOODMONEY_DNS_SEEDS") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+    if use_dns_seeds {
+        let seed_addrs = btc.veins.resolve_seed_peers(chain_id, params.default_port, 64u64)
+        std.sys.Stdio.write_out("Resolved ${seed_addrs.len()} DNS seed peer(s) for $chain_name.\n")?
+        for sa in seed_addrs {
+            addrs.push(sa)
+        }
+    }
+
+    if addrs.is_empty() {
+        std.sys.Stdio.write_out("Set BLOODMONEY_PEER=ip:port, BLOODMONEY_PEERS=ip1:p1,ip2:p2, or BLOODMONEY_DNS_SEEDS=1 to run IBD.\n")?
+        return 0u8
+    }
+
+    let max_peers = match std.sys.Env.var("BLOODMONEY_MAX_PEERS") {
+        .Some(s) => std.num.parse_u64(s) ?? 4u64,
+        .None => 4u64,
+    }
+    let raw_addr = if addrs.len() == 1u64 {
+        std.sys.Env.var("BLOODMONEY_PEER") ?? std.sys.Env.var("BLOODMONEY_PEERS") ?? "1 peer"
+    } else {
+        "${addrs.len()} candidate peers (max_peers=$max_peers)"
+    }
+    let addr = addrs[0u64]
+    {
+            let datadir = std.sys.Env.var("BLOODMONEY_DATADIR") ?? "bloodmoney_data"
+            let headers_path = "$datadir/headers.bin"
+            let utxo_dir = "$datadir/utxo"
+            let _ = try {
+                std.sys.Fs.create_dir(datadir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+
+            let header_chain = try {
+                btc.bloodline.HeaderChain.load_from_file(params.clone(), headers_path)?
+            } catch {
+                std.sys.IoError { .. } => btc.bloodline.HeaderChain.new(params.clone()),
+                e => {
+                    let _ = e
+                    std.sys.Stdio.write_out("Existing headers file unreadable; starting from genesis.\n")?
+                    btc.bloodline.HeaderChain.new(params.clone())
+                },
+            }
+
+            let hot_limit = match std.sys.Env.var("BLOODMONEY_HOT_LIMIT") {
+                .Some(s) => std.num.parse_u64(s) ?? 200_000u64,
+                .None => 200_000u64,
+            }
+            let cs = try {
+                btc.badblood.ChainState.open(utxo_dir, hot_limit, btc.badblood.DEFAULT_MAX_UNDO_DEPTH)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.write_out("Failed to open UTXO store in $utxo_dir\n")?
+                    return 1u8
+                },
+            }
+            defer cs.close()
+
+            let verify_scripts = match std.sys.Env.var("BLOODMONEY_ASSUMEVALID") {
+                .Some(v) => v == "0" || v == "false",
+                .None => true,
+            }
+            let max_blocks = match std.sys.Env.var("BLOODMONEY_MAX_BLOCKS") {
+                .Some(s) => std.num.parse_u64(s) ?? 0u64,
+                .None => 0u64,
+            }
+            let max_header_rounds = match std.sys.Env.var("BLOODMONEY_MAX_HEADER_ROUNDS") {
+                .Some(s) => std.num.parse_u64(s) ?? 600u64,
+                .None => 600u64,
+            }
+            let batch_window = match std.sys.Env.var("BLOODMONEY_BATCH_WINDOW") {
+                .Some(s) => std.num.parse_u64(s) ?? 32u64,
+                .None => 32u64,
+            }
+            let max_reconnects = match std.sys.Env.var("BLOODMONEY_MAX_RECONNECTS") {
+                .Some(s) => std.num.parse_u64(s) ?? 10u64,
+                .None => 10u64,
+            }
+            let progress_every = match std.sys.Env.var("BLOODMONEY_PROGRESS_EVERY") {
+                .Some(s) => std.num.parse_u64(s) ?? 1000u64,
+                .None => 1000u64,
+            }
+            let halving = if chain_id is btc.bloodline.ChainId.Regtest { 150u32 } else { 210_000u32 }
+            let cfg = btc.veins.IbdConfig {
+                batch_window,
+                max_header_rounds,
+                max_blocks,
+                halving_interval: halving,
+                verify_scripts,
+                progress_every,
+                now_unix: 0u32,
+                headers_path: headers_path.clone(),
+                max_reconnects,
+            }
+
+            let headers_only = match std.sys.Env.var("BLOODMONEY_HEADERS_ONLY") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
+            if headers_only {
+                std.sys.Stdio.write_out("Syncing headers only from $raw_addr (max_rounds=$max_header_rounds)...\n")?
+                return try {
+                    let hstats = btc.veins.sync_headers_from_addr(addr, mut header_chain, max_header_rounds, 0u32)?
+                    header_chain.save_to_file(headers_path)?
+                    let tip_hex = btc.wire.hash_to_display_hex(header_chain.tip_hash())
+                    std.sys.Stdio.write_out("Headers synced: added=${hstats.headers_added} rounds=${hstats.rounds} tip=${hstats.tip_height} ($tip_hex)\n")?
+                    0u8
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.write_out("Header sync I/O error: $kind\n")?
+                        1u8
+                    },
+                    btc.veins.P2pError.BadMagic => {
+                        std.sys.Stdio.write_out("Header sync P2P error: BadMagic\n")?
+                        1u8
+                    },
+                    btc.veins.P2pError.UnexpectedEof => {
+                        std.sys.Stdio.write_out("Header sync P2P error: UnexpectedEof\n")?
+                        1u8
+                    },
+                    btc.bloodline.HeaderError.BadProofOfWork => {
+                        std.sys.Stdio.write_out("Header sync error: BadProofOfWork\n")?
+                        1u8
+                    },
+                    btc.bloodline.HeaderError.BadDifficultyBits { expected, got } => {
+                        std.sys.Stdio.write_out("Header sync error: BadDifficultyBits expected=$expected got=$got\n")?
+                        1u8
+                    },
+                    e => {
+                        let _ = e
+                        std.sys.Stdio.write_out("Header sync failed (other error)\n")?
+                        1u8
+                    },
+                }
+            }
+
+            if cs.tip_height > 0u32 {
+                let resume_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
+                std.sys.Stdio.write_out("Resuming IBD from height=${cs.tip_height} ($resume_hex) via $raw_addr (verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
+            } else {
+                std.sys.Stdio.write_out("Starting IBD from $raw_addr (verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
+            }
+            provide { btc.bloodtest.SecpNative } {
+                let ctx = match try btc.bloodtest.SecpContext.open() {
+                    .Ok(c) => c,
+                    .Err(_) => {
+                        std.sys.Stdio.write_out("Failed to create secp256k1 context\n")?
+                        return 1u8
+                    },
+                }
+                defer ctx.close()
+                provide { std.tasks.PoolTasks, btc.bloodtest.Sigs.Secp(ctx.handle()) } {
+                    try {
+                        let stats = if addrs.len() > 1u64 {
+                            btc.veins.ibd_sync_multi_addrs(addrs.view_of(), max_peers, mut header_chain, mut cs, cfg)?
+                        } else {
+                            btc.veins.ibd_sync_from_addr(addr, mut header_chain, mut cs, cfg)?
+                        }
+                        header_chain.save_to_file(headers_path)?
+                        let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
+                        std.sys.Stdio.write_out("IBD complete: headers=${stats.headers_synced} blocks=${stats.blocks_connected} txs=${stats.total_txs} tip=${stats.tip_height} ($tip_hex)\n")?
+                        0u8
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.write_out("IBD I/O error: $kind\n")?
+                            1u8
+                        },
+                        btc.veins.P2pError.BadMagic => {
+                            std.sys.Stdio.write_out("IBD P2P error: BadMagic\n")?
+                            1u8
+                        },
+                        btc.veins.P2pError.UnexpectedEof => {
+                            std.sys.Stdio.write_out("IBD P2P error: UnexpectedEof\n")?
+                            1u8
+                        },
+                        btc.bloodline.HeaderError.BadProofOfWork => {
+                            std.sys.Stdio.write_out("IBD header error: BadProofOfWork\n")?
+                            1u8
+                        },
+                        btc.bloodline.HeaderError.BadDifficultyBits { expected, got } => {
+                            std.sys.Stdio.write_out("IBD header error: BadDifficultyBits expected=$expected got=$got\n")?
+                            1u8
+                        },
+                        e => {
+                            let _ = e
+                            std.sys.Stdio.write_out("IBD failed (other P2P, consensus, or store error)\n")?
+                            1u8
+                        },
+                    }
+                }
+            }
+    }
+}

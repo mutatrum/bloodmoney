@@ -1,0 +1,15 @@
+bloodmoney chain=mainnet genesis=000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+Resolved 32 DNS seed peer(s) for mainnet.
+Resuming IBD from height=197293 (00000000000004e79bb97e87debe4acf52dee90d7af800627855f86b6f008ebc) via 33 candidate peers (max_peers=4) (verify_scripts=true, max_blocks=125000)...
+[ibd] height=198000 blocks=707 txs=159186 (43 blk/s, 9778 tx/s) peers=3 hot=137536 cold_segs=3 cold_live=2175773 elapsed=16280ms
+[ibd] height=199000 blocks=1707 txs=373697 (33 blk/s, 7320 tx/s) peers=3 hot=115211 cold_segs=2 cold_live=2232574 elapsed=51047ms
+[ibd] height=200000 blocks=2707 txs=555780 (34 blk/s, 7080 tx/s) peers=3 hot=97826 cold_segs=3 cold_live=2298198 elapsed=78490ms
+[ibd] height=201000 blocks=3707 txs=746954 (34 blk/s, 6981 tx/s) peers=3 hot=108274 cold_segs=2 cold_live=2356371 elapsed=106987ms
+[ibd] height=202000 blocks=4707 txs=942669 (33 blk/s, 6620 tx/s) peers=3 hot=171173 cold_segs=3 cold_live=2413529 elapsed=142384ms
+[ibd] height=203000 blocks=5707 txs=1161037 (32 blk/s, 6539 tx/s) peers=3 hot=35927 cold_segs=3 cold_live=2502124 elapsed=177534ms
+[ibd] height=204000 blocks=6707 txs=1368128 (30 blk/s, 6195 tx/s) peers=3 hot=120225 cold_segs=2 cold_live=2566564 elapsed=220834ms
+[ibd] height=205000 blocks=7707 txs=1589336 (28 blk/s, 5829 tx/s) peers=3 hot=162595 cold_segs=3 cold_live=2610930 elapsed=272652ms
+[ibd] height=206000 blocks=8707 txs=1735828 (27 blk/s, 5495 tx/s) peers=3 hot=156087 cold_segs=1 cold_live=2662293 elapsed=315849ms
+[ibd] height=207000 blocks=9707 txs=1931877 (28 blk/s, 5642 tx/s) peers=3 hot=177371 cold_segs=2 cold_live=2713063 elapsed=342350ms
+[ibd] height=208000 blocks=10707 txs=2122403 (28 blk/s, 5696 tx/s) peers=3 hot=192914 cold_segs=3 cold_live=2759657 elapsed=372574ms
+[ibd] height=209000 blocks=11707 txs=2373732 (28 blk/s, 5711 tx/s) peers=3 hot=100234 cold_segs=3 cold_live=2888983 elapsed=415610ms

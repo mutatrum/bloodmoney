@@ -1,0 +1,696 @@
+/// Context-free and contextual Bitcoin block and transaction consensus rules.
+namespace btc.bloodtest;
+
+pub const MAX_BLOCK_WEIGHT: u64 = 4_000_000u64
+pub const MAX_MONEY: i64 = 2_100_000_000_000_000i64
+pub const COINBASE_MATURITY: u32 = 100u32
+pub const WITNESS_SCALE_FACTOR: u64 = 4u64
+pub const MAX_BLOCK_SIGOPS_COST: u64 = 80_000u64
+pub const LOCKTIME_THRESHOLD: u32 = 500_000_000u32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BlockRuleError {
+    EmptyBlock,
+    FirstTxNotCoinbase,
+    MultipleCoinbase,
+    BlockWeightExceeded,
+    BadMerkleRoot,
+    MerkleMutated,
+    MissingWitnessCommitment,
+    BadWitnessNonce,
+    BadWitnessCommitment,
+    EmptyInputs,
+    EmptyOutputs,
+    BadOutputValue,
+    TotalOutputsOverflow,
+    DuplicateInputs,
+    BadCoinbaseScriptLen,
+    NullPrevoutInNonCoinbase,
+    BadBip34Height,
+    NonFinalTx,
+    ImmatureCoinbaseSpend,
+    MissingInputCoin,
+    InsufficientInputValue,
+    SubsidyExceeded,
+    SequenceLockNotSatisfied,
+    SigopsCostExceeded,
+    DuplicateTxId,
+}
+
+/// Block-level and script-level consensus flags active at a given height.
+@derive(Copy, std.Eq, std.Show)
+pub struct BlockFlags {
+    pub script: ScriptFlags,
+    pub bip34: bool,
+    pub bip30: bool,
+}
+
+pub fn BlockFlags.consensus_all() -> BlockFlags {
+    BlockFlags { script: ScriptFlags.consensus_all(), bip34: true, bip30: true }
+}
+
+/// A resolved spent UTXO for contextual input validation and script execution.
+@derive(std.Eq, std.Show)
+pub struct SpentCoin {
+    pub value: i64,
+    pub height: u32,
+    pub is_coinbase: bool,
+    pub script_pubkey: Vec<u8>,
+}
+
+/// Computes the Bitcoin block subsidy at `height` (halving every `halving_interval`,
+/// 210,000 on mainnet/signet/testnet, 150 on regtest).
+pub fn block_subsidy(height: u32, halving_interval: u32) -> i64 {
+    if halving_interval == 0u32 { return 0i64 }
+    let halvings = height / halving_interval
+    if halvings >= 64u32 { return 0i64 }
+    5_000_000_000i64 >> halvings.to_i64()
+}
+
+/// Context-free transaction consensus checks (matching Bitcoin Core's `CheckTransaction`).
+pub fn check_tx_context_free(tx: btc.wire.Tx) fails { BlockRuleError } {
+    if tx.inputs.is_empty() { fail BlockRuleError.EmptyInputs }
+    if tx.outputs.is_empty() { fail BlockRuleError.EmptyOutputs }
+
+    let base = std.bytes.Bytes.new()
+    tx.encode_legacy(mut base)
+    if base.len() * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT {
+        fail BlockRuleError.BlockWeightExceeded
+    }
+
+    let total_out = 0i64
+    for outp in tx.outputs {
+        if outp.value < 0i64 || outp.value > MAX_MONEY {
+            fail BlockRuleError.BadOutputValue
+        }
+        total_out = total_out + outp.value
+        if total_out > MAX_MONEY {
+            fail BlockRuleError.TotalOutputsOverflow
+        }
+    }
+
+    // Check duplicate inputs (O(n^2) for small tx, or sorted/set for large; here check pairs via Map<u64> or scan).
+    let n_in = tx.inputs.len()
+    let i = 0u64
+    while i < n_in {
+        let j = i + 1u64
+        while j < n_in {
+            if tx.inputs[i].prevout == tx.inputs[j].prevout {
+                fail BlockRuleError.DuplicateInputs
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if tx.is_coinbase() {
+        let slen = tx.inputs[0u64].script_sig.len()
+        if slen < 2u64 || slen > 100u64 {
+            fail BlockRuleError.BadCoinbaseScriptLen
+        }
+    } else {
+        for inp in tx.inputs {
+            if inp.prevout.is_null() {
+                fail BlockRuleError.NullPrevoutInNonCoinbase
+            }
+        }
+    }
+}
+
+/// Finds the last BIP141 witness commitment hash (32 bytes) in a coinbase transaction's outputs.
+pub fn find_witness_commitment(coinbase: btc.wire.Tx) -> Option<[u8; 32]> {
+    let found: Option<[u8; 32]> = .None
+    for outp in coinbase.outputs {
+        let s = outp.script_pubkey.view_of()
+        if s.len >= 38u64
+            && s[0u64] == 0x6au8
+            && s[1u64] == 0x24u8
+            && s[2u64] == 0xaau8
+            && s[3u64] == 0x21u8
+            && s[4u64] == 0xa9u8
+            && s[5u64] == 0xedu8
+        {
+            let h: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                h[i] = s[6u64 + i]
+            }
+            found = .Some(h)
+        }
+    }
+    found
+}
+
+/// Context-free block consensus checks (structure, weight, Merkle root + CVE-2012-2459,
+/// transaction checks, and BIP141 witness commitment when `check_witness` is `true`).
+pub fn check_block_context_free(block: btc.wire.Block, check_witness: bool) fails { BlockRuleError } {
+    if block.txs.is_empty() { fail BlockRuleError.EmptyBlock }
+    if block.weight() > MAX_BLOCK_WEIGHT { fail BlockRuleError.BlockWeightExceeded }
+
+    if !block.txs[0u64].is_coinbase() { fail BlockRuleError.FirstTxNotCoinbase }
+    let i = 1u64
+    while i < block.txs.len() {
+        if block.txs[i].is_coinbase() { fail BlockRuleError.MultipleCoinbase }
+        i = i + 1u64
+    }
+
+    for tx in block.txs {
+        check_tx_context_free(tx)?
+    }
+
+    let mr = block.compute_merkle_root()
+    if mr.mutated { fail BlockRuleError.MerkleMutated }
+    if mr.root != block.header.merkle_root { fail BlockRuleError.BadMerkleRoot }
+
+    if check_witness {
+        let any_wit = false
+        let k = 1u64
+        while k < block.txs.len() {
+            if block.txs[k].has_witness() {
+                any_wit = true
+                break
+            }
+            k = k + 1u64
+        }
+        match find_witness_commitment(block.txs[0u64]) {
+            .None => {
+                if any_wit { fail BlockRuleError.MissingWitnessCommitment }
+            },
+            .Some(expected_commit) => {
+                let cb_wit = block.txs[0u64].inputs[0u64].witness.view_of()
+                if cb_wit.len != 1u64 || cb_wit[0u64].len() != 32u64 {
+                    fail BlockRuleError.BadWitnessNonce
+                }
+                let wtxids = Vec.with_capacity<[u8; 32]>(block.txs.len())
+                wtxids.push([0u8; 32]) // coinbase wtxid is all zeros
+                let m = 1u64
+                while m < block.txs.len() {
+                    wtxids.push(block.txs[m].wtxid())
+                    m = m + 1u64
+                }
+                let wroot = btc.wire.compute_merkle_root(wtxids.view_of()).root
+                let pre: [u8; 64] = [0u8; 64]
+                for idx in 0u64..32u64 {
+                    pre[idx] = wroot[idx]
+                    pre[32u64 + idx] = cb_wit[0u64][idx]
+                }
+                let got = btc.wire.sha256d(pre)
+                if got != expected_commit {
+                    fail BlockRuleError.BadWitnessCommitment
+                }
+            },
+        }
+    }
+}
+
+/// Encodes a non-negative block height as Bitcoin's minimal CScript push for BIP34 verification.
+pub fn encode_bip34_height(height: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if height == 0u32 {
+        out.push(0x00u8)
+        return out
+    }
+    if height <= 16u32 {
+        out.push((0x50u32 + height).to_u8())
+        return out
+    }
+    let tmp = Vec.new<u8>()
+    let v = height
+    while v > 0u32 {
+        tmp.push((v & 0xffu32).to_u8())
+        v = v >> 8u32
+    }
+    if (tmp[tmp.len() - 1u64] & 0x80u8) != 0u8 {
+        tmp.push(0x00u8)
+    }
+    out.push(tmp.len().to_u8())
+    for b in tmp {
+        out.push(b)
+    }
+    out
+}
+
+/// Verifies BIP34 coinbase height prefix.
+pub fn check_bip34_height(coinbase: btc.wire.Tx, height: u32) fails { BlockRuleError } {
+    let expected = encode_bip34_height(height)
+    let sig = coinbase.inputs[0u64].script_sig.view_of()
+    if sig.len < expected.len() { fail BlockRuleError.BadBip34Height }
+    for i in 0u64..expected.len() {
+        if sig[i] != expected[i] { fail BlockRuleError.BadBip34Height }
+    }
+}
+
+/// Checks transaction finality (`IsFinalTx`: lock_time == 0, all sequences 0xffffffff, or lock_time < threshold).
+pub fn is_final_tx(tx: btc.wire.Tx, block_height: u32, block_time: u32) -> bool {
+    if tx.lock_time == 0u32 { return true }
+    let target = if tx.lock_time < LOCKTIME_THRESHOLD { block_height } else { block_time }
+    if tx.lock_time < target { return true }
+    for inp in tx.inputs {
+        if inp.sequence != 0xffff_ffffu32 { return false }
+    }
+    true
+}
+
+/// Contextual input value, coinbase maturity, and fee calculation for a non-coinbase transaction.
+/// Returns the transaction fee (`sum(inputs) - sum(outputs)`).
+pub fn check_tx_inputs(
+    tx: btc.wire.Tx,
+    spend_height: u32,
+    spent_coins: [SpentCoin],
+) -> i64 fails { BlockRuleError } {
+    if spent_coins.len != tx.inputs.len() {
+        fail BlockRuleError.MissingInputCoin
+    }
+    let value_in = 0i64
+    for coin in spent_coins {
+        if coin.is_coinbase {
+            if spend_height < coin.height || (spend_height - coin.height) < COINBASE_MATURITY {
+                fail BlockRuleError.ImmatureCoinbaseSpend
+            }
+        }
+        if coin.value < 0i64 || coin.value > MAX_MONEY {
+            fail BlockRuleError.BadOutputValue
+        }
+        value_in = value_in + coin.value
+        if value_in > MAX_MONEY {
+            fail BlockRuleError.TotalOutputsOverflow
+        }
+    }
+    let value_out = 0i64
+    for outp in tx.outputs {
+        value_out = value_out + outp.value
+    }
+    if value_in < value_out {
+        fail BlockRuleError.InsufficientInputValue
+    }
+    value_in - value_out
+}
+
+/// Counts signature operations in `script`, matching Bitcoin Core's `CScript::GetSigOpCount(fAccurate)`.
+pub fn count_script_sigops(script: [u8], accurate: bool) -> u64 {
+    let n = 0u64
+    let pc = 0u64
+    let last_op = 0xffu8
+    while pc < script.len {
+        let op = script[pc]
+        pc = pc + 1u64
+        if op >= 0x01u8 && op <= 0x4bu8 {
+            let push_len = op.to_u64()
+            if pc + push_len > script.len { break }
+            pc = pc + push_len
+        } else if op == 0x4cu8 {
+            if pc + 1u64 > script.len { break }
+            let push_len = script[pc].to_u64()
+            pc = pc + 1u64
+            if pc + push_len > script.len { break }
+            pc = pc + push_len
+        } else if op == 0x4du8 {
+            if pc + 2u64 > script.len { break }
+            let push_len = script[pc].to_u64() | (script[pc + 1u64].to_u64() << 8u64)
+            pc = pc + 2u64
+            if pc + push_len > script.len { break }
+            pc = pc + push_len
+        } else if op == 0x4eu8 {
+            if pc + 4u64 > script.len { break }
+            let push_len = script[pc].to_u64()
+                | (script[pc + 1u64].to_u64() << 8u64)
+                | (script[pc + 2u64].to_u64() << 16u64)
+                | (script[pc + 3u64].to_u64() << 24u64)
+            pc = pc + 4u64
+            if pc + push_len > script.len { break }
+            pc = pc + push_len
+        } else if op == 0xacu8 || op == 0xadu8 {
+            n = n + 1u64
+        } else if op == 0xaeu8 || op == 0xafu8 {
+            if accurate && last_op >= 0x51u8 && last_op <= 0x60u8 {
+                n = n + (last_op - 0x50u8).to_u64()
+            } else {
+                n = n + 20u64
+            }
+        }
+        last_op = op
+    }
+    n
+}
+
+priv fn is_p2sh_script(spk: [u8]) -> bool {
+    spk.len == 23u64 && spk[0u64] == 0xa9u8 && spk[1u64] == 0x14u8 && spk[22u64] == 0x87u8
+}
+
+/// If `script_sig` is strictly push-only (`op <= OP_16`), returns the final pushed byte slice.
+priv fn extract_last_push_if_push_only(script_sig: [u8]) -> Option<Vec<u8>> {
+    let pc = 0u64
+    let last_start = 0u64
+    let last_end = 0u64
+    while pc < script_sig.len {
+        let op = script_sig[pc]
+        pc = pc + 1u64
+        if op > 0x60u8 { return .None }
+        if op >= 0x01u8 && op <= 0x4bu8 {
+            let push_len = op.to_u64()
+            if pc + push_len > script_sig.len { return .None }
+            last_start = pc
+            last_end = pc + push_len
+            pc = last_end
+        } else if op == 0x4cu8 {
+            if pc + 1u64 > script_sig.len { return .None }
+            let push_len = script_sig[pc].to_u64()
+            pc = pc + 1u64
+            if pc + push_len > script_sig.len { return .None }
+            last_start = pc
+            last_end = pc + push_len
+            pc = last_end
+        } else if op == 0x4du8 {
+            if pc + 2u64 > script_sig.len { return .None }
+            let push_len = script_sig[pc].to_u64() | (script_sig[pc + 1u64].to_u64() << 8u64)
+            pc = pc + 2u64
+            if pc + push_len > script_sig.len { return .None }
+            last_start = pc
+            last_end = pc + push_len
+            pc = last_end
+        } else if op == 0x4eu8 {
+            if pc + 4u64 > script_sig.len { return .None }
+            let push_len = script_sig[pc].to_u64()
+                | (script_sig[pc + 1u64].to_u64() << 8u64)
+                | (script_sig[pc + 2u64].to_u64() << 16u64)
+                | (script_sig[pc + 3u64].to_u64() << 24u64)
+            pc = pc + 4u64
+            if pc + push_len > script_sig.len { return .None }
+            last_start = pc
+            last_end = pc + push_len
+            pc = last_end
+        } else {
+            last_start = 0u64
+            last_end = 0u64
+        }
+    }
+    let out = Vec.with_capacity<u8>(last_end - last_start)
+    for i in last_start..last_end {
+        out.push(script_sig[i])
+    }
+    .Some(out)
+}
+
+/// If `spk` is a valid witness program (`OP_0`/`OP_1..OP_16` followed by 2..40 byte direct push),
+/// returns `.Some((version, prog_len))`.
+priv fn parse_witness_program_meta(spk: [u8]) -> Option<(u8, u64)> {
+    if spk.len < 4u64 || spk.len > 42u64 { return .None }
+    let op0 = spk[0u64]
+    let ver = if op0 == 0x00u8 {
+        0u8
+    } else if op0 >= 0x51u8 && op0 <= 0x60u8 {
+        op0 - 0x50u8
+    } else {
+        return .None
+    }
+    let prog_len = spk[1u64].to_u64()
+    if prog_len + 2u64 != spk.len { return .None }
+    .Some((ver, prog_len))
+}
+
+priv fn witness_program_sigops(ver: u8, prog_len: u64, witness: [Vec<u8>]) -> u64 {
+    if ver == 0u8 {
+        if prog_len == 20u64 { return 1u64 }
+        if prog_len == 32u64 && witness.len > 0u64 {
+            return count_script_sigops(witness[witness.len - 1u64].view_of(), true)
+        }
+    }
+    0u64
+}
+
+/// Counts legacy sigops in a transaction's inputs and outputs (`GetLegacySigOpCount`).
+pub fn legacy_sigop_count(tx: btc.wire.Tx) -> u64 {
+    let n = 0u64
+    for inp in tx.inputs {
+        n = n + count_script_sigops(inp.script_sig.view_of(), false)
+    }
+    for outp in tx.outputs {
+        n = n + count_script_sigops(outp.script_pubkey.view_of(), false)
+    }
+    n
+}
+
+/// Precomputed per-transaction context-free validation result, hashes, sizes, and legacy sigops.
+/// Computed once per tx (in parallel via `par_map`) to avoid redundant serialization and SHA256d.
+@derive(std.Eq, std.Show)
+pub struct TxPrecheck {
+    pub txid: [u8; 32],
+    pub wtxid: [u8; 32],
+    pub base_len: u64,
+    pub total_len: u64,
+    pub has_witness: bool,
+    pub legacy_sigops: u64,
+}
+
+priv fn compact_size_byte_len(n: u64) -> u64 {
+    if n < 0xfdu64 { 1u64 }
+    else if n <= 0xffffu64 { 3u64 }
+    else if n <= 0xffff_ffffu64 { 5u64 }
+    else { 9u64 }
+}
+
+/// Performs all context-free transaction checks and computes `txid`, `wtxid`, legacy/full lengths,
+/// and legacy sigop count in a single serialization pass.
+pub fn precheck_tx(tx: btc.wire.Tx) -> TxPrecheck fails { BlockRuleError } {
+    if tx.inputs.is_empty() { fail BlockRuleError.EmptyInputs }
+    if tx.outputs.is_empty() { fail BlockRuleError.EmptyOutputs }
+
+    let total_out = 0i64
+    for outp in tx.outputs {
+        if outp.value < 0i64 || outp.value > MAX_MONEY {
+            fail BlockRuleError.BadOutputValue
+        }
+        total_out = total_out + outp.value
+        if total_out > MAX_MONEY {
+            fail BlockRuleError.TotalOutputsOverflow
+        }
+    }
+
+    let n_in = tx.inputs.len()
+    let i = 0u64
+    while i < n_in {
+        let j = i + 1u64
+        while j < n_in {
+            if tx.inputs[i].prevout == tx.inputs[j].prevout {
+                fail BlockRuleError.DuplicateInputs
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if tx.is_coinbase() {
+        let slen = tx.inputs[0u64].script_sig.len()
+        if slen < 2u64 || slen > 100u64 {
+            fail BlockRuleError.BadCoinbaseScriptLen
+        }
+    } else {
+        for inp in tx.inputs {
+            if inp.prevout.is_null() {
+                fail BlockRuleError.NullPrevoutInNonCoinbase
+            }
+        }
+    }
+
+    let base = std.bytes.Bytes.new()
+    tx.encode_legacy(mut base)
+    let base_len = base.len()
+    if base_len * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT {
+        fail BlockRuleError.BlockWeightExceeded
+    }
+    let txid = btc.wire.sha256d(base.view_of())
+
+    let has_wit = tx.has_witness()
+    let total_len = base_len
+    let wtxid = txid
+    if has_wit {
+        let full = std.bytes.Bytes.new()
+        tx.encode(mut full)
+        total_len = full.len()
+        wtxid = btc.wire.sha256d(full.view_of())
+    }
+
+    TxPrecheck {
+        txid,
+        wtxid,
+        base_len,
+        total_len,
+        has_witness: has_wit,
+        legacy_sigops: legacy_sigop_count(tx),
+    }
+}
+
+/// Validates block structure, weight, Merkle root (+ CVE-2012-2459), and BIP141 witness commitment
+/// using precomputed `TxPrecheck` values (zero redundant serialization or SHA256d).
+pub fn check_block_with_prechecks(
+    block: btc.wire.Block,
+    prechecks: [TxPrecheck],
+    check_witness: bool,
+) fails { BlockRuleError } {
+    if block.txs.is_empty() || prechecks.len != block.txs.len() {
+        fail BlockRuleError.EmptyBlock
+    }
+    if !block.txs[0u64].is_coinbase() { fail BlockRuleError.FirstTxNotCoinbase }
+    let i = 1u64
+    while i < block.txs.len() {
+        if block.txs[i].is_coinbase() { fail BlockRuleError.MultipleCoinbase }
+        i = i + 1u64
+    }
+
+    let hdr_and_cnt = 80u64 + compact_size_byte_len(block.txs.len())
+    let base_sum = hdr_and_cnt
+    let full_sum = hdr_and_cnt
+    let txids = Vec.with_capacity<[u8; 32]>(prechecks.len)
+    for p in prechecks {
+        base_sum = base_sum + p.base_len
+        full_sum = full_sum + p.total_len
+        txids.push(p.txid)
+    }
+    if base_sum * 3u64 + full_sum > MAX_BLOCK_WEIGHT {
+        fail BlockRuleError.BlockWeightExceeded
+    }
+
+    let mr = btc.wire.compute_merkle_root(txids.view_of())
+    if mr.mutated { fail BlockRuleError.MerkleMutated }
+    if mr.root != block.header.merkle_root { fail BlockRuleError.BadMerkleRoot }
+
+    if check_witness {
+        let any_wit = false
+        let k = 1u64
+        while k < prechecks.len {
+            if prechecks[k].has_witness {
+                any_wit = true
+                break
+            }
+            k = k + 1u64
+        }
+        match find_witness_commitment(block.txs[0u64]) {
+            .None => {
+                if any_wit { fail BlockRuleError.MissingWitnessCommitment }
+            },
+            .Some(expected_commit) => {
+                let cb_wit = block.txs[0u64].inputs[0u64].witness.view_of()
+                if cb_wit.len != 1u64 || cb_wit[0u64].len() != 32u64 {
+                    fail BlockRuleError.BadWitnessNonce
+                }
+                let wtxids = Vec.with_capacity<[u8; 32]>(prechecks.len)
+                wtxids.push([0u8; 32])
+                let m = 1u64
+                while m < prechecks.len {
+                    wtxids.push(prechecks[m].wtxid)
+                    m = m + 1u64
+                }
+                let wroot = btc.wire.compute_merkle_root(wtxids.view_of()).root
+                let pre: [u8; 64] = [0u8; 64]
+                for idx in 0u64..32u64 {
+                    pre[idx] = wroot[idx]
+                    pre[32u64 + idx] = cb_wit[0u64][idx]
+                }
+                let got = btc.wire.sha256d(pre)
+                if got != expected_commit {
+                    fail BlockRuleError.BadWitnessCommitment
+                }
+            },
+        }
+    }
+}
+
+/// Computes the weighted sigop cost of a non-coinbase tx given its precomputed `legacy_sigops`.
+pub fn tx_sigop_cost_with_legacy(
+    tx: btc.wire.Tx,
+    legacy_sigops: u64,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+) -> u64 {
+    let cost = legacy_sigops * WITNESS_SCALE_FACTOR
+    if tx.is_coinbase() { return cost }
+    for i in 0u64..tx.inputs.len() {
+        let spk = spent_coins[i].script_pubkey.view_of()
+        let ssig = tx.inputs[i].script_sig.view_of()
+        let is_p2sh = is_p2sh_script(spk)
+        if flags.p2sh && is_p2sh {
+            if extract_last_push_if_push_only(ssig) is .Some(redeem) {
+                cost = cost + count_script_sigops(redeem.view_of(), true) * WITNESS_SCALE_FACTOR
+                if flags.witness {
+                    if parse_witness_program_meta(redeem.view_of()) is .Some((ver, plen)) {
+                        cost = cost + witness_program_sigops(ver, plen, tx.inputs[i].witness.view_of())
+                    }
+                }
+            }
+        } else if flags.witness {
+            if parse_witness_program_meta(spk) is .Some((ver, plen)) {
+                cost = cost + witness_program_sigops(ver, plen, tx.inputs[i].witness.view_of())
+            }
+        }
+    }
+    cost
+}
+
+/// Computes the weighted sigop cost of `tx` (`GetTransactionSigOpCost`):
+/// legacy * 4 + P2SH * 4 + witness * 1.
+pub fn tx_sigop_cost(
+    tx: btc.wire.Tx,
+    spent_coins: [SpentCoin],
+    flags: ScriptFlags,
+) -> u64 {
+    tx_sigop_cost_with_legacy(tx, legacy_sigop_count(tx), spent_coins, flags)
+}
+
+/// Computes Median Time Past (median of up to 11 timestamps ending at `height`)
+/// from a height-indexed slice of block timestamps.
+pub fn mtp_at_height(block_times: [u32], height: u32) -> u32 {
+    if block_times.len == 0u64 { return 0u32 }
+    let hi = height.to_u64()
+    let end_idx = if hi < block_times.len { hi } else { block_times.len - 1u64 }
+    let start_idx = if end_idx >= 10u64 { end_idx - 10u64 } else { 0u64 }
+    let times = Vec.with_capacity<u32>(11u64)
+    let k = start_idx
+    while k <= end_idx {
+        times.push(block_times[k])
+        k = k + 1u64
+    }
+    // Insertion sort <= 11 items.
+    let i = 1u64
+    while i < times.len() {
+        let key = times[i]
+        let j = i
+        while j > 0u64 && times[j - 1u64] > key {
+            times[j] = times[j - 1u64]
+            j = j - 1u64
+        }
+        times[j] = key
+        i = i + 1u64
+    }
+    times[times.len() / 2u64]
+}
+
+/// Verifies BIP68 relative lock-time constraints (`CalculateSequenceLocks` + `EvaluateSequenceLocks`).
+pub fn check_sequence_locks(
+    tx: btc.wire.Tx,
+    spend_height: u32,
+    spent_coins: [SpentCoin],
+    block_times: [u32],
+    enforce_bip68: bool,
+) fails { BlockRuleError } {
+    if !enforce_bip68 || tx.version < 2i32 { return }
+    let prev_h = if spend_height > 0u32 { spend_height - 1u32 } else { 0u32 }
+    let prev_mtp = mtp_at_height(block_times, prev_h).to_i64()
+    for i in 0u64..tx.inputs.len() {
+        let seq = tx.inputs[i].sequence
+        if (seq & 0x8000_0000u32) != 0u32 { continue }
+        let masked = (seq & 0x0000_ffffu32).to_i64()
+        let coin_h = spent_coins[i].height
+        if (seq & 0x0040_0000u32) != 0u32 {
+            let coin_prev_h = if coin_h > 0u32 { coin_h - 1u32 } else { 0u32 }
+            let coin_mtp = mtp_at_height(block_times, coin_prev_h).to_i64()
+            let min_time = coin_mtp + (masked << 9i64) - 1i64
+            if min_time >= prev_mtp {
+                fail BlockRuleError.SequenceLockNotSatisfied
+            }
+        } else {
+            let min_height = coin_h.to_i64() + masked - 1i64
+            if min_height >= spend_height.to_i64() {
+                fail BlockRuleError.SequenceLockNotSatisfied
+            }
+        }
+    }
+}

@@ -1,0 +1,35 @@
+bloodmoney chain=mainnet genesis=000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+Resolved 64 DNS seed peer(s) for mainnet.
+Resuming IBD from height=456409 (0000000000000000004a2e725974b94fbca023458aae55f8bdaca4d1d0e6032f) via 65 candidate peers (max_peers=8) (verify_scripts=true, max_blocks=0)...
+[ibd] connected 7 peers (7 full, hdr_tip=981752); syncing from height=456410...
+[ibd] height=456500 blocks=91 txs=180754 (1 blk/s, 2433 tx/s) peers=6 hot=90615 cold_segs=4 cold_live=46639054 elapsed=74270ms
+[ibd] height=456600 blocks=191 txs=365749 (2 blk/s, 3861 tx/s) peers=6 hot=187763 cold_segs=5 cold_live=46657140 elapsed=94719ms
+[ibd] height=456700 blocks=291 txs=585657 (2 blk/s, 5202 tx/s) peers=6 hot=309577 cold_segs=6 cold_live=46654522 elapsed=112563ms
+[ibd] height=456800 blocks=391 txs=777551 (2 blk/s, 5293 tx/s) peers=6 hot=392435 cold_segs=7 cold_live=46705830 elapsed=146891ms
+[ibd] height=456900 blocks=491 txs=908163 (2 blk/s, 4338 tx/s) peers=5 hot=98544 cold_segs=2 cold_live=46619558 elapsed=209309ms
+[ibd] height=457000 blocks=591 txs=1070726 (2 blk/s, 4222 tx/s) peers=5 hot=221538 cold_segs=3 cold_live=46577999 elapsed=253602ms
+[ibd] height=457100 blocks=691 txs=1256702 (2 blk/s, 4360 tx/s) peers=5 hot=291628 cold_segs=4 cold_live=46527353 elapsed=288185ms
+[ibd] height=457200 blocks=791 txs=1457948 (2 blk/s, 4382 tx/s) peers=5 hot=367990 cold_segs=5 cold_live=46600558 elapsed=332639ms
+[ibd] height=457300 blocks=891 txs=1662024 (2 blk/s, 4477 tx/s) peers=5 hot=24023 cold_segs=7 cold_live=46654945 elapsed=371177ms
+[ibd] height=457400 blocks=991 txs=1866501 (2 blk/s, 4597 tx/s) peers=5 hot=99567 cold_segs=8 cold_live=46698102 elapsed=405987ms
+[ibd] height=457500 blocks=1091 txs=2071998 (2 blk/s, 4633 tx/s) peers=5 hot=160259 cold_segs=3 cold_live=46733952 elapsed=447162ms
+[ibd] height=457600 blocks=1191 txs=2283399 (2 blk/s, 4590 tx/s) peers=5 hot=208985 cold_segs=4 cold_live=46813869 elapsed=497370ms
+[ibd] height=457700 blocks=1291 txs=2467984 (2 blk/s, 4591 tx/s) peers=5 hot=275541 cold_segs=5 cold_live=46791907 elapsed=537540ms
+[ibd] height=457800 blocks=1391 txs=2635620 (2 blk/s, 4470 tx/s) peers=5 hot=377697 cold_segs=6 cold_live=46834836 elapsed=589540ms
+[ibd] height=457900 blocks=1491 txs=2827664 (2 blk/s, 4393 tx/s) peers=5 hot=63832 cold_segs=8 cold_live=46806014 elapsed=643659ms
+[ibd] height=458000 blocks=1591 txs=2972383 (2 blk/s, 4380 tx/s) peers=5 hot=112973 cold_segs=3 cold_live=46763501 elapsed=678624ms
+[ibd] height=458100 blocks=1691 txs=3155790 (2 blk/s, 4451 tx/s) peers=5 hot=185543 cold_segs=4 cold_live=46803691 elapsed=708985ms
+[ibd] height=458200 blocks=1791 txs=3368591 (2 blk/s, 4532 tx/s) peers=5 hot=250614 cold_segs=5 cold_live=46829546 elapsed=743158ms
+[ibd] height=458300 blocks=1891 txs=3563498 (2 blk/s, 4576 tx/s) peers=5 hot=297141 cold_segs=6 cold_live=46898414 elapsed=778627ms
+[ibd] height=458400 blocks=1991 txs=3774836 (2 blk/s, 4677 tx/s) peers=5 hot=372479 cold_segs=7 cold_live=46948059 elapsed=806977ms
+[ibd] height=458500 blocks=2091 txs=3965419 (2 blk/s, 4689 tx/s) peers=5 hot=18017 cold_segs=3 cold_live=47003402 elapsed=845607ms
+[ibd] height=458600 blocks=2191 txs=4166958 (2 blk/s, 4721 tx/s) peers=5 hot=89526 cold_segs=4 cold_live=47061193 elapsed=882581ms
+[ibd] height=458700 blocks=2291 txs=4336913 (2 blk/s, 4736 tx/s) peers=5 hot=89861 cold_segs=5 cold_live=47080459 elapsed=915617ms
+[ibd] height=458800 blocks=2391 txs=4501523 (2 blk/s, 4768 tx/s) peers=5 hot=89976 cold_segs=6 cold_live=47081085 elapsed=943960ms
+[ibd] height=458900 blocks=2491 txs=4685698 (2 blk/s, 4820 tx/s) peers=5 hot=130632 cold_segs=7 cold_live=47123007 elapsed=972098ms
+[ibd] height=459000 blocks=2591 txs=4842521 (2 blk/s, 4833 tx/s) peers=5 hot=116877 cold_segs=8 cold_live=47194253 elapsed=1001834ms
+[ibd] height=459100 blocks=2691 txs=4971004 (2 blk/s, 4797 tx/s) peers=5 hot=60026 cold_segs=3 cold_live=47245691 elapsed=1036248ms
+[ibd] height=459200 blocks=2791 txs=5137471 (2 blk/s, 4832 tx/s) peers=5 hot=91949 cold_segs=4 cold_live=47295101 elapsed=1063190ms
+[ibd] height=459300 blocks=2891 txs=5334484 (2 blk/s, 4886 tx/s) peers=5 hot=209363 cold_segs=5 cold_live=47344620 elapsed=1091754ms
+[ibd] height=459400 blocks=2991 txs=5519490 (2 blk/s, 4917 tx/s) peers=5 hot=288222 cold_segs=6 cold_live=47315901 elapsed=1122482ms
+[ibd] height=459500 blocks=3091 txs=5716911 (2 blk/s, 4949 tx/s) peers=5 hot=351801 cold_segs=7 cold_live=47385927 elapsed=1154984ms

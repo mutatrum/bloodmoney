@@ -1,0 +1,30 @@
+/// Bitcoin crypto (RIPEMD-160, HASH160, tagged hashes, libsecp256k1 ECDSA + lax DER + Schnorr)
+/// and transaction/script validation.
+Package {
+    name: "bloodtest"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "wire" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "secp256k1_context_create",
+            "secp256k1_context_destroy",
+            "secp256k1_ec_pubkey_parse",
+            "secp256k1_ecdsa_signature_parse_compact",
+            "secp256k1_ecdsa_signature_parse_der",
+            "secp256k1_ecdsa_signature_normalize",
+            "secp256k1_ecdsa_verify",
+            "secp256k1_xonly_pubkey_parse",
+            "secp256k1_xonly_pubkey_tweak_add_check",
+            "secp256k1_schnorrsig_verify",
+        ]
+        linux: Link {
+            libs: ["secp256k1"]
+        }
+        macos: Link {
+            libs: ["secp256k1"]
+        }
+    }
+}

@@ -1,0 +1,777 @@
+/// Block connect/disconnect, rolling undo log, reorgs, and typed chain events
+/// for downstream subscribers (Stratum local IPC, mempool, optional indexers).
+namespace btc.badblood;
+
+pub const DEFAULT_MAX_UNDO_DEPTH: u64 = 288u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConnectError {
+    BadPrevBlock,
+    BlockRule(btc.bloodtest.BlockRuleError),
+    Script(btc.bloodtest.ScriptError),
+    Store(btc.written.StoreError),
+    MissingUndo,
+    EmptyReorg,
+}
+
+/// Undo record for one connected block, allowing O(block size) disconnect on reorg.
+@derive(std.Eq, std.Show)
+pub struct BlockUndo {
+    pub block_hash: [u8; 32],
+    pub prev_hash: [u8; 32],
+    pub height: u32,
+    pub created: Vec<btc.wire.OutPoint>,
+    pub spent: Vec<(btc.wire.OutPoint, btc.written.UtxoEntry)>,
+}
+
+/// Typed chain events emitted on every block connect/disconnect for future consumers
+/// (Stratum template provider, mempool, optional archival indexers).
+@derive(Copy, std.Eq, std.Show)
+pub enum ChainEvent {
+    BlockConnected { hash: [u8; 32], height: u32, tx_count: u64, total_fees: i64 },
+    BlockDisconnected { hash: [u8; 32], height: u32 },
+    TipChanged { hash: [u8; 32], height: u32 },
+}
+
+/// Sequential block-connect owner holding the linear `GenUtxoStore`, rolling undo log, and event queue.
+pub linear struct ChainState {
+    pub utxo: btc.written.GenUtxoStore,
+    pub tip_hash: [u8; 32],
+    pub tip_height: u32,
+    pub has_genesis: bool,
+    pub max_undo: u64,
+    pub block_times: Vec<u32>,
+    pub undo_log: Vec<BlockUndo>,
+    pub events: Vec<ChainEvent>,
+}
+
+pub fn ChainState.open(
+    dir: str,
+    hot_limit: u64,
+    max_undo: u64,
+) -> ChainState needs { std.sys.Fs } fails { std.sys.IoError, btc.written.StoreError } {
+    let utxo = btc.written.GenUtxoStore.open(dir, hot_limit)?
+    let tip_hash = utxo.tip_hash
+    let tip_height = utxo.tip_height
+    let has_genesis = tip_hash != [0u8; 32]
+    ChainState {
+        utxo,
+        tip_hash,
+        tip_height,
+        has_genesis,
+        max_undo,
+        block_times: Vec.new<u32>(),
+        undo_log: Vec.new<BlockUndo>(),
+        events: Vec.new<ChainEvent>(),
+    }
+}
+
+pub fn ChainState.close(move cs: ChainState) {
+    let ChainState { utxo, tip_hash, tip_height, has_genesis, max_undo, block_times, undo_log, events } = cs
+    let _ = tip_hash
+    let _ = tip_height
+    let _ = has_genesis
+    let _ = max_undo
+    let _ = block_times
+    let _ = undo_log
+    let _ = events
+    utxo.close()
+}
+
+pub fn ChainState.flush(mut cs: ChainState) needs { std.sys.Fs } fails { std.sys.IoError, btc.written.StoreError } {
+    cs.utxo.flush(cs.tip_hash, cs.tip_height)?
+}
+
+priv fn is_unspendable_op_return(spk: [u8]) -> bool {
+    spk.len > 0u64 && spk[0u64] == 0x6au8
+}
+
+struct TxScriptJob {
+    tx_idx: u64,
+    spent_coins: Vec<btc.bloodtest.SpentCoin>,
+}
+
+/// A decoded block paired with its precomputed per-tx `TxPrecheck` results.
+pub struct PrecheckedBlock {
+    pub block: btc.wire.Block,
+    pub prechecks: Vec<btc.bloodtest.TxPrecheck>,
+}
+
+/// A deferred script-verification job referencing a transaction inside a `PrecheckedBlock` batch.
+pub struct BatchScriptJob {
+    pub blk_idx: u64,
+    pub tx_idx: u64,
+    pub spent_coins: Vec<btc.bloodtest.SpentCoin>,
+    pub flags: btc.bloodtest.ScriptFlags,
+}
+
+/// Verifies a batch of deferred `BatchScriptJob`s across multiple blocks in a single
+/// 8-core `std.tasks.par_map` fan-out (eliminating per-block fork-join barriers).
+pub fn verify_script_batch(
+    blocks: [PrecheckedBlock],
+    jobs: [BatchScriptJob],
+) needs { std.tasks.Tasks, btc.bloodtest.Sigs } fails { ConnectError } {
+    if jobs.len == 0u64 { return }
+    if jobs.len < 4u64 {
+        for job in jobs {
+            let tx = blocks[job.blk_idx].block.txs[job.tx_idx]
+            let cache = btc.bloodtest.PrecomputedTxData.empty()
+            for i in 0u64..tx.inputs.len() {
+                match try btc.bloodtest.verify_script_cached(tx, i, job.spent_coins.view_of(), job.flags, mut cache) {
+                    .Ok(_) => {},
+                    .Err(e) => fail ConnectError.Script(e),
+                }
+            }
+        }
+        return
+    }
+    let results: Vec<Option<btc.bloodtest.ScriptError>> = std.tasks.par_map(
+        jobs,
+        { job: BatchScriptJob =>
+            let tx = blocks[job.blk_idx].block.txs[job.tx_idx]
+            let cache = btc.bloodtest.PrecomputedTxData.empty()
+            for i in 0u64..tx.inputs.len() {
+                match try btc.bloodtest.verify_script_cached(tx, i, job.spent_coins.view_of(), job.flags, mut cache) {
+                    .Ok(_) => {},
+                    .Err(e) => break .Some(e),
+                }
+            } else {
+                .None
+            }
+        },
+    )
+    for r in results {
+        if r is .Some(e) {
+            fail ConnectError.Script(e)
+        }
+    }
+}
+
+/// Connects a pre-decoded, prechecked block (skipping `precheck_tx` and `check_block_with_prechecks`),
+/// appending script jobs to `out_jobs` so the caller can verify scripts across an entire multi-block
+/// batch in one `verify_script_batch` call, and deferring `utxo.flush()` until scripts pass.
+pub fn ChainState.connect_block_prechecked_deferred(
+    mut cs: ChainState,
+    pb: PrecheckedBlock,
+    blk_idx: u64,
+    height: u32,
+    halving_interval: u32,
+    block_flags: btc.bloodtest.BlockFlags,
+    verify_scripts: bool,
+    mut out_jobs: Vec<BatchScriptJob>,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ConnectError } {
+    let flags = block_flags.script
+    let block = pb.block
+    let prechecks = pb.prechecks
+    let block_hash = block.header.block_hash()
+    let prev_hash = cs.tip_hash
+
+    if cs.has_genesis {
+        if block.header.prev_block != cs.tip_hash {
+            fail ConnectError.BadPrevBlock
+        }
+    } else if height != 0u32 {
+        fail ConnectError.BadPrevBlock
+    }
+
+    if block_flags.bip34 && height > 0u32 {
+        match try btc.bloodtest.check_bip34_height(block.txs[0u64], height) {
+            .Ok(_) => {},
+            .Err(e) => fail ConnectError.BlockRule(e),
+        }
+    }
+
+    let lock_time_cutoff = if flags.csv && height > 0u32 && !cs.block_times.is_empty() {
+        btc.bloodtest.mtp_at_height(cs.block_times.view_of(), height - 1u32)
+    } else {
+        block.header.time
+    }
+    for tx in block.txs {
+        if !btc.bloodtest.is_final_tx(tx, height, lock_time_cutoff) {
+            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.NonFinalTx)
+        }
+    }
+
+    let record_undo = cs.max_undo > 0u64
+    let created = Vec.new<btc.wire.OutPoint>()
+    let spent = Vec.new<(btc.wire.OutPoint, btc.written.UtxoEntry)>()
+    let total_fees = 0i64
+    let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
+    if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+    }
+
+    // Prefetch all cold-segment inputs for the entire block in parallel across cores!
+    let prefetched = Map.new<btc.written.OutPointKey, btc.written.UtxoEntry>()
+    if block.txs.len() > 1u64 && !cs.utxo.segments.is_empty() {
+        let intra_txids = Map.new<uint.U256, bool>()
+        let cold_keys = Vec.new<btc.written.OutPointKey>()
+        let pt_i = 1u64
+        while pt_i < block.txs.len() {
+            let ptx = block.txs[pt_i]
+            for inp in ptx.inputs {
+                let key = btc.written.OutPointKey.from_outpoint(inp.prevout)
+                if intra_txids.get_view(key.txid) is .Some(_) { continue }
+                if cs.utxo.hot.get_view(key) is .Some(_) { continue }
+                cold_keys.push(key)
+            }
+            let _ = intra_txids.insert(uint.U256.from_le_bytes(prechecks[pt_i].txid), true)
+            pt_i = pt_i + 1u64
+        }
+        if !cold_keys.is_empty() {
+            let cold_results = cs.utxo.get_cold_batch(cold_keys.view_of())
+            let ci = 0u64
+            for cr in move cold_results {
+                match move cr {
+                    .Ok(.Some(entry)) => {
+                        let _ = prefetched.insert(cold_keys[ci], move entry)
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                ci = ci + 1u64
+            }
+        }
+    }
+
+    let tx_idx = 1u64
+    while tx_idx < block.txs.len() {
+        let tx = block.txs[tx_idx]
+        let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
+        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.written.UtxoEntry, bool)>(tx.inputs.len())
+
+        for inp in tx.inputs {
+            let key = btc.written.OutPointKey.from_outpoint(inp.prevout)
+            let resolved: Option<(btc.written.UtxoEntry, bool)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
+                match delta {
+                    btc.written.HotDelta.Put(e) => .Some((e.clone(), false)),
+                    btc.written.HotDelta.Spent => .None,
+                }
+            } else if prefetched.remove(key) is .Some(e) {
+                .Some((move e, true))
+            } else {
+                let fallback = match try cs.utxo.get(inp.prevout) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                match move fallback {
+                    .Some(e) => .Some((move e, true)),
+                    .None => .None,
+                }
+            }
+            let .Some((entry, from_cold)) = move resolved else {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+            }
+            spent_coins.push(entry.to_spent_coin())
+            tx_spent_entries.push((inp.prevout, move entry, from_cold))
+        }
+
+        let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
+            .Ok(f) => f,
+            .Err(e) => fail ConnectError.BlockRule(e),
+        }
+        total_fees = total_fees + fee
+
+        match try btc.bloodtest.check_sequence_locks(
+            tx,
+            height,
+            spent_coins.view_of(),
+            cs.block_times.view_of(),
+            flags.csv,
+        ) {
+            .Ok(_) => {},
+            .Err(e) => fail ConnectError.BlockRule(e),
+        }
+
+        total_sigops = total_sigops + btc.bloodtest.tx_sigop_cost_with_legacy(
+            tx,
+            prechecks[tx_idx].legacy_sigops,
+            spent_coins.view_of(),
+            flags,
+        )
+        if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+        }
+
+        if verify_scripts {
+            out_jobs.push(BatchScriptJob { blk_idx, tx_idx, spent_coins: move spent_coins, flags })
+        }
+
+        for (op, entry, from_cold) in move tx_spent_entries {
+            cs.utxo.spend_known(op, from_cold)
+            if record_undo {
+                spent.push((op, move entry))
+            }
+        }
+
+        let txid = prechecks[tx_idx].txid
+        for vout_i in 0u64..tx.outputs.len() {
+            let outp = tx.outputs[vout_i]
+            if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+            let op = btc.wire.OutPoint { txid, vout: vout_i.to_u32() }
+            if block_flags.bip30 {
+                let exists_opt = match try cs.utxo.get(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                if exists_opt is .Some(_) {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
+                }
+            }
+            cs.utxo.put(
+                op,
+                btc.written.UtxoEntry {
+                    value: outp.value,
+                    height,
+                    is_coinbase: false,
+                    script_pubkey: outp.script_pubkey.clone(),
+                },
+            )
+            if record_undo {
+                created.push(op)
+            }
+        }
+        tx_idx = tx_idx + 1u64
+    }
+
+    let cb = block.txs[0u64]
+    let cb_out_sum = 0i64
+    for outp in cb.outputs {
+        cb_out_sum = cb_out_sum + outp.value
+    }
+    let max_reward = btc.bloodtest.block_subsidy(height, halving_interval) + total_fees
+    if cb_out_sum > max_reward {
+        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SubsidyExceeded)
+    }
+
+    if height > 0u32 {
+        let cb_txid = prechecks[0u64].txid
+        for vout_i in 0u64..cb.outputs.len() {
+            let outp = cb.outputs[vout_i]
+            if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+            let op = btc.wire.OutPoint { txid: cb_txid, vout: vout_i.to_u32() }
+            if block_flags.bip30 {
+                let exists_opt = match try cs.utxo.get(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                if exists_opt is .Some(_) {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
+                }
+            }
+            cs.utxo.put(
+                op,
+                btc.written.UtxoEntry {
+                    value: outp.value,
+                    height,
+                    is_coinbase: true,
+                    script_pubkey: outp.script_pubkey.clone(),
+                },
+            )
+            if record_undo {
+                created.push(op)
+            }
+        }
+    }
+
+    cs.tip_hash = block_hash
+    cs.tip_height = height
+    cs.has_genesis = true
+    cs.block_times.push(block.header.time)
+
+    if record_undo {
+        cs.undo_log.push(BlockUndo {
+            block_hash,
+            prev_hash,
+            height,
+            created,
+            spent,
+        })
+        while cs.undo_log.len() > cs.max_undo {
+            let _ = match try cs.undo_log.remove(0u64) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+    }
+}
+
+/// Validates and connects a block on top of the current tip.
+/// Automatically updates the UTXO set, verifies scripts in parallel across cores via
+/// `std.tasks.par_map` on multi-tx blocks, appends a `BlockUndo`, emits `ChainEvent`s,
+/// and flushes `utxo` when the hot tier reaches `hot_limit`.
+pub fn ChainState.connect_block(
+    mut cs: ChainState,
+    block: btc.wire.Block,
+    height: u32,
+    halving_interval: u32,
+    block_flags: btc.bloodtest.BlockFlags,
+    verify_scripts: bool,
+) needs { std.sys.Fs, std.tasks.Tasks, btc.bloodtest.Sigs } fails { std.sys.IoError, ConnectError } {
+    let flags = block_flags.script
+    let block_hash = block.header.block_hash()
+    let prev_hash = cs.tip_hash
+
+    if cs.has_genesis {
+        if block.header.prev_block != cs.tip_hash {
+            fail ConnectError.BadPrevBlock
+        }
+    } else if height != 0u32 {
+        fail ConnectError.BadPrevBlock
+    }
+
+    if block.txs.is_empty() {
+        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.EmptyBlock)
+    }
+
+    // Single-pass tx context-free check + txid/wtxid/weight/legacy-sigops (parallel across cores for >= 8 txs).
+    let prechecks = Vec.with_capacity<btc.bloodtest.TxPrecheck>(block.txs.len())
+    if block.txs.len() < 8u64 {
+        for tx in block.txs {
+            match try btc.bloodtest.precheck_tx(tx) {
+                .Ok(p) => prechecks.push(p),
+                .Err(e) => fail ConnectError.BlockRule(e),
+            }
+        }
+    } else {
+        let tx_results: Vec<Result<btc.bloodtest.TxPrecheck, btc.bloodtest.BlockRuleError>> = std.tasks.par_map(
+            block.txs.view_of(),
+            { tx: btc.wire.Tx => try btc.bloodtest.precheck_tx(tx) },
+        )
+        for r in move tx_results {
+            match move r {
+                .Ok(p) => prechecks.push(move p),
+                .Err(e) => fail ConnectError.BlockRule(e),
+            }
+        }
+    }
+
+    match try btc.bloodtest.check_block_with_prechecks(block, prechecks.view_of(), flags.witness) {
+        .Ok(_) => {},
+        .Err(e) => fail ConnectError.BlockRule(e),
+    }
+
+    if block_flags.bip34 && height > 0u32 {
+        match try btc.bloodtest.check_bip34_height(block.txs[0u64], height) {
+            .Ok(_) => {},
+            .Err(e) => fail ConnectError.BlockRule(e),
+        }
+    }
+
+    // BIP113: once CSV/BIP113 is active, nLockTime finality uses MTP of the previous block.
+    let lock_time_cutoff = if flags.csv && height > 0u32 && !cs.block_times.is_empty() {
+        btc.bloodtest.mtp_at_height(cs.block_times.view_of(), height - 1u32)
+    } else {
+        block.header.time
+    }
+    for tx in block.txs {
+        if !btc.bloodtest.is_final_tx(tx, height, lock_time_cutoff) {
+            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.NonFinalTx)
+        }
+    }
+
+    let created = Vec.new<btc.wire.OutPoint>()
+    let spent = Vec.new<(btc.wire.OutPoint, btc.written.UtxoEntry)>()
+    let script_jobs = Vec.new<TxScriptJob>()
+    let total_fees = 0i64
+    let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
+    if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+    }
+
+    // Prefetch all cold-segment inputs for the entire block in parallel across cores!
+    let prefetched = Map.new<btc.written.OutPointKey, btc.written.UtxoEntry>()
+    if block.txs.len() > 1u64 && !cs.utxo.segments.is_empty() {
+        let intra_txids = Map.new<uint.U256, bool>()
+        let cold_keys = Vec.new<btc.written.OutPointKey>()
+        let pt_i = 1u64
+        while pt_i < block.txs.len() {
+            let ptx = block.txs[pt_i]
+            for inp in ptx.inputs {
+                let key = btc.written.OutPointKey.from_outpoint(inp.prevout)
+                if intra_txids.get_view(key.txid) is .Some(_) { continue }
+                if cs.utxo.hot.get_view(key) is .Some(_) { continue }
+                cold_keys.push(key)
+            }
+            let _ = intra_txids.insert(uint.U256.from_le_bytes(prechecks[pt_i].txid), true)
+            pt_i = pt_i + 1u64
+        }
+        if !cold_keys.is_empty() {
+            let cold_results = cs.utxo.get_cold_batch(cold_keys.view_of())
+            let ci = 0u64
+            for cr in move cold_results {
+                match move cr {
+                    .Ok(.Some(entry)) => {
+                        let _ = prefetched.insert(cold_keys[ci], move entry)
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                ci = ci + 1u64
+            }
+        }
+    }
+
+    // Process non-coinbase transactions (height > 0; genesis coinbase is historically unspendable).
+    let tx_idx = 1u64
+    while tx_idx < block.txs.len() {
+        let tx = block.txs[tx_idx]
+        let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
+        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.written.UtxoEntry, bool)>(tx.inputs.len())
+
+        for inp in tx.inputs {
+            let key = btc.written.OutPointKey.from_outpoint(inp.prevout)
+            let resolved: Option<(btc.written.UtxoEntry, bool)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
+                match delta {
+                    btc.written.HotDelta.Put(e) => .Some((e.clone(), false)),
+                    btc.written.HotDelta.Spent => .None,
+                }
+            } else if prefetched.remove(key) is .Some(e) {
+                .Some((move e, true))
+            } else {
+                let fallback = match try cs.utxo.get(inp.prevout) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                match move fallback {
+                    .Some(e) => .Some((move e, true)),
+                    .None => .None,
+                }
+            }
+            let .Some((entry, from_cold)) = move resolved else {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+            }
+            spent_coins.push(entry.to_spent_coin())
+            tx_spent_entries.push((inp.prevout, move entry, from_cold))
+        }
+
+        let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
+            .Ok(f) => f,
+            .Err(e) => fail ConnectError.BlockRule(e),
+        }
+        total_fees = total_fees + fee
+
+        // BIP68 relative locktimes (enforced once CSV activates for tx.version >= 2).
+        match try btc.bloodtest.check_sequence_locks(
+            tx,
+            height,
+            spent_coins.view_of(),
+            cs.block_times.view_of(),
+            flags.csv,
+        ) {
+            .Ok(_) => {},
+            .Err(e) => fail ConnectError.BlockRule(e),
+        }
+
+        // Weighted block sigop cost limit (80,000) reusing precomputed legacy_sigops.
+        total_sigops = total_sigops + btc.bloodtest.tx_sigop_cost_with_legacy(
+            tx,
+            prechecks[tx_idx].legacy_sigops,
+            spent_coins.view_of(),
+            flags,
+        )
+        if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+        }
+
+        if verify_scripts {
+            script_jobs.push(TxScriptJob { tx_idx, spent_coins: move spent_coins })
+        }
+
+        // Apply spends to UTXO set in O(1) RAM (no redundant cold lookups) and record undo.
+        for (op, entry, from_cold) in move tx_spent_entries {
+            cs.utxo.spend_known(op, from_cold)
+            spent.push((op, move entry))
+        }
+
+        // Insert new spendable outputs (reusing precomputed txid; optional BIP30 guard).
+        let txid = prechecks[tx_idx].txid
+        for vout_i in 0u64..tx.outputs.len() {
+            let outp = tx.outputs[vout_i]
+            if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+            let op = btc.wire.OutPoint { txid, vout: vout_i.to_u32() }
+            if block_flags.bip30 {
+                let exists_opt = match try cs.utxo.get(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                if exists_opt is .Some(_) {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
+                }
+            }
+            cs.utxo.put(
+                op,
+                btc.written.UtxoEntry {
+                    value: outp.value,
+                    height,
+                    is_coinbase: false,
+                    script_pubkey: outp.script_pubkey.clone(),
+                },
+            )
+            created.push(op)
+        }
+        tx_idx = tx_idx + 1u64
+    }
+
+    // Verify all transaction scripts: inline for tiny blocks, parallel across cores for >= 4 txs.
+    if verify_scripts && !script_jobs.is_empty() {
+        if script_jobs.len() < 4u64 {
+            for job in script_jobs {
+                let tx = block.txs[job.tx_idx]
+                let cache = btc.bloodtest.PrecomputedTxData.empty()
+                for i in 0u64..tx.inputs.len() {
+                    match try btc.bloodtest.verify_script_cached(tx, i, job.spent_coins.view_of(), flags, mut cache) {
+                        .Ok(_) => {},
+                        .Err(e) => fail ConnectError.Script(e),
+                    }
+                }
+            }
+        } else {
+            let results: Vec<Option<btc.bloodtest.ScriptError>> = std.tasks.par_map(
+                script_jobs.view_of(),
+                { job: TxScriptJob =>
+                    let tx = block.txs[job.tx_idx]
+                    let cache = btc.bloodtest.PrecomputedTxData.empty()
+                    for i in 0u64..tx.inputs.len() {
+                        match try btc.bloodtest.verify_script_cached(tx, i, job.spent_coins.view_of(), flags, mut cache) {
+                            .Ok(_) => {},
+                            .Err(e) => break .Some(e),
+                        }
+                    } else {
+                        .None
+                    }
+                },
+            )
+            for r in results {
+                if r is .Some(e) {
+                    fail ConnectError.Script(e)
+                }
+            }
+        }
+    }
+
+    // Validate coinbase reward <= subsidy + fees.
+    let cb = block.txs[0u64]
+    let cb_out_sum = 0i64
+    for outp in cb.outputs {
+        cb_out_sum = cb_out_sum + outp.value
+    }
+    let max_reward = btc.bloodtest.block_subsidy(height, halving_interval) + total_fees
+    if cb_out_sum > max_reward {
+        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SubsidyExceeded)
+    }
+
+    // Insert coinbase outputs (except genesis height 0, which is unspendable by Bitcoin consensus).
+    if height > 0u32 {
+        let cb_txid = prechecks[0u64].txid
+        for vout_i in 0u64..cb.outputs.len() {
+            let outp = cb.outputs[vout_i]
+            if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+            let op = btc.wire.OutPoint { txid: cb_txid, vout: vout_i.to_u32() }
+            if block_flags.bip30 {
+                let exists_opt = match try cs.utxo.get(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+                if exists_opt is .Some(_) {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
+                }
+            }
+            cs.utxo.put(
+                op,
+                btc.written.UtxoEntry {
+                    value: outp.value,
+                    height,
+                    is_coinbase: true,
+                    script_pubkey: outp.script_pubkey.clone(),
+                },
+            )
+            created.push(op)
+        }
+    }
+
+    cs.tip_hash = block_hash
+    cs.tip_height = height
+    cs.has_genesis = true
+    cs.block_times.push(block.header.time)
+
+    if cs.max_undo > 0u64 {
+        cs.undo_log.push(BlockUndo {
+            block_hash,
+            prev_hash,
+            height,
+            created,
+            spent,
+        })
+        while cs.undo_log.len() > cs.max_undo {
+            let _ = match try cs.undo_log.remove(0u64) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+    }
+
+    cs.events.push(ChainEvent.BlockConnected {
+        hash: block_hash,
+        height,
+        tx_count: block.txs.len(),
+        total_fees,
+    })
+    cs.events.push(ChainEvent.TipChanged { hash: block_hash, height })
+
+    if cs.utxo.hot.len() >= cs.utxo.hot_limit {
+        try {
+            cs.utxo.flush(cs.tip_hash, cs.tip_height)?
+        } catch {
+            btc.written.StoreError.CorruptManifest => fail ConnectError.Store(btc.written.StoreError.CorruptManifest),
+            btc.written.StoreError.CorruptSegment => fail ConnectError.Store(btc.written.StoreError.CorruptSegment),
+            btc.written.StoreError.CorruptBitset => fail ConnectError.Store(btc.written.StoreError.CorruptBitset),
+            _ => ?,
+        }
+    }
+}
+
+/// Disconnects the current tip block using the latest `BlockUndo`, restoring spent UTXOs
+/// and removing created outputs.
+pub fn ChainState.disconnect_tip(mut cs: ChainState) -> BlockUndo fails { ConnectError } {
+    let undo = match try cs.undo_log.pop() {
+        .Ok(u) => u,
+        .Err(_) => fail ConnectError.MissingUndo,
+    }
+
+    // Remove created outputs in reverse order.
+    let i = undo.created.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let _ = match try cs.utxo.spend(undo.created[i]) {
+            .Ok(v) => v,
+            .Err(e) => fail ConnectError.Store(e),
+        }
+    }
+
+    // Restore spent outputs in reverse order.
+    let j = undo.spent.len()
+    while j > 0u64 {
+        j = j - 1u64
+        let (op, entry) = undo.spent[j].clone()
+        cs.utxo.put(op, move entry)
+    }
+
+    cs.tip_hash = undo.prev_hash
+    if !cs.block_times.is_empty() {
+        let _ = match try cs.block_times.pop() {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    if undo.height > 0u32 {
+        cs.tip_height = undo.height - 1u32
+    } else {
+        cs.tip_height = 0u32
+        cs.has_genesis = false
+    }
+
+    cs.events.push(ChainEvent.BlockDisconnected { hash: undo.block_hash, height: undo.height })
+    cs.events.push(ChainEvent.TipChanged { hash: cs.tip_hash, height: cs.tip_height })
+    undo
+}

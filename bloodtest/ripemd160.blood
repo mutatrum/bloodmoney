@@ -1,0 +1,200 @@
+/// Pure-Blood RIPEMD-160, Bitcoin HASH160, and BIP340/341 tagged SHA-256 hashes.
+namespace btc.bloodtest;
+
+@inline
+@overflow(wrap)
+priv fn rol32(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+@inline
+@overflow(wrap)
+priv fn f_round(j: u64, x: u32, y: u32, z: u32) -> u32 {
+    if j < 16u64 {
+        x ^ y ^ z
+    } else if j < 32u64 {
+        (x & y) | ((x ^ 0xffff_ffffu32) & z)
+    } else if j < 48u64 {
+        (x | (y ^ 0xffff_ffffu32)) ^ z
+    } else if j < 64u64 {
+        (x & z) | (y & (z ^ 0xffff_ffffu32))
+    } else {
+        x ^ (y | (z ^ 0xffff_ffffu32))
+    }
+}
+
+priv fn k_left(j: u64) -> u32 {
+    if j < 16u64 {
+        0x0000_0000u32
+    } else if j < 32u64 {
+        0x5a82_7999u32
+    } else if j < 48u64 {
+        0x6ed9_eba1u32
+    } else if j < 64u64 {
+        0x8f1b_bcdcu32
+    } else {
+        0xa953_fd4eu32
+    }
+}
+
+priv fn k_right(j: u64) -> u32 {
+    if j < 16u64 {
+        0x50a2_8be6u32
+    } else if j < 32u64 {
+        0x5c4d_d124u32
+    } else if j < 48u64 {
+        0x6d70_3ef3u32
+    } else if j < 64u64 {
+        0x7a6d_76e9u32
+    } else {
+        0x0000_0000u32
+    }
+}
+
+priv const R_LEFT: [u8; 80] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    7u8, 4u8, 13u8, 1u8, 10u8, 6u8, 15u8, 3u8, 12u8, 0u8, 9u8, 5u8, 2u8, 14u8, 11u8, 8u8,
+    3u8, 10u8, 14u8, 4u8, 9u8, 15u8, 8u8, 1u8, 2u8, 7u8, 0u8, 6u8, 13u8, 11u8, 5u8, 12u8,
+    1u8, 9u8, 11u8, 10u8, 0u8, 8u8, 12u8, 4u8, 13u8, 3u8, 7u8, 15u8, 14u8, 5u8, 6u8, 2u8,
+    4u8, 0u8, 5u8, 9u8, 7u8, 12u8, 2u8, 10u8, 14u8, 1u8, 3u8, 8u8, 11u8, 6u8, 15u8, 13u8,
+]
+
+priv const R_RIGHT: [u8; 80] = [
+    5u8, 14u8, 7u8, 0u8, 9u8, 2u8, 11u8, 4u8, 13u8, 6u8, 15u8, 8u8, 1u8, 10u8, 3u8, 12u8,
+    6u8, 11u8, 3u8, 7u8, 0u8, 13u8, 5u8, 10u8, 14u8, 15u8, 8u8, 12u8, 4u8, 9u8, 1u8, 2u8,
+    15u8, 5u8, 1u8, 3u8, 7u8, 14u8, 6u8, 9u8, 11u8, 8u8, 12u8, 2u8, 10u8, 0u8, 4u8, 13u8,
+    8u8, 6u8, 4u8, 1u8, 3u8, 11u8, 15u8, 0u8, 5u8, 12u8, 2u8, 13u8, 9u8, 7u8, 10u8, 14u8,
+    12u8, 15u8, 10u8, 4u8, 1u8, 5u8, 8u8, 7u8, 6u8, 2u8, 13u8, 14u8, 0u8, 3u8, 9u8, 11u8,
+]
+
+priv const S_LEFT: [u8; 80] = [
+    11u8, 14u8, 15u8, 12u8, 5u8, 8u8, 7u8, 9u8, 11u8, 13u8, 14u8, 15u8, 6u8, 7u8, 9u8, 8u8,
+    7u8, 6u8, 8u8, 13u8, 11u8, 9u8, 7u8, 15u8, 7u8, 12u8, 15u8, 9u8, 11u8, 7u8, 13u8, 12u8,
+    11u8, 13u8, 6u8, 7u8, 14u8, 9u8, 13u8, 15u8, 14u8, 8u8, 13u8, 6u8, 5u8, 12u8, 7u8, 5u8,
+    11u8, 12u8, 14u8, 15u8, 14u8, 15u8, 9u8, 8u8, 9u8, 14u8, 5u8, 6u8, 8u8, 6u8, 5u8, 12u8,
+    9u8, 15u8, 5u8, 11u8, 6u8, 8u8, 13u8, 12u8, 5u8, 12u8, 13u8, 14u8, 11u8, 8u8, 5u8, 6u8,
+]
+
+priv const S_RIGHT: [u8; 80] = [
+    8u8, 9u8, 9u8, 11u8, 13u8, 15u8, 15u8, 5u8, 7u8, 7u8, 8u8, 11u8, 14u8, 14u8, 12u8, 6u8,
+    9u8, 13u8, 15u8, 7u8, 12u8, 8u8, 9u8, 11u8, 7u8, 7u8, 12u8, 7u8, 6u8, 15u8, 13u8, 11u8,
+    9u8, 7u8, 15u8, 11u8, 8u8, 6u8, 6u8, 14u8, 12u8, 13u8, 5u8, 14u8, 13u8, 13u8, 7u8, 5u8,
+    15u8, 5u8, 8u8, 11u8, 14u8, 14u8, 6u8, 14u8, 6u8, 9u8, 12u8, 9u8, 12u8, 5u8, 15u8, 8u8,
+    8u8, 5u8, 12u8, 9u8, 12u8, 5u8, 14u8, 6u8, 8u8, 13u8, 6u8, 5u8, 15u8, 13u8, 11u8, 11u8,
+]
+
+@overflow(wrap)
+priv fn compress_block(mut h: [u32; 5], blk: [u8]) {
+    let x: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        let o = i * 4u64
+        x[i] = blk[o].to_u32()
+            | (blk[o + 1u64].to_u32() << 8u32)
+            | (blk[o + 2u64].to_u32() << 16u32)
+            | (blk[o + 3u64].to_u32() << 24u32)
+    }
+
+    let al = h[0u64]
+    let bl = h[1u64]
+    let cl = h[2u64]
+    let dl = h[3u64]
+    let el = h[4u64]
+
+    let ar = h[0u64]
+    let br = h[1u64]
+    let cr = h[2u64]
+    let dr = h[3u64]
+    let er = h[4u64]
+
+    for j in 0u64..80u64 {
+        let rl = R_LEFT[j].to_u64()
+        let sl = S_LEFT[j].to_u32()
+        let tl = rol32(al + f_round(j, bl, cl, dl) + x[rl] + k_left(j), sl) + el
+        al = el
+        el = dl
+        dl = rol32(cl, 10u32)
+        cl = bl
+        bl = tl
+
+        let rr = R_RIGHT[j].to_u64()
+        let sr = S_RIGHT[j].to_u32()
+        let tr = rol32(ar + f_round(79u64 - j, br, cr, dr) + x[rr] + k_right(j), sr) + er
+        ar = er
+        er = dr
+        dr = rol32(cr, 10u32)
+        cr = br
+        br = tr
+    }
+
+    let t = h[1u64] + cl + dr
+    h[1u64] = h[2u64] + dl + er
+    h[2u64] = h[3u64] + el + ar
+    h[3u64] = h[4u64] + al + br
+    h[4u64] = h[0u64] + bl + cr
+    h[0u64] = t
+}
+
+/// Computes the 20-byte RIPEMD-160 digest of `data`.
+pub fn ripemd160(data: [u8]) -> [u8; 20] {
+    let h: [u32; 5] = [
+        0x6745_2301u32,
+        0xefcd_ab89u32,
+        0x98ba_dcfeu32,
+        0x1032_5476u32,
+        0xc3d2_e1f0u32,
+    ]
+
+    let full_end = (data.len / 64u64) * 64u64
+    let off = 0u64
+    while off < full_end {
+        compress_block(mut h, data[off..off + 64u64])
+        off = off + 64u64
+    }
+
+    let rem = data.len - full_end
+    let pad: [u8; 128] = [0u8; 128]
+    for i in 0u64..rem {
+        pad[i] = data[full_end + i]
+    }
+    pad[rem] = 0x80u8
+    let pad_len = if rem < 56u64 { 64u64 } else { 128u64 }
+    let bit_len = data.len.wrapping_mul(8u64)
+    let len_off = pad_len - 8u64
+    for i in 0u64..8u64 {
+        pad[len_off + i] = ((bit_len >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+
+    let p_slice: [u8] = pad
+    compress_block(mut h, p_slice[0u64..64u64])
+    if pad_len == 128u64 {
+        compress_block(mut h, p_slice[64u64..128u64])
+    }
+
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..5u64 {
+        let w = h[i]
+        let o = i * 4u64
+        out[o] = (w & 0xffu32).to_u8()
+        out[o + 1u64] = ((w >> 8u32) & 0xffu32).to_u8()
+        out[o + 2u64] = ((w >> 16u32) & 0xffu32).to_u8()
+        out[o + 3u64] = ((w >> 24u32) & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// Bitcoin `OP_HASH160`: `RIPEMD160(SHA256(data))`.
+pub fn hash160(data: [u8]) -> [u8; 20] {
+    let sha = std.crypto.sha256(data)
+    ripemd160(sha)
+}
+
+/// BIP340 / BIP341 tagged hash: `SHA256(SHA256(tag) || SHA256(tag) || data)`.
+pub fn tagged_hash(tag: str, data: [u8]) -> [u8; 32] {
+    let tag_bytes: [u8] = tag
+    let tag_hash = std.crypto.sha256(tag_bytes)
+    let h = std.crypto.Sha256.new()
+    h.update(tag_hash)
+    h.update(tag_hash)
+    h.update(data)
+    h.finish()
+}

@@ -1,0 +1,307 @@
+namespace btc.bloodtest;
+
+priv fn make_dummy_tx(version: i32, lock_time: u32, sequence: u32, move script_sig: Vec<u8>, move witness: Vec<Vec<u8>>) -> btc.wire.Tx {
+    let inputs = Vec.new<btc.wire.TxIn>()
+    let txid: [u8; 32] = [0x11u8; 32]
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid, vout: 0u32 },
+        script_sig,
+        sequence,
+        witness,
+    })
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value: 50_000i64, script_pubkey: Vec.new<u8>() })
+    btc.wire.Tx { version, inputs, outputs, lock_time }
+}
+
+test "block subsidy, BIP34 height, and mainnet genesis context-free block check" {
+    assert block_subsidy(0u32, 210_000u32) == 5_000_000_000i64
+    assert block_subsidy(210_000u32, 210_000u32) == 2_500_000_000i64
+    assert block_subsidy(840_000u32, 210_000u32) == 312_500_000i64
+    assert block_subsidy(210_000u32 * 64u32, 210_000u32) == 0i64
+
+    // BIP34 encoding: height 227836 (0x0379fc) -> push 3 bytes: 03 fc 79 03
+    let enc = encode_bip34_height(227_836u32)
+    assert std.enc.hex_str(enc.view_of()) == "03fc7903"
+
+    // Mainnet genesis block passes context-free block checks.
+    let hex = "01000000"
+    hex.push("0000000000000000000000000000000000000000000000000000000000000000")
+    hex.push("3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a")
+    hex.push("29ab5f49ffff001d1dac2b7c")
+    hex.push("01")
+    hex.push("0100000001")
+    hex.push("0000000000000000000000000000000000000000000000000000000000000000ffffffff")
+    hex.push("4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73")
+    hex.push("ffffffff01")
+    hex.push("00f2052a01000000")
+    hex.push("434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac")
+    hex.push("00000000")
+    let raw = std.enc.hex_decode_vec(hex)?
+    let block = btc.wire.Block.decode_exact(raw.view_of())?
+    check_block_context_free(block, true)?
+
+    // Coinbase maturity & fee check.
+    let tx = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let coins = Vec.new<SpentCoin>()
+    coins.push(SpentCoin {
+        value: 60_000i64,
+        height: 100u32,
+        is_coinbase: true,
+        script_pubkey: Vec.new<u8>(),
+    })
+    let immature = try check_tx_inputs(tx, 199u32, coins.view_of())
+    assert immature is .Err(BlockRuleError.ImmatureCoinbaseSpend)
+    let fee = check_tx_inputs(tx, 200u32, coins.view_of())?
+    assert fee == 10_000i64
+}
+
+test "legacy sighash matches Bitcoin Core sighash.json vectors" {
+    // Vector 1 from bitcoin/src/test/data/sighash.json (includes OP_CODESEPARATOR & non-standard hashType)
+    let tx1_raw = std.enc.hex_decode_vec("907c2bc503ade11cc3b04eb2918b6f547b0630ab569273824748c87ea14b0696526c66ba740200000004ab65ababfd1f9bdd4ef073c7afc4ae00da8a66f429c917a0081ad1e1dabce28d373eab81d8628de802000000096aab5253ab52000052ad042b5f25efb33beec9f3364e8a9139e8439d9d7e26529c3c30b6c3fd89f8684cfd68ea0200000009ab53526500636a52ab599ac2fe02a526ed040000000008535300516352515164370e010000000003006300ab2ec229")?
+    let tx1 = btc.wire.Tx.decode_exact(tx1_raw.view_of())?
+    let empty_sc: [u8; 0] = []
+    let h1 = sighash_legacy(tx1, 2u64, empty_sc, 1864164639i32)
+    assert btc.wire.hash_to_display_hex(h1) == "31af167a6cf3f9d5f6875caa4d31704ceb0eba078d132b78dab52c3b8997317e"
+
+    // Vector 2 (negative 32-bit hashType)
+    let tx2_raw = std.enc.hex_decode_vec("a0aa3126041621a6dea5b800141aa696daf28408959dfb2df96095db9fa425ad3f427f2f6103000000015360290e9c6063fa26912c2e7fb6a0ad80f1c5fea1771d42f12976092e7a85a4229fdb6e890000000001abc109f6e47688ac0e4682988785744602b8c87228fcef0695085edf19088af1a9db126e93000000000665516aac536affffffff8fe53e0806e12dfd05d67ac68f4768fdbe23fc48ace22a5aa8ba04c96d58e2750300000009ac51abac63ab5153650524aa680455ce7b000000000000499e50030000000008636a00ac526563ac5051ee030000000003abacabd2b6fe000000000003516563910fb6b5")?
+    let tx2 = btc.wire.Tx.decode_exact(tx2_raw.view_of())?
+    let sc2 = std.enc.hex_decode_vec("65")?
+    let h2 = sighash_legacy(tx2, 0u64, sc2.view_of(), -1391424484i32)
+    assert btc.wire.hash_to_display_hex(h2) == "48d6a1bd2cd9eec54eb866fc71209418a950402b5d7e52363bfb75c98e141175"
+
+    // Vector 3 (script with OP_CODESEPARATOR 0xab stripped)
+    let tx3_raw = std.enc.hex_decode_vec("6e7e9d4b04ce17afa1e8546b627bb8d89a6a7fefd9d892ec8a192d79c2ceafc01694a6a7e7030000000953ac6a51006353636a33bced1544f797f08ceed02f108da22cd24c9e7809a446c61eb3895914508ac91f07053a01000000055163ab516affffffff11dc54eee8f9e4ff0bcf6b1a1a35b1cd10d63389571375501af7444073bcec3c02000000046aab53514a821f0ce3956e235f71e4c69d91abe1e93fb703bd33039ac567249ed339bf0ba0883ef300000000090063ab65000065ac654bec3cc504bcf499020000000005ab6a52abac64eb060100000000076a6a5351650053bbbc130100000000056a6aab53abd6e1380100000000026a51c4e509b8")?
+    let tx3 = btc.wire.Tx.decode_exact(tx3_raw.view_of())?
+    let sc3 = std.enc.hex_decode_vec("acab655151")?
+    let h3 = sighash_legacy(tx3, 0u64, sc3.view_of(), 479279909i32)
+    assert btc.wire.hash_to_display_hex(h3) == "2a3d95b09237b72034b23f2d2bb29fa32a58ab5c6aa72f6aafdfa178ab1dd01c"
+
+    // SIGHASH_SINGLE bug: input_idx >= outputs.len returns uint256(1).
+    let tx_s = make_dummy_tx(1i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let h_bug = sighash_legacy(tx_s, 1u64, empty_sc, 3i32)
+    assert h_bug[0u64] == 1u8 && h_bug[31u64] == 0u8
+}
+
+test "BIP143 SegWit v0 sighash matches official Native P2WPKH vector" {
+    // Official BIP143 Native P2WPKH test vector
+    let tx_raw = std.enc.hex_decode_vec(
+        "0100000002fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad96db0000000000eeffffffef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a0100000000ffffffff02202cb206000000001976a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac9093510d000000001976a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac11000000"
+    )?
+    let tx = btc.wire.Tx.decode_exact(tx_raw.view_of())?
+    let sc = std.enc.hex_decode_vec("76a9141d0f172a0ecb48aee1be1f2687d2963ae33f71a188ac")?
+    let sh = sighash_segwit_v0(tx, 1u64, sc.view_of(), 600_000_000i64, 1u32)
+    assert std.enc.hex_32(sh) == "e54f39ea915eefd96a055ed53470aab079534ccb33691302cde88afe45582482"
+}
+
+test "Script VM: P2SH, P2WSH, CLTV, CSV, disabled opcodes, and NULLDUMMY" {
+    let flags = ScriptFlags.consensus_all()
+
+    // 1. P2SH: redeem = OP_2 OP_3 OP_ADD OP_5 OP_EQUAL
+    let redeem = std.enc.hex_decode_vec("5253935587")?
+    let h160 = hash160(redeem.view_of())
+    let spk_p2sh = Vec.new<u8>()
+    spk_p2sh.push(0xa9u8)
+    spk_p2sh.push(0x14u8)
+    for b in h160 { spk_p2sh.push(b) }
+    spk_p2sh.push(0x87u8)
+
+    let sig_p2sh = Vec.new<u8>()
+    sig_p2sh.push(redeem.len().to_u8())
+    for b in redeem { sig_p2sh.push(b) }
+
+    let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move sig_p2sh, Vec.new<Vec<u8>>())
+    let coins1 = Vec.new<SpentCoin>()
+    coins1.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move spk_p2sh })
+
+    provide { Sigs.Fake } {
+        verify_script(tx1, 0u64, coins1.view_of(), flags)?
+    }
+
+    // 2. Native SegWit v0 P2WSH: witness_script = OP_1 OP_2 OP_ADD OP_3 OP_EQUAL
+    let ws = std.enc.hex_decode_vec("5152935387")?
+    let wsh = std.crypto.sha256(ws.view_of())
+    let spk_p2wsh = Vec.new<u8>()
+    spk_p2wsh.push(0x00u8)
+    spk_p2wsh.push(0x20u8)
+    for b in wsh { spk_p2wsh.push(b) }
+    let wit2 = Vec.new<Vec<u8>>()
+    wit2.push(move ws)
+    let tx2 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit2)
+    let coins2 = Vec.new<SpentCoin>()
+    coins2.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move spk_p2wsh })
+
+    provide { Sigs.Fake } {
+        verify_script(tx2, 0u64, coins2.view_of(), flags)?
+    }
+
+    // 3. Disabled opcode (OP_CAT = 0x7e) rejected even inside unexecuted OP_0 OP_IF ... OP_ENDIF OP_1.
+    let disabled_spk = std.enc.hex_decode_vec("00637e6851")?
+    let tx3 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let coins3 = Vec.new<SpentCoin>()
+    coins3.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move disabled_spk })
+    provide { Sigs.Fake } {
+        let r = try verify_script(tx3, 0u64, coins3.view_of(), flags)
+        assert r is .Err(ScriptError.DisabledOpcode)
+    }
+
+    // 4. CLTV: locktime=500 requires tx.lock_time >= 500 and sequence != 0xffffffff.
+    let cltv_spk = std.enc.hex_decode_vec("02f401b17551")? // <500> OP_CLTV OP_DROP OP_1
+    let coins4 = Vec.new<SpentCoin>()
+    coins4.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move cltv_spk })
+    let tx4_bad = make_dummy_tx(2i32, 499u32, 0xffff_fffeu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let tx4_ok = make_dummy_tx(2i32, 500u32, 0xffff_fffeu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    provide { Sigs.Fake } {
+        let r_bad = try verify_script(tx4_bad, 0u64, coins4.view_of(), flags)
+        assert r_bad is .Err(ScriptError.UnsatisfiedLocktime)
+        verify_script(tx4_ok, 0u64, coins4.view_of(), flags)?
+    }
+
+    // 5. NULLDUMMY: OP_1 <dummy> ... fails when dummy is non-empty.
+    let nd_flags = flags
+    nd_flags.dersig = false
+    let ms_spk = std.enc.hex_decode_vec("51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae")?
+    let coins5 = Vec.new<SpentCoin>()
+    coins5.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move ms_spk })
+    let sig_bad_dummy = std.enc.hex_decode_vec("510101")? // dummy=0x01 (non-empty), sig=0x01
+    let sig_ok_dummy = std.enc.hex_decode_vec("000101")?  // dummy=empty, sig=0x01
+    let tx5_bad = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move sig_bad_dummy, Vec.new<Vec<u8>>())
+    let tx5_ok = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move sig_ok_dummy, Vec.new<Vec<u8>>())
+    provide { Sigs.Fake } {
+        let r_nd = try verify_script(tx5_bad, 0u64, coins5.view_of(), nd_flags)
+        assert r_nd is .Err(ScriptError.SigNullDummy)
+        verify_script(tx5_ok, 0u64, coins5.view_of(), nd_flags)?
+    }
+}
+
+test "Taproot v1 script-path spend verifies real BIP341 tweak and Tapscript via Sigs.Secp" {
+    // From bitcoin/src/test/data/bip341_wallet_vectors.json vector 1:
+    // internalPubkey = 187791b6..., script = <32B pk> OP_CHECKSIG, tweakedPubkey = 147c9c57...
+    let ipk = std.enc.hex_decode_vec("187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27")?
+    let tap_script = std.enc.hex_decode_vec("20d85a959b0290bf19bb89ed43c916be835475d013da4b362117393e25a48229b8ac")?
+    let spk = std.enc.hex_decode_vec("5120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3")?
+
+    // Test both control-block parities with real Sigs.Secp to confirm exactly one matches the BIP341 tweak!
+    let ctrl0 = Vec.with_capacity<u8>(33u64)
+    ctrl0.push(0xc0u8)
+    for b in ipk { ctrl0.push(b) }
+    let ctrl1 = Vec.with_capacity<u8>(33u64)
+    ctrl1.push(0xc1u8)
+    for b in ipk { ctrl1.push(b) }
+
+    // Empty signature in Tapscript fails EvalFalse (0 pushed to stack), proving the tweak check passed first!
+    let wit0 = Vec.new<Vec<u8>>()
+    wit0.push(Vec.new<u8>())
+    wit0.push(tap_script.clone())
+    wit0.push(move ctrl0)
+
+    let wit1 = Vec.new<Vec<u8>>()
+    wit1.push(Vec.new<u8>())
+    wit1.push(move tap_script)
+    wit1.push(move ctrl1)
+
+    let tx0 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit0)
+    let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit1)
+    let coins = Vec.new<SpentCoin>()
+    coins.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move spk })
+
+    provide { SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let r0 = try verify_script(tx0, 0u64, coins.view_of(), ScriptFlags.consensus_all())
+            let r1 = try verify_script(tx1, 0u64, coins.view_of(), ScriptFlags.consensus_all())
+            // One parity fails TaprootCommitmentInvalid; the valid parity passes tweak check and reaches EvalFalse!
+            let ok0 = r0 is .Err(ScriptError.EvalFalse) && r1 is .Err(ScriptError.TaprootCommitmentInvalid)
+            let ok1 = r1 is .Err(ScriptError.EvalFalse) && r0 is .Err(ScriptError.TaprootCommitmentInvalid)
+            assert ok0 || ok1
+        }
+    }
+}
+
+test "SigOp cost counting: legacy, P2SH, P2WPKH, P2WSH, P2SH-P2WPKH, Taproot" {
+    let flags = ScriptFlags.consensus_all()
+
+    // 1. count_script_sigops: accurate vs inaccurate OP_CHECKMULTISIG, push data ignored.
+    // OP_3 <2 bytes containing 0xac 0xae> OP_CHECKMULTISIG -> inaccurate=20, accurate=20 (last_op was push)
+    let s_push = std.enc.hex_decode_vec("5302acaeae")?
+    assert count_script_sigops(s_push.view_of(), false) == 20u64
+    assert count_script_sigops(s_push.view_of(), true) == 20u64
+
+    // OP_3 OP_CHECKMULTISIG -> inaccurate=20, accurate=3
+    let s_ms = std.enc.hex_decode_vec("53ae")?
+    assert count_script_sigops(s_ms.view_of(), false) == 20u64
+    assert count_script_sigops(s_ms.view_of(), true) == 3u64
+
+    // 2. Native P2WPKH: witness sigops = 1 (not scaled by 4).
+    let p2wpkh_spk = std.enc.hex_decode_vec("00140000000000000000000000000000000000000001")?
+    let tx_wpkh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let coins_wpkh = Vec.new<SpentCoin>()
+    coins_wpkh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2wpkh_spk })
+    assert tx_sigop_cost(tx_wpkh, coins_wpkh.view_of(), flags) == 1u64
+
+    // 3. Native P2WSH with OP_3 OP_CHECKMULTISIG witnessScript: witness sigops = 3 (scale 1).
+    let p2wsh_spk = std.enc.hex_decode_vec("00200000000000000000000000000000000000000000000000000000000000000001")?
+    let wit_wsh = Vec.new<Vec<u8>>()
+    wit_wsh.push(s_ms.clone())
+    let tx_wsh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit_wsh)
+    let coins_wsh = Vec.new<SpentCoin>()
+    coins_wsh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2wsh_spk })
+    assert tx_sigop_cost(tx_wsh, coins_wsh.view_of(), flags) == 3u64
+
+    // 4. P2SH spending redeemScript `OP_3 OP_CHECKMULTISIG`: 3 * 4 = 12.
+    let p2sh_spk = std.enc.hex_decode_vec("a914000000000000000000000000000000000000000187")?
+    let ssig_p2sh = std.enc.hex_decode_vec("0253ae")? // push 2 bytes: OP_3 OP_CHECKMULTISIG
+    let tx_p2sh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move ssig_p2sh, Vec.new<Vec<u8>>())
+    let coins_p2sh = Vec.new<SpentCoin>()
+    coins_p2sh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: p2sh_spk.clone() })
+    assert tx_sigop_cost(tx_p2sh, coins_p2sh.view_of(), flags) == 12u64
+
+    // 5. P2SH-P2WPKH: redeemScript is `00 14 <20B>` -> 0 P2SH sigops + 1 witness sigop = 1.
+    let ssig_p2sh_wpkh = std.enc.hex_decode_vec("1600140000000000000000000000000000000000000001")?
+    let tx_p2sh_wpkh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move ssig_p2sh_wpkh, Vec.new<Vec<u8>>())
+    let coins_p2sh_wpkh = Vec.new<SpentCoin>()
+    coins_p2sh_wpkh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2sh_spk })
+    assert tx_sigop_cost(tx_p2sh_wpkh, coins_p2sh_wpkh.view_of(), flags) == 1u64
+
+    // 6. Taproot v1: 0 block sigop cost.
+    let p2tr_spk = std.enc.hex_decode_vec("5120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3")?
+    let tx_tr = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let coins_tr = Vec.new<SpentCoin>()
+    coins_tr.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2tr_spk })
+    assert tx_sigop_cost(tx_tr, coins_tr.view_of(), flags) == 0u64
+}
+
+test "BIP68 relative locktimes (height and 512s MTP)" {
+    // 20 blocks with 600s spacing: block h has time = 1_700_000_000 + h * 600.
+    let times = Vec.with_capacity<u32>(20u64)
+    for h in 0u32..20u32 {
+        times.push(1_700_000_000u32 + h * 600u32)
+    }
+    let coins = Vec.new<SpentCoin>()
+    coins.push(SpentCoin { value: 50_000i64, height: 10u32, is_coinbase: false, script_pubkey: Vec.new<u8>() })
+
+    // 1. Height-based relative lock of 5 blocks (seq = 5): coin at height 10 -> valid at >= 15, invalid at 14.
+    let tx_h = make_dummy_tx(2i32, 0u32, 5u32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let r14 = try check_sequence_locks(tx_h, 14u32, coins.view_of(), times.view_of(), true)
+    assert r14 is .Err(BlockRuleError.SequenceLockNotSatisfied)
+    check_sequence_locks(tx_h, 15u32, coins.view_of(), times.view_of(), true)?
+
+    // 2. tx.version == 1 bypasses BIP68 even when lock is unsatisfied.
+    let tx_v1 = make_dummy_tx(1i32, 0u32, 5u32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    check_sequence_locks(tx_v1, 14u32, coins.view_of(), times.view_of(), true)?
+
+    // 3. Disabled bit (0x8000_0000) bypasses BIP68.
+    let tx_dis = make_dummy_tx(2i32, 0u32, 0x8000_0005u32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    check_sequence_locks(tx_dis, 14u32, coins.view_of(), times.view_of(), true)?
+
+    // 4. Time-based relative lock: 2 * 512s = 1024s (seq = 0x0040_0002).
+    // coin_h = 10 -> prior_h = 9 -> mtp(9) = times[4] = 1_700_002_400 (median of 0..=9 is index 5 = times[5]? Wait: 10 items 0..=9 -> len/2 = 5 -> times[5] = +3000).
+    // At spend_height = 12 (prev_h = 11, times[1..=11] -> median times[6] = +3600): diff = 600s < 1024s -> fail!
+    // At spend_height = 13 (prev_h = 12, times[2..=12] -> median times[7] = +4200): diff = 1200s >= 1024s -> pass!
+    let tx_t = make_dummy_tx(2i32, 0u32, 0x0040_0002u32, Vec.new<u8>(), Vec.new<Vec<u8>>())
+    let rt12 = try check_sequence_locks(tx_t, 12u32, coins.view_of(), times.view_of(), true)
+    assert rt12 is .Err(BlockRuleError.SequenceLockNotSatisfied)
+    check_sequence_locks(tx_t, 13u32, coins.view_of(), times.view_of(), true)?
+}

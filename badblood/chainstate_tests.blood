@@ -1,0 +1,220 @@
+namespace btc.badblood;
+
+priv fn make_coinbase_tx(height: u32, reward: i64, spk_byte: u8) -> btc.wire.Tx {
+    let sig = btc.bloodtest.encode_bip34_height(height)
+    if sig.len() < 2u64 { sig.push(0x00u8) }
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+        script_sig: move sig,
+        sequence: 0xffff_ffffu32,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let spk = Vec.new<u8>()
+    spk.push(spk_byte)
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value: reward, script_pubkey: move spk })
+    btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
+}
+
+priv fn build_block(prev_hash: [u8; 32], time: u32, move txs: Vec<btc.wire.Tx>) -> btc.wire.Block {
+    let hashes = Vec.with_capacity<[u8; 32]>(txs.len())
+    for tx in txs { hashes.push(tx.txid()) }
+    let mr = btc.wire.compute_merkle_root(hashes.view_of()).root
+    let header = btc.wire.Header {
+        version: 0x2000_0000i32,
+        prev_block: prev_hash,
+        merkle_root: mr,
+        time,
+        bits: 0x207f_ffffu32,
+        nonce: 0u32,
+    }
+    btc.wire.Block { header, txs }
+}
+
+test "ChainState connect, coinbase maturity, fee award, cold-flush reorg, and ChainEvents" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = ChainState.open("cs_db", 25u64, 288u64)?
+        defer cs.close()
+        let flags = btc.bloodtest.BlockFlags.consensus_all()
+
+        // Connect genesis (height 0) + blocks 1..=100 (reward 50 BTC, OP_1 anyone-can-spend).
+        let prev = [0u8; 32]
+        let b1_cb_txid = [0u8; 32]
+        for h in 0u32..=100u32 {
+            let cb = make_coinbase_tx(h, 5_000_000_000i64, 0x51u8)
+            if h == 1u32 { b1_cb_txid = cb.txid() }
+            let txs = Vec.new<btc.wire.Tx>()
+            txs.push(move cb)
+            let blk = build_block(prev, 1_700_000_000u32 + h * 10u32, move txs)
+            prev = blk.header.block_hash()
+            cs.connect_block(blk, h, 210_000u32, flags, true)?
+        }
+        assert cs.tip_height == 100u32
+
+        // Build a tx spending block 1's coinbase (50 BTC -> 49.999 BTC + 100,000 sat fee).
+        let spend_in = Vec.new<btc.wire.TxIn>()
+        spend_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 },
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        let spk_out = Vec.new<u8>()
+        spk_out.push(0x51u8)
+        let spend_out = Vec.new<btc.wire.TxOut>()
+        spend_out.push(btc.wire.TxOut { value: 4_999_900_000i64, script_pubkey: move spk_out })
+        let spend_tx = btc.wire.Tx { version: 2i32, inputs: spend_in, outputs: spend_out, lock_time: 0u32 }
+        let spend_txid = spend_tx.txid()
+
+        // Block 101 spends block 1's coinbase (height 101 - 1 = 100 => mature!) and claims the 100,000 sat fee.
+        let txs101 = Vec.new<btc.wire.Tx>()
+        txs101.push(make_coinbase_tx(101u32, 5_000_100_000i64, 0x51u8))
+        txs101.push(move spend_tx)
+        let blk101 = build_block(prev, 1_700_002_000u32, move txs101)
+        let hash101 = blk101.header.block_hash()
+        cs.connect_block(blk101, 101u32, 210_000u32, flags, true)?
+        cs.flush()?
+
+        // Block 1's coinbase is now spent in cold storage; spend_tx output exists.
+        assert cs.utxo.get(btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 })? is .None
+        assert cs.utxo.get(btc.wire.OutPoint { txid: spend_txid, vout: 0u32 })? is .Some(_)
+
+        // Reorg: disconnect block 101 across the cold-segment flush boundary!
+        let undone = cs.disconnect_tip()?
+        assert undone.block_hash == hash101
+        assert cs.tip_height == 100u32
+        assert cs.tip_hash == prev
+
+        // Block 1's coinbase is restored and spend_tx output is gone.
+        assert cs.utxo.get(btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 })? is .Some(_)
+        assert cs.utxo.get(btc.wire.OutPoint { txid: spend_txid, vout: 0u32 })? is .None
+
+        // Flush after reorg and verify reload preserves the restored coinbase UTXO.
+        cs.flush()?
+        let reloaded = ChainState.open("cs_db", 25u64, 288u64)?
+        defer reloaded.close()
+        assert reloaded.tip_height == 100u32
+        assert reloaded.utxo.get(btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 })? is .Some(_)
+        assert reloaded.utxo.get(btc.wire.OutPoint { txid: spend_txid, vout: 0u32 })? is .None
+
+        // Verify ChainEvents recorded BlockConnected, BlockDisconnected, and TipChanged.
+        let saw_disconnect = for ev in cs.events {
+            if ev is ChainEvent.BlockDisconnected { .. } { break true }
+        } else {
+            false
+        }
+        assert saw_disconnect
+    }
+}
+
+test "ChainState enforces BIP34, IsFinalTx (BIP113), BIP68, and block sigops limit" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = ChainState.open("cs_rules", 50u64, 288u64)?
+        defer cs.close()
+        let flags = btc.bloodtest.BlockFlags.consensus_all()
+
+        // Connect genesis + blocks 1..=100.
+        let prev = [0u8; 32]
+        let b1_cb_txid = [0u8; 32]
+        for h in 0u32..=100u32 {
+            let cb = make_coinbase_tx(h, 5_000_000_000i64, 0x51u8)
+            if h == 1u32 { b1_cb_txid = cb.txid() }
+            let txs = Vec.new<btc.wire.Tx>()
+            txs.push(move cb)
+            let blk = build_block(prev, 1_700_000_000u32 + h * 600u32, move txs)
+            prev = blk.header.block_hash()
+            cs.connect_block(blk, h, 210_000u32, flags, true)?
+        }
+
+        // 1. Bad BIP34 height (encoding height 999 in block 101) rejected.
+        let bad_bip34_txs = Vec.new<btc.wire.Tx>()
+        bad_bip34_txs.push(make_coinbase_tx(999u32, 5_000_000_000i64, 0x51u8))
+        let bad_bip34_blk = build_block(prev, 1_700_061_000u32, move bad_bip34_txs)
+        let r_bip34 = try {
+            cs.connect_block(bad_bip34_blk, 101u32, 210_000u32, flags, true)?
+            false
+        } catch {
+            ConnectError.BlockRule(btc.bloodtest.BlockRuleError.BadBip34Height) => true,
+            _ => ?,
+        }
+        assert r_bip34
+
+        // 2. Non-final tx (lock_time = 200 > height 101, sequence != 0xffffffff) rejected.
+        let nf_in = Vec.new<btc.wire.TxIn>()
+        nf_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 },
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_fffeu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        let spk1 = Vec.new<u8>()
+        spk1.push(0x51u8)
+        let nf_out = Vec.new<btc.wire.TxOut>()
+        nf_out.push(btc.wire.TxOut { value: 4_999_900_000i64, script_pubkey: move spk1 })
+        let nf_tx = btc.wire.Tx { version: 2i32, inputs: nf_in, outputs: nf_out, lock_time: 200u32 }
+        let nf_txs = Vec.new<btc.wire.Tx>()
+        nf_txs.push(make_coinbase_tx(101u32, 5_000_100_000i64, 0x51u8))
+        nf_txs.push(move nf_tx)
+        let nf_blk = build_block(prev, 1_700_061_000u32, move nf_txs)
+        let r_nf = try {
+            cs.connect_block(nf_blk, 101u32, 210_000u32, flags, true)?
+            false
+        } catch {
+            ConnectError.BlockRule(btc.bloodtest.BlockRuleError.NonFinalTx) => true,
+            _ => ?,
+        }
+        assert r_nf
+
+        // 3. Unsatisfied BIP68 relative height lock (coin at h=1, seq=101 -> requires h>=102, rejected at h=101).
+        let b68_in = Vec.new<btc.wire.TxIn>()
+        b68_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 },
+            script_sig: Vec.new<u8>(),
+            sequence: 101u32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        let spk2 = Vec.new<u8>()
+        spk2.push(0x51u8)
+        let b68_out = Vec.new<btc.wire.TxOut>()
+        b68_out.push(btc.wire.TxOut { value: 4_999_900_000i64, script_pubkey: move spk2 })
+        let b68_tx = btc.wire.Tx { version: 2i32, inputs: b68_in, outputs: b68_out, lock_time: 0u32 }
+        let b68_txs = Vec.new<btc.wire.Tx>()
+        b68_txs.push(make_coinbase_tx(101u32, 5_000_100_000i64, 0x51u8))
+        b68_txs.push(move b68_tx)
+        let b68_blk = build_block(prev, 1_700_061_000u32, move b68_txs)
+        let r_b68 = try {
+            cs.connect_block(b68_blk, 101u32, 210_000u32, flags, true)?
+            false
+        } catch {
+            ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SequenceLockNotSatisfied) => true,
+            _ => ?,
+        }
+        assert r_b68
+
+        // 4. SigOp cost limit exceeded: coinbase output with 1,001 OP_CHECKMULTISIG = 1001 * 20 * 4 = 80,080 > 80,000.
+        let sigop_spk = Vec.with_capacity<u8>(1001u64)
+        for _ in 0u64..1001u64 { sigop_spk.push(0xaeu8) }
+        let cb_sigop_in = Vec.new<btc.wire.TxIn>()
+        cb_sigop_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+            script_sig: btc.bloodtest.encode_bip34_height(101u32),
+            sequence: 0xffff_ffffu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        let cb_sigop_out = Vec.new<btc.wire.TxOut>()
+        cb_sigop_out.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: move sigop_spk })
+        let cb_sigop = btc.wire.Tx { version: 2i32, inputs: cb_sigop_in, outputs: cb_sigop_out, lock_time: 0u32 }
+        let sigop_txs = Vec.new<btc.wire.Tx>()
+        sigop_txs.push(move cb_sigop)
+        let sigop_blk = build_block(prev, 1_700_061_000u32, move sigop_txs)
+        let r_sigop = try {
+            cs.connect_block(sigop_blk, 101u32, 210_000u32, flags, true)?
+            false
+        } catch {
+            ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded) => true,
+            _ => ?,
+        }
+        assert r_sigop
+    }
+}

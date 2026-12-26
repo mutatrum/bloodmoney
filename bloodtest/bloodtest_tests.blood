@@ -1,0 +1,107 @@
+namespace btc.bloodtest;
+
+priv fn hex32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(s)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn hex64(s: str) -> [u8; 64] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(s)?
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        out[i] = v[i]
+    }
+    out
+}
+
+test "ripemd160 standard vectors and Satoshi genesis pubkey hash160" {
+    let empty: [u8; 0] = []
+    assert std.enc.hex_str(ripemd160(empty)) == "9c1185a5c5e9fc54612808977ee8f548b2258d31"
+
+    let abc: [u8] = "abc"
+    assert std.enc.hex_str(ripemd160(abc)) == "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+
+    let long_s: [u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert std.enc.hex_str(ripemd160(long_s)) == "12a053384a9c0c88e405a06c27dcf49ada62eb2b"
+
+    // Mainnet genesis coinbase uncompressed pubkey -> 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa
+    let gen_pk = std.enc.hex_decode_vec(
+        "04678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5f"
+    )?
+    assert std.enc.hex_str(hash160(gen_pk.view_of())) == "62e907b15cbf27d5425399ebf6f0fb50ebb88f18"
+}
+
+test "BIP341 tagged_hash TapTweak matches official wallet vector" {
+    let ipk = hex32("d6889cb081036e0faefa3a35157ad71086b123b2b144b649798b494c300a961d")?
+    let tweak = tagged_hash("TapTweak", ipk)
+    assert std.enc.hex_32(tweak) == "b86e7be8f39bab32a6f2c0443abbc210f0edac0e2c53d501b36b64437d9c6c70"
+}
+
+test "ECDSA strict DER, high-S normalization, and pre-BIP66 lax DER" {
+    let msg = hex32("4b688df40bcedbe641ddb16ff0a1842d9c67ea1c3bf63f3e0471baa664531d1a")?
+    let pk = std.enc.hex_decode_vec("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?
+    let sig_der = std.enc.hex_decode_vec("304402202c442498c1ccde6fababa5c63e7b59bd66895f498b6be544002928dd5c80cff502204739945f1c15ef0655b74c6253ed090d17efaa4f5a814287c45c338b3b13600b")?
+    let high_s_der = std.enc.hex_decode_vec("304502202c442498c1ccde6fababa5c63e7b59bd66895f498b6be544002928dd5c80cff5022100b8c66ba0e3ea10f9aa48b39dac12f6f1a2bf329754c75db3fb762b019522e136")?
+    // Same signature as sig_der, but with a non-minimal extra 0x00 padding byte on R (fails BIP66 strict DER, passes lax DER).
+    let lax_der = std.enc.hex_decode_vec("30450221002c442498c1ccde6fababa5c63e7b59bd66895f498b6be544002928dd5c80cff502204739945f1c15ef0655b74c6253ed090d17efaa4f5a814287c45c338b3b13600b")?
+
+    provide { SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let strict_low = EcdsaFlags { strict_der: true, require_low_s: true }
+            let strict_any = EcdsaFlags { strict_der: true, require_low_s: false }
+            let lax_low = EcdsaFlags { strict_der: false, require_low_s: true }
+            let lax_any = EcdsaFlags { strict_der: false, require_low_s: false }
+
+            // Strict low-S DER passes both modes.
+            assert Sigs.verify_ecdsa(sig_der.view_of(), msg, pk.view_of(), strict_low)
+            assert Sigs.verify_ecdsa(sig_der.view_of(), msg, pk.view_of(), lax_any)
+
+            // High-S DER rejected when require_low_s=true, accepted when normalized (require_low_s=false).
+            assert !Sigs.verify_ecdsa(high_s_der.view_of(), msg, pk.view_of(), strict_low)
+            assert Sigs.verify_ecdsa(high_s_der.view_of(), msg, pk.view_of(), strict_any)
+
+            // Non-minimal R padding rejected under strict DER (BIP66), accepted under lax DER (pre-BIP66).
+            assert !Sigs.verify_ecdsa(lax_der.view_of(), msg, pk.view_of(), strict_any)
+            assert Sigs.verify_ecdsa(lax_der.view_of(), msg, pk.view_of(), lax_low)
+        }
+    }
+}
+
+test "BIP340 Schnorr verify and BIP341 Taproot tweak check via Sigs.Secp" {
+    // BIP340 official vector 0
+    let pk = hex32("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")?
+    let msg: [u8; 32] = [0u8; 32]
+    let sig = hex64("e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")?
+    let bad_sig = sig
+    bad_sig[0u64] = bad_sig[0u64] ^ 0x01u8
+
+    // BIP341 wallet vector 0
+    let ipk = hex32("d6889cb081036e0faefa3a35157ad71086b123b2b144b649798b494c300a961d")?
+    let tweak = hex32("b86e7be8f39bab32a6f2c0443abbc210f0edac0e2c53d501b36b64437d9c6c70")?
+    let tweaked = hex32("53a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343")?
+
+    provide { SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            assert Sigs.verify_schnorr(sig, msg, pk)
+            assert !Sigs.verify_schnorr(bad_sig, msg, pk)
+
+            // One of parity 0 or 1 matches the tweaked output key; the other must fail.
+            let p0 = Sigs.verify_taproot_tweak(tweaked, 0i32, ipk, tweak)
+            let p1 = Sigs.verify_taproot_tweak(tweaked, 1i32, ipk, tweak)
+            assert p0 != p1
+        }
+    }
+
+    // Swapping Sigs.Fake accepts bad_sig without touching FFI.
+    provide { Sigs.Fake } {
+        assert Sigs.verify_schnorr(bad_sig, msg, pk)
+    }
+}
