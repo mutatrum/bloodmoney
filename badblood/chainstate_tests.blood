@@ -218,3 +218,126 @@ test "ChainState enforces BIP34, IsFinalTx (BIP113), BIP68, and block sigops lim
         assert r_sigop
     }
 }
+
+test "ChainState.connect_block rolls back UTXO hot state atomically on mid-block failure" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = ChainState.open("cs_tx_rollback", 100u64, 288u64)?
+        defer cs.close()
+        let flags = btc.bloodtest.BlockFlags.consensus_all()
+
+        // Connect genesis + 101 coinbase blocks so block 1's coinbase is mature.
+        let prev = [0u8; 32]
+        let cb1_txid = [0u8; 32]
+        for h in 0u32..=101u32 {
+            let cb = make_coinbase_tx(h, 5_000_000_000i64, 0x51u8)
+            if h == 1u32 { cb1_txid = cb.txid() }
+            let txs = Vec.new<btc.wire.Tx>()
+            txs.push(move cb)
+            let blk = build_block(prev, 1_700_000_000u32 + h * 600u32, move txs)
+            prev = blk.header.block_hash()
+            cs.connect_block(blk, h, 210_000u32, flags, true)?
+        }
+        let tip_before = cs.tip_hash
+        let cb1_op = btc.wire.OutPoint { txid: cb1_txid, vout: 0u32 }
+        assert cs.utxo.get(cb1_op)? is .Some(_)
+
+        // Build a block with a VALID spend of cb1_op, but a coinbase that OVER-PAYS subsidy!
+        let sp_in = Vec.new<btc.wire.TxIn>()
+        let sp_ss = Vec.new<u8>()
+        sp_ss.push(0x51u8)
+        sp_in.push(btc.wire.TxIn {
+            prevout: cb1_op,
+            script_sig: move sp_ss,
+            sequence: 0xffff_ffffu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        let sp_out = Vec.new<btc.wire.TxOut>()
+        let sp_spk = Vec.new<u8>()
+        sp_spk.push(0x51u8)
+        sp_out.push(btc.wire.TxOut { value: 4_999_900_000i64, script_pubkey: move sp_spk })
+        let spend_tx = btc.wire.Tx { version: 2i32, inputs: sp_in, outputs: sp_out, lock_time: 0u32 }
+        let spend_out_op = btc.wire.OutPoint { txid: spend_tx.txid(), vout: 0u32 }
+
+        let bad_txs = Vec.new<btc.wire.Tx>()
+        bad_txs.push(make_coinbase_tx(102u32, 9_000_000_000i64, 0x51u8)) // exceeds 5B + 100k fee!
+        bad_txs.push(move spend_tx)
+        let bad_blk = build_block(prev, 1_700_070_000u32, move bad_txs)
+
+        let got_sub = try {
+            cs.connect_block(bad_blk, 102u32, 210_000u32, flags, true)?
+            false
+        } catch {
+            ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SubsidyExceeded) => true,
+            _ => ?,
+        }
+        assert got_sub
+        // UTXO state and tip must be 100% unchanged: cb1_op still unspent, spend_out_op absent!
+        assert cs.tip_hash == tip_before
+        assert cs.tip_height == 101u32
+        assert cs.utxo.get(cb1_op)? is .Some(_)
+        assert cs.utxo.get(spend_out_op)? is .None
+    }
+}
+
+test "ChainState.reorg_to_branch disconnects old fork and connects competing heavier branch" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = ChainState.open("cs_reorg_branch", 100u64, 288u64)?
+        defer cs.close()
+        let flags = btc.bloodtest.BlockFlags.consensus_all()
+
+        // Common ancestor chain: heights 0, 1, 2.
+        let prev = [0u8; 32]
+        for h in 0u32..=2u32 {
+            let txs = Vec.new<btc.wire.Tx>()
+            txs.push(make_coinbase_tx(h, 5_000_000_000i64, 0x51u8))
+            let blk = build_block(prev, 1_700_000_000u32 + h * 600u32, move txs)
+            prev = blk.header.block_hash()
+            cs.connect_block(blk, h, 210_000u32, flags, true)?
+        }
+        let fork_hash = prev
+
+        // Branch A: heights 3, 4.
+        let a_prev = fork_hash
+        let a3_cb_txid = [0u8; 32]
+        for h in 3u32..=4u32 {
+            let cb = make_coinbase_tx(h, 5_000_000_000i64, 0x51u8)
+            if h == 3u32 { a3_cb_txid = cb.txid() }
+            let txs = Vec.new<btc.wire.Tx>()
+            txs.push(move cb)
+            let blk = build_block(a_prev, 1_700_000_000u32 + h * 600u32, move txs)
+            a_prev = blk.header.block_hash()
+            cs.connect_block(blk, h, 210_000u32, flags, true)?
+        }
+        assert cs.tip_height == 4u32
+        assert cs.utxo.get(btc.wire.OutPoint { txid: a3_cb_txid, vout: 0u32 })? is .Some(_)
+
+        // Competing Branch B: heights 3, 4, 5 (different coinbase reward/timestamps -> different hashes).
+        let b_branch = Vec.new<btc.wire.Block>()
+        let b_prev = fork_hash
+        let b5_cb_txid = [0u8; 32]
+        for h in 3u32..=5u32 {
+            let cb = make_coinbase_tx(h, 4_900_000_000i64, 0x51u8)
+            if h == 5u32 { b5_cb_txid = cb.txid() }
+            let txs = Vec.new<btc.wire.Tx>()
+            txs.push(move cb)
+            let blk = build_block(b_prev, 1_700_000_100u32 + h * 600u32, move txs)
+            b_prev = blk.header.block_hash()
+            b_branch.push(move blk)
+        }
+        let b_tip_hash = b_prev
+
+        let disconnected = cs.reorg_to_branch(
+            2u32,
+            b_branch.view_of(),
+            210_000u32,
+            { _h: u32 => btc.bloodtest.BlockFlags.consensus_all() },
+            true,
+        )?
+        assert disconnected == 2u64
+        assert cs.tip_height == 5u32
+        assert cs.tip_hash == b_tip_hash
+        assert cs.block_times.len() == 6u64
+        assert cs.utxo.get(btc.wire.OutPoint { txid: a3_cb_txid, vout: 0u32 })? is .None
+        assert cs.utxo.get(btc.wire.OutPoint { txid: b5_cb_txid, vout: 0u32 })? is .Some(_)
+    }
+}
