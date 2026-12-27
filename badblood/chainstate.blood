@@ -228,7 +228,7 @@ pub fn ChainState.connect_block_prechecked_deferred(
     }
 
     // Prefetch all cold-segment inputs for the entire block in parallel across cores!
-    let prefetched = Map.new<btc.written.OutPointKey, btc.written.UtxoEntry>()
+    let prefetched = Map.new<btc.written.OutPointKey, btc.written.ColdHit>()
     if block.txs.len() > 1u64 && !cs.utxo.segments.is_empty() {
         let intra_txids = Map.new<uint.U256, bool>()
         let cold_keys = Vec.new<btc.written.OutPointKey>()
@@ -245,12 +245,12 @@ pub fn ChainState.connect_block_prechecked_deferred(
             pt_i = pt_i + 1u64
         }
         if !cold_keys.is_empty() {
-            let cold_results = cs.utxo.get_cold_batch(cold_keys.view_of())
+            let cold_results = cs.utxo.get_cold_batch_loc(cold_keys.view_of())
             let ci = 0u64
             for cr in move cold_results {
                 match move cr {
-                    .Ok(.Some(entry)) => {
-                        let _ = prefetched.insert(cold_keys[ci], move entry)
+                    .Ok(.Some(hit)) => {
+                        let _ = prefetched.insert(cold_keys[ci], move hit)
                     },
                     .Ok(.None) => {},
                     .Err(e) => fail ConnectError.Store(e),
@@ -264,32 +264,33 @@ pub fn ChainState.connect_block_prechecked_deferred(
     while tx_idx < block.txs.len() {
         let tx = block.txs[tx_idx]
         let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
-        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.written.UtxoEntry, bool)>(tx.inputs.len())
+        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.written.UtxoEntry, Option<(u64, u64)>)>(tx.inputs.len())
 
         for inp in tx.inputs {
             let key = btc.written.OutPointKey.from_outpoint(inp.prevout)
-            let resolved: Option<(btc.written.UtxoEntry, bool)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
+            let resolved: Option<(btc.written.UtxoEntry, Option<(u64, u64)>)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
                 match delta {
-                    btc.written.HotDelta.Put(e) => .Some((e.clone(), false)),
-                    btc.written.HotDelta.Spent => .None,
+                    btc.written.HotDelta.Put(e) => .Some((e.clone(), .None)),
+                    btc.written.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)))),
+                    btc.written.HotDelta.Spent { .. } => .None,
                 }
-            } else if prefetched.remove(key) is .Some(e) {
-                .Some((move e, true))
+            } else if prefetched.remove(key) is .Some(hit) {
+                .Some((move hit.entry, .Some((hit.seg_id, hit.slot))))
             } else {
-                let fallback = match try cs.utxo.get(inp.prevout) {
+                let fallback = match try cs.utxo.get_cold_only_loc(key) {
                     .Ok(v) => v,
                     .Err(e) => fail ConnectError.Store(e),
                 }
                 match move fallback {
-                    .Some(e) => .Some((move e, true)),
+                    .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)))),
                     .None => .None,
                 }
             }
-            let .Some((entry, from_cold)) = move resolved else {
+            let .Some((entry, cold_loc)) = move resolved else {
                 fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
             }
             spent_coins.push(entry.to_spent_coin())
-            tx_spent_entries.push((inp.prevout, move entry, from_cold))
+            tx_spent_entries.push((inp.prevout, move entry, cold_loc))
         }
 
         let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
@@ -323,8 +324,8 @@ pub fn ChainState.connect_block_prechecked_deferred(
             out_jobs.push(BatchScriptJob { blk_idx, tx_idx, spent_coins: move spent_coins, flags })
         }
 
-        for (op, entry, from_cold) in move tx_spent_entries {
-            cs.utxo.spend_known(op, from_cold)
+        for (op, entry, cold_loc) in move tx_spent_entries {
+            cs.utxo.spend_known(op, cold_loc)
             if record_undo {
                 spent.push((op, move entry))
             }
@@ -506,7 +507,7 @@ pub fn ChainState.connect_block(
     }
 
     // Prefetch all cold-segment inputs for the entire block in parallel across cores!
-    let prefetched = Map.new<btc.written.OutPointKey, btc.written.UtxoEntry>()
+    let prefetched = Map.new<btc.written.OutPointKey, btc.written.ColdHit>()
     if block.txs.len() > 1u64 && !cs.utxo.segments.is_empty() {
         let intra_txids = Map.new<uint.U256, bool>()
         let cold_keys = Vec.new<btc.written.OutPointKey>()
@@ -523,12 +524,12 @@ pub fn ChainState.connect_block(
             pt_i = pt_i + 1u64
         }
         if !cold_keys.is_empty() {
-            let cold_results = cs.utxo.get_cold_batch(cold_keys.view_of())
+            let cold_results = cs.utxo.get_cold_batch_loc(cold_keys.view_of())
             let ci = 0u64
             for cr in move cold_results {
                 match move cr {
-                    .Ok(.Some(entry)) => {
-                        let _ = prefetched.insert(cold_keys[ci], move entry)
+                    .Ok(.Some(hit)) => {
+                        let _ = prefetched.insert(cold_keys[ci], move hit)
                     },
                     .Ok(.None) => {},
                     .Err(e) => fail ConnectError.Store(e),
@@ -543,32 +544,33 @@ pub fn ChainState.connect_block(
     while tx_idx < block.txs.len() {
         let tx = block.txs[tx_idx]
         let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
-        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.written.UtxoEntry, bool)>(tx.inputs.len())
+        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.written.UtxoEntry, Option<(u64, u64)>)>(tx.inputs.len())
 
         for inp in tx.inputs {
             let key = btc.written.OutPointKey.from_outpoint(inp.prevout)
-            let resolved: Option<(btc.written.UtxoEntry, bool)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
+            let resolved: Option<(btc.written.UtxoEntry, Option<(u64, u64)>)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
                 match delta {
-                    btc.written.HotDelta.Put(e) => .Some((e.clone(), false)),
-                    btc.written.HotDelta.Spent => .None,
+                    btc.written.HotDelta.Put(e) => .Some((e.clone(), .None)),
+                    btc.written.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)))),
+                    btc.written.HotDelta.Spent { .. } => .None,
                 }
-            } else if prefetched.remove(key) is .Some(e) {
-                .Some((move e, true))
+            } else if prefetched.remove(key) is .Some(hit) {
+                .Some((move hit.entry, .Some((hit.seg_id, hit.slot))))
             } else {
-                let fallback = match try cs.utxo.get(inp.prevout) {
+                let fallback = match try cs.utxo.get_cold_only_loc(key) {
                     .Ok(v) => v,
                     .Err(e) => fail ConnectError.Store(e),
                 }
                 match move fallback {
-                    .Some(e) => .Some((move e, true)),
+                    .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)))),
                     .None => .None,
                 }
             }
-            let .Some((entry, from_cold)) = move resolved else {
+            let .Some((entry, cold_loc)) = move resolved else {
                 fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
             }
             spent_coins.push(entry.to_spent_coin())
-            tx_spent_entries.push((inp.prevout, move entry, from_cold))
+            tx_spent_entries.push((inp.prevout, move entry, cold_loc))
         }
 
         let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
@@ -605,8 +607,8 @@ pub fn ChainState.connect_block(
         }
 
         // Apply spends to UTXO set in O(1) RAM (no redundant cold lookups) and record undo.
-        for (op, entry, from_cold) in move tx_spent_entries {
-            cs.utxo.spend_known(op, from_cold)
+        for (op, entry, cold_loc) in move tx_spent_entries {
+            cs.utxo.spend_known(op, cold_loc)
             spent.push((op, move entry))
         }
 
@@ -781,7 +783,7 @@ pub fn ChainState.disconnect_tip(mut cs: ChainState) -> BlockUndo fails { Connec
     while j > 0u64 {
         j = j - 1u64
         let (op, entry) = undo.spent[j].clone()
-        cs.utxo.put(op, move entry)
+        cs.utxo.restore(op, move entry)
     }
 
     cs.tip_hash = undo.prev_hash

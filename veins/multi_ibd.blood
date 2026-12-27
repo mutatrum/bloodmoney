@@ -556,10 +556,10 @@ priv fn ibd_sync_multi_core(
             alive_count = alive_count + 1u64
         }
 
-        // 1b. In-place peer top-up: when alive peers drop to <= target_peers/2 (or 0),
+        // 1b. In-place peer top-up: when alive peers drop to <= target_peers-2 (or 0),
         // dial replacement peers and register them on the existing `poller` WITHOUT closing
         // healthy peers or discarding `raw_reorder`.
-        let topup_threshold = if target_peers >= 4u64 { target_peers / 2u64 } else { 1u64 }
+        let topup_threshold = if target_peers >= 4u64 { target_peers - 2u64 } else { 1u64 }
         let want_topup = candidate_addrs.len > 0u64
             && target_peers > 0u64
             && (alive_count == 0u64

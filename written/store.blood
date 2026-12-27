@@ -103,11 +103,24 @@ pub fn UtxoEntry.to_spent_coin(u: UtxoEntry) -> btc.bloodtest.SpentCoin {
     }
 }
 
+/// Cold-segment lookup result carrying the `(seg_id, slot)` location so subsequent
+/// `spend_known` + `flush` can flip the spent bit in O(1) without re-searching cold segments.
+@derive(std.Eq, std.Show)
+pub struct ColdHit {
+    pub entry: UtxoEntry,
+    pub seg_id: u64,
+    pub slot: u64,
+}
+
 /// Hot-tier mutation staged in RAM before the next flush.
 @derive(std.Eq, std.Show)
 pub enum HotDelta {
+    /// Newly created UTXO from forward block connection (never needs cold-segment restore search).
     Put(UtxoEntry),
-    Spent,
+    /// Restored UTXO from `disconnect_tip` reorg (flush checks cold segments to clear spent bit).
+    Restore(UtxoEntry),
+    /// Spent tombstone (`seg_id > 0` gives O(1) direct bitset flip on flush; `0` falls back to search).
+    Spent { seg_id: u64, slot: u64 },
 }
 
 const SPARSE_STRIDE: u64 = 512u64
@@ -631,11 +644,12 @@ pub fn GenUtxoStore.open(
     }
 }
 
-/// Looks up an unspent output in cold segments only (newest-to-oldest).
-pub fn GenUtxoStore.get_cold_only(
+/// Looks up an unspent output in cold segments only (newest-to-oldest), returning
+/// the `(seg_id, slot)` location alongside the decoded entry for O(1) spent-bit flushing.
+pub fn GenUtxoStore.get_cold_only_loc(
     store: GenUtxoStore,
     key: OutPointKey,
-) -> Option<UtxoEntry> fails { StoreError } {
+) -> Option<ColdHit> fails { StoreError } {
     let i = store.segments.len()
     while i > 0u64 {
         i = i - 1u64
@@ -643,10 +657,51 @@ pub fn GenUtxoStore.get_cold_only(
             if bit_is_set(store.segments[i].spent_bits.view_of(), slot) {
                 return .None
             }
-            return .Some(store.segments[i].decode_entry_at(slot)?)
+            let entry = store.segments[i].decode_entry_at(slot)?
+            return .Some(ColdHit { entry: move entry, seg_id: store.segments[i].id, slot })
         }
     }
     .None
+}
+
+/// Looks up an unspent output in cold segments only (newest-to-oldest).
+pub fn GenUtxoStore.get_cold_only(
+    store: GenUtxoStore,
+    key: OutPointKey,
+) -> Option<UtxoEntry> fails { StoreError } {
+    match store.get_cold_only_loc(key)? {
+        .Some(hit) => .Some(move hit.entry),
+        .None => .None,
+    }
+}
+
+/// Resolves a batch of cold-segment keys in parallel across worker cores via `std.tasks.par_map`,
+/// returning `ColdHit` (entry + `(seg_id, slot)`) so flush flips spent bits in O(1).
+pub fn GenUtxoStore.get_cold_batch_loc(
+    store: GenUtxoStore,
+    keys: [OutPointKey],
+) -> Vec<Result<Option<ColdHit>, StoreError>> needs { std.tasks.Tasks } {
+    if keys.len == 0u64 {
+        return Vec.new<Result<Option<ColdHit>, StoreError>>()
+    }
+    if store.segments.is_empty() {
+        let out = Vec.with_capacity<Result<Option<ColdHit>, StoreError>>(keys.len)
+        for _ in 0u64..keys.len {
+            out.push(.Ok(.None))
+        }
+        return out
+    }
+    if keys.len < 8u64 {
+        let out = Vec.with_capacity<Result<Option<ColdHit>, StoreError>>(keys.len)
+        for k in keys {
+            out.push(try store.get_cold_only_loc(k))
+        }
+        return out
+    }
+    std.tasks.par_map(
+        keys,
+        { k: OutPointKey => try store.get_cold_only_loc(k) },
+    )
 }
 
 /// Resolves a batch of cold-segment keys in parallel across worker cores via `std.tasks.par_map`.
@@ -687,30 +742,42 @@ pub fn GenUtxoStore.get(
     if store.hot.get_view(key) is .Some(delta) {
         return match delta {
             HotDelta.Put(entry) => .Some(entry.clone()),
-            HotDelta.Spent => .None,
+            HotDelta.Restore(entry) => .Some(entry.clone()),
+            HotDelta.Spent { .. } => .None,
         }
     }
     store.get_cold_only(key)?
 }
 
-/// Inserts or restores an unspent output in the hot tier.
+/// Inserts a newly created unspent output in the hot tier (fast path: skips cold-restore search on flush).
 pub fn GenUtxoStore.put(mut store: GenUtxoStore, outpoint: btc.wire.OutPoint, move entry: UtxoEntry) {
     let key = OutPointKey.from_outpoint(outpoint)
     let _ = store.hot.insert(key, HotDelta.Put(move entry))
 }
 
+/// Restores a previously spent output during a reorg (`disconnect_tip`): flush checks cold segments
+/// to clear its spent bit in-place if it still resides in a cold segment.
+pub fn GenUtxoStore.restore(mut store: GenUtxoStore, outpoint: btc.wire.OutPoint, move entry: UtxoEntry) {
+    let key = OutPointKey.from_outpoint(outpoint)
+    let _ = store.hot.insert(key, HotDelta.Restore(move entry))
+}
+
 /// Marks an already-resolved output spent in O(1) RAM without re-searching cold segments.
-/// Pass `from_cold = true` if the UTXO came from a cold segment, `false` if it came from `hot`.
+/// Pass `cold_loc = .Some((seg_id, slot))` if the UTXO came from a cold segment (`seg_id == 0`
+/// falls back to search on flush), or `.None` if it came from `hot`.
 pub fn GenUtxoStore.spend_known(
     mut store: GenUtxoStore,
     outpoint: btc.wire.OutPoint,
-    from_cold: bool,
+    cold_loc: Option<(u64, u64)>,
 ) {
     let key = OutPointKey.from_outpoint(outpoint)
-    if from_cold {
-        let _ = store.hot.insert(key, HotDelta.Spent)
-    } else {
-        let _ = store.hot.remove(key)
+    match cold_loc {
+        .Some((seg_id, slot)) => {
+            let _ = store.hot.insert(key, HotDelta.Spent { seg_id, slot })
+        },
+        .None => {
+            let _ = store.hot.remove(key)
+        },
     }
 }
 
@@ -724,15 +791,20 @@ pub fn GenUtxoStore.spend(
     let key = OutPointKey.from_outpoint(outpoint)
     // If it existed ONLY in hot (not in any cold segment), we can remove it from hot directly;
     // otherwise stage a `Spent` tombstone so flush flips the cold spent bit.
-    let in_cold = for i in 0u64..store.segments.len() {
-        if store.segments[i].find_slot(key) is .Some(_) { break true }
+    let cold_loc: Option<(u64, u64)> = for i in 0u64..store.segments.len() {
+        if store.segments[i].find_slot(key) is .Some(slot) {
+            break .Some((store.segments[i].id, slot))
+        }
     } else {
-        false
+        .None
     }
-    if in_cold {
-        let _ = store.hot.insert(key, HotDelta.Spent)
-    } else {
-        let _ = store.hot.remove(key)
+    match cold_loc {
+        .Some((seg_id, slot)) => {
+            let _ = store.hot.insert(key, HotDelta.Spent { seg_id, slot })
+        },
+        .None => {
+            let _ = store.hot.remove(key)
+        },
     }
     existing
 }
@@ -1071,23 +1143,47 @@ pub fn GenUtxoStore.flush_defer_compact(
     let old_hot = std.mem.replace(mut store.hot, Map.new<OutPointKey, HotDelta>())
     for (key, delta) in move old_hot.into_entries() {
         match move delta {
-            HotDelta.Spent => {
-                let i = store.segments.len()
-                while i > 0u64 {
-                    i = i - 1u64
-                    if store.segments[i].find_slot(key) is .Some(slot) {
-                        if set_bit(mut store.segments[i].spent_bits, slot) {
-                            store.segments[i].spent_count = store.segments[i].spent_count + 1u64
-                            dirty_seg[i] = true
-                            if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
-                                store.compaction_delta_log.push((key, true))
+            HotDelta.Spent { seg_id, slot } => {
+                // Fast O(1) path: flip bit directly in the known segment/slot (zero binary searches).
+                let flipped_fast = false
+                if seg_id > 0u64 {
+                    for i in 0u64..store.segments.len() {
+                        if store.segments[i].id == seg_id && slot < store.segments[i].count {
+                            if set_bit(mut store.segments[i].spent_bits, slot) {
+                                store.segments[i].spent_count = store.segments[i].spent_count + 1u64
+                                dirty_seg[i] = true
+                                if has_bg && vec_contains_u64(store.compacting_ids.view_of(), seg_id) {
+                                    store.compaction_delta_log.push((key, true))
+                                }
                             }
+                            flipped_fast = true
+                            break
                         }
-                        break
+                    }
+                }
+                if !flipped_fast {
+                    // Fallback (e.g. background compaction replaced `seg_id` before flush, or reorg restore spend).
+                    let i = store.segments.len()
+                    while i > 0u64 {
+                        i = i - 1u64
+                        if store.segments[i].find_slot(key) is .Some(found_slot) {
+                            if set_bit(mut store.segments[i].spent_bits, found_slot) {
+                                store.segments[i].spent_count = store.segments[i].spent_count + 1u64
+                                dirty_seg[i] = true
+                                if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
+                                    store.compaction_delta_log.push((key, true))
+                                }
+                            }
+                            break
+                        }
                     }
                 }
             },
             HotDelta.Put(entry) => {
+                // Fast path: newly created forward UTXOs never need cold-segment restore lookups.
+                new_puts.push(KeyedEntry { key, entry })
+            },
+            HotDelta.Restore(entry) => {
                 let restored_in_place = false
                 let i = store.segments.len()
                 while i > 0u64 {
