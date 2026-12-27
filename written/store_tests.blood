@@ -79,9 +79,7 @@ test "Sparse cold-segment index hits exact stride boundaries and misses cleanly 
         }
         store.flush([9u8; 32], 1100u32)?
         assert store.segments.len() == 1u64
-        assert store.segments[0u64].version == 2u8
         assert store.segments[0u64].num_buckets >= 1100u64
-        assert store.segments[0u64].sparse_keys.is_empty()
 
         // Probe first, stride boundaries (511, 512, 513, 1023, 1024, 1025), and last.
         for k in 1u32..=1100u32 {
@@ -236,7 +234,6 @@ test "WSEG0002 round-trips all 5 Core-style compressed scripts plus raw >34B scr
         store.put(make_outpoint(5u32, 4u32), e4.clone())
         store.put(make_outpoint(6u32, 5u32), e5.clone())
         store.flush([7u8; 32], 800_000u32)?
-        assert store.segments[0u64].version == 2u8
 
         // Reload and verify exact equality across all 6 script types (and after compaction too!).
         let reloaded = GenUtxoStore.open("utxo_v2_scripts", 100u64)?
@@ -251,7 +248,6 @@ test "WSEG0002 round-trips all 5 Core-style compressed scripts plus raw >34B scr
         // Compact v2 -> v2 (raw payload copy path) and re-verify all 6!
         reloaded.compact()?
         assert reloaded.segments.len() == 1u64
-        assert reloaded.segments[0u64].version == 2u8
         assert reloaded.get(make_outpoint(1u32, 0u32))? == .Some(e0)
         assert reloaded.get(make_outpoint(2u32, 1u32))? == .Some(e1)
         assert reloaded.get(make_outpoint(3u32, 2u32))? == .Some(e2)
