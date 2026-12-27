@@ -79,7 +79,9 @@ test "Sparse cold-segment index hits exact stride boundaries and misses cleanly 
         }
         store.flush([9u8; 32], 1100u32)?
         assert store.segments.len() == 1u64
-        assert store.segments[0u64].sparse_keys.len() == 3u64
+        assert store.segments[0u64].version == 2u8
+        assert store.segments[0u64].num_buckets >= 1100u64
+        assert store.segments[0u64].sparse_keys.is_empty()
 
         // Probe first, stride boundaries (511, 512, 513, 1023, 1024, 1025), and last.
         for k in 1u32..=1100u32 {
@@ -181,5 +183,80 @@ test "GenUtxoStore tracks hot_bytes and enforces hot_bytes_limit via should_flus
         store.flush([4u8; 32], 4u32)?
         assert store.hot_bytes == 0u64
         assert !store.should_flush()
+    }
+}
+
+test "WSEG0002 round-trips all 5 Core-style compressed scripts plus raw >34B scripts" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_v2_scripts", 100u64)?
+        defer store.close()
+
+        // P2PKH (25B): 76 a9 14 <20> 88 ac
+        let p2pkh = Vec.new<u8>()
+        p2pkh.push(0x76u8); p2pkh.push(0xa9u8); p2pkh.push(0x14u8)
+        for i in 0u8..20u8 { p2pkh.push(0x10u8 + i) }
+        p2pkh.push(0x88u8); p2pkh.push(0xacu8)
+
+        // P2SH (23B): a9 14 <20> 87
+        let p2sh = Vec.new<u8>()
+        p2sh.push(0xa9u8); p2sh.push(0x14u8)
+        for i in 0u8..20u8 { p2sh.push(0x30u8 + i) }
+        p2sh.push(0x87u8)
+
+        // P2WPKH (22B): 00 14 <20>
+        let p2wpkh = Vec.new<u8>()
+        p2wpkh.push(0x00u8); p2wpkh.push(0x14u8)
+        for i in 0u8..20u8 { p2wpkh.push(0x50u8 + i) }
+
+        // P2WSH (34B): 00 20 <32>
+        let p2wsh = Vec.new<u8>()
+        p2wsh.push(0x00u8); p2wsh.push(0x20u8)
+        for i in 0u8..32u8 { p2wsh.push(0x70u8 + i) }
+
+        // P2TR (34B): 51 20 <32>
+        let p2tr = Vec.new<u8>()
+        p2tr.push(0x51u8); p2tr.push(0x20u8)
+        for i in 0u8..32u8 { p2tr.push(0xa0u8 + i) }
+
+        // Raw >34B script (40B)
+        let raw_big = Vec.new<u8>()
+        for i in 0u8..40u8 { raw_big.push(0xc0u8 + i) }
+
+        let e0 = UtxoEntry { value: 50_000_000i64, height: 100u32, is_coinbase: true, script_pubkey: ScriptBuf.from_slice(p2pkh.view_of()) }
+        let e1 = UtxoEntry { value: 123_456i64, height: 200u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2sh.view_of()) }
+        let e2 = UtxoEntry { value: 777i64, height: 500_000u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2wpkh.view_of()) }
+        let e3 = UtxoEntry { value: 9_999_999_999i64, height: 600_000u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2wsh.view_of()) }
+        let e4 = UtxoEntry { value: 21_000_000_000i64, height: 709_632u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2tr.view_of()) }
+        let e5 = UtxoEntry { value: 1i64, height: 800_000u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(raw_big.view_of()) }
+
+        store.put(make_outpoint(1u32, 0u32), e0.clone())
+        store.put(make_outpoint(2u32, 1u32), e1.clone())
+        store.put(make_outpoint(3u32, 2u32), e2.clone())
+        store.put(make_outpoint(4u32, 3u32), e3.clone())
+        store.put(make_outpoint(5u32, 4u32), e4.clone())
+        store.put(make_outpoint(6u32, 5u32), e5.clone())
+        store.flush([7u8; 32], 800_000u32)?
+        assert store.segments[0u64].version == 2u8
+
+        // Reload and verify exact equality across all 6 script types (and after compaction too!).
+        let reloaded = GenUtxoStore.open("utxo_v2_scripts", 100u64)?
+        defer reloaded.close()
+        assert reloaded.get(make_outpoint(1u32, 0u32))? == .Some(e0.clone())
+        assert reloaded.get(make_outpoint(2u32, 1u32))? == .Some(e1.clone())
+        assert reloaded.get(make_outpoint(3u32, 2u32))? == .Some(e2.clone())
+        assert reloaded.get(make_outpoint(4u32, 3u32))? == .Some(e3.clone())
+        assert reloaded.get(make_outpoint(5u32, 4u32))? == .Some(e4.clone())
+        assert reloaded.get(make_outpoint(6u32, 5u32))? == .Some(e5.clone())
+
+        // Compact v2 -> v2 (raw payload copy path) and re-verify all 6!
+        reloaded.compact()?
+        assert reloaded.segments.len() == 1u64
+        assert reloaded.segments[0u64].version == 2u8
+        assert reloaded.get(make_outpoint(1u32, 0u32))? == .Some(e0)
+        assert reloaded.get(make_outpoint(2u32, 1u32))? == .Some(e1)
+        assert reloaded.get(make_outpoint(3u32, 2u32))? == .Some(e2)
+        assert reloaded.get(make_outpoint(4u32, 3u32))? == .Some(e3)
+        assert reloaded.get(make_outpoint(5u32, 4u32))? == .Some(e4)
+        assert reloaded.get(make_outpoint(6u32, 5u32))? == .Some(e5)
     }
 }

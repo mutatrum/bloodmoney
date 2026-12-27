@@ -5,8 +5,10 @@
 namespace btc.written;
 
 priv const SEG_MAGIC: [u8; 8] = [0x57u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "WSEG0001"
+priv const SEG_MAGIC_V2: [u8; 8] = [0x57u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x30u8, 0x32u8] // "WSEG0002"
 priv const MANIFEST_MAGIC: [u8; 8] = [0x57u8, 0x4du8, 0x41u8, 0x4eu8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "WMAN0001"
 priv const SEG_HEADER_LEN: u64 = 16u64
+priv const SEG_V2_HEADER_LEN: u64 = 40u64 // 8 magic + 8 count + 8 num_buckets + 8 num_parts + 8 buckets_offset
 priv const INDEX_REC_LEN: u64 = 44u64 // 32 txid + 4 vout + 8 offset
 pub const MAX_COLD_SEGMENTS: u64 = 8u64
 
@@ -125,14 +127,19 @@ pub enum HotDelta {
 
 const SPARSE_STRIDE: u64 = 512u64
 
-/// Immutable cold segment backed by a linear `std.ReadMap` (`mmap_ro_fd`), an in-RAM spent
-/// bitset, and an in-RAM sparse key index (1 key per 512 entries) to bound mmap probes.
+/// Immutable cold segment backed by a linear `std.ReadMap` (`mmap_ro_fd`) and an in-RAM spent bitset.
+/// - `version == 1` (`WSEG0001`): legacy sorted segment + 512-entry in-RAM sparse key index (read-only).
+/// - `version == 2` (`WSEG0002`): O(1) open-addressed partitioned hash index + Core-style compressed payloads.
 pub linear struct ColdSegment {
     pub id: u64,
+    pub version: u8,
     pub count: u64,
     pub spent_count: u64,
     pub spent_bits: Vec<u8>,
     pub sparse_keys: Vec<OutPointKey>,
+    pub num_buckets: u64,
+    pub num_parts: u64,
+    pub buckets_offset: u64,
     pub map: std.ReadMap,
 }
 
@@ -167,12 +174,19 @@ priv fn create_dir_if_missing(dir: str) needs { std.sys.Fs } {
 }
 
 pub fn ColdSegment.close_quiet(move seg: ColdSegment) {
-    let ColdSegment { id, count, spent_count, spent_bits, sparse_keys, map } = seg
+    let ColdSegment {
+        id, version, count, spent_count, spent_bits, sparse_keys,
+        num_buckets, num_parts, buckets_offset, map,
+    } = seg
     let _ = id
+    let _ = version
     let _ = count
     let _ = spent_count
     let _ = spent_bits
     let _ = sparse_keys
+    let _ = num_buckets
+    let _ = num_parts
+    let _ = buckets_offset
     close_map_quiet(move map)
 }
 
@@ -247,9 +261,238 @@ priv fn index_offset_at(buf: [u8], idx: u64) -> u64 {
     read_u64_at(buf, base + 36u64)
 }
 
-/// Binary searches a sorted immutable segment for `key` using the in-RAM sparse page index
+// --- WSEG0002 hashing, LEB128 varints, and Core-style script compression ---
+
+priv fn hash_outpoint_v2(key: OutPointKey) -> u64 {
+    let b = key.txid.to_le_bytes()
+    let w0 = read_u64_at(b, 0u64)
+    let w1 = read_u64_at(b, 8u64)
+    let w2 = read_u64_at(b, 16u64)
+    let w3 = read_u64_at(b, 24u64)
+    let x = w0 ^ w1.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+        ^ w2.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+        ^ w3.wrapping_mul(0x94d0_49bb_1331_11ebu64)
+        ^ key.vout.to_u64().wrapping_mul(0x517c_c1b7_2722_0a95u64)
+    let z = x.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let z1 = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn write_uvarint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    loop {
+        if x < 0x80u64 {
+            out.push_byte(x.to_u8())
+            break
+        }
+        out.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+}
+
+priv fn read_uvarint(buf: [u8], mut cur: btc.wire.Cursor) -> u64 fails { StoreError } {
+    let result = 0u64
+    let shift = 0u64
+    loop {
+        if cur.offset >= buf.len || shift >= 64u64 { fail StoreError.CorruptSegment }
+        let byte = buf[cur.offset]
+        cur.offset = cur.offset + 1u64
+        result = result | ((byte & 0x7fu8).to_u64() << shift)
+        if (byte & 0x80u8) == 0u8 { return result }
+        shift = shift + 7u64
+    }
+}
+
+/// Core-style compressed script encoding:
+///   0x00 + 20B -> P2PKH (76 a9 14 <20> 88 ac)
+///   0x01 + 20B -> P2SH  (a9 14 <20> 87)
+///   0x02 + 20B -> P2WPKH (00 14 <20>)
+///   0x03 + 32B -> P2WSH  (00 20 <32>)
+///   0x04 + 32B -> P2TR   (51 20 <32>)
+///   0x05 + uvarint(len) + raw bytes -> any other script
+priv fn write_compressed_script_slice(mut out: std.bytes.Bytes, s: [u8]) {
+    if s.len == 25u64
+        && s[0u64] == 0x76u8 && s[1u64] == 0xa9u8 && s[2u64] == 0x14u8
+        && s[23u64] == 0x88u8 && s[24u64] == 0xacu8
+    {
+        out.push_byte(0x00u8)
+        out.push_bytes(s[3u64..23u64])
+    } else if s.len == 23u64 && s[0u64] == 0xa9u8 && s[1u64] == 0x14u8 && s[22u64] == 0x87u8 {
+        out.push_byte(0x01u8)
+        out.push_bytes(s[2u64..22u64])
+    } else if s.len == 22u64 && s[0u64] == 0x00u8 && s[1u64] == 0x14u8 {
+        out.push_byte(0x02u8)
+        out.push_bytes(s[2u64..22u64])
+    } else if s.len == 34u64 && s[0u64] == 0x00u8 && s[1u64] == 0x20u8 {
+        out.push_byte(0x03u8)
+        out.push_bytes(s[2u64..34u64])
+    } else if s.len == 34u64 && s[0u64] == 0x51u8 && s[1u64] == 0x20u8 {
+        out.push_byte(0x04u8)
+        out.push_bytes(s[2u64..34u64])
+    } else {
+        out.push_byte(0x05u8)
+        write_uvarint(mut out, s.len)
+        out.push_bytes(s)
+    }
+}
+
+priv fn write_compressed_script(mut out: std.bytes.Bytes, sb: ScriptBuf) {
+    match sb {
+        ScriptBuf.Inline { len, bytes } => write_compressed_script_slice(mut out, bytes[0u64..len.to_u64()]),
+        ScriptBuf.Heap(v) => write_compressed_script_slice(mut out, v.view_of()),
+    }
+}
+
+priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf fails { StoreError } {
+    if cur.offset >= buf.len { fail StoreError.CorruptSegment }
+    let tag = buf[cur.offset]
+    cur.offset = cur.offset + 1u64
+    if tag == 0x00u8 {
+        if cur.remaining(buf) < 20u64 { fail StoreError.CorruptSegment }
+        let arr: [u8; 34] = [0u8; 34]
+        arr[0u64] = 0x76u8
+        arr[1u64] = 0xa9u8
+        arr[2u64] = 0x14u8
+        for i in 0u64..20u64 { arr[3u64 + i] = buf[cur.offset + i] }
+        arr[23u64] = 0x88u8
+        arr[24u64] = 0xacu8
+        cur.offset = cur.offset + 20u64
+        return ScriptBuf.Inline { len: 25u8, bytes: arr }
+    } else if tag == 0x01u8 {
+        if cur.remaining(buf) < 20u64 { fail StoreError.CorruptSegment }
+        let arr: [u8; 34] = [0u8; 34]
+        arr[0u64] = 0xa9u8
+        arr[1u64] = 0x14u8
+        for i in 0u64..20u64 { arr[2u64 + i] = buf[cur.offset + i] }
+        arr[22u64] = 0x87u8
+        cur.offset = cur.offset + 20u64
+        return ScriptBuf.Inline { len: 23u8, bytes: arr }
+    } else if tag == 0x02u8 {
+        if cur.remaining(buf) < 20u64 { fail StoreError.CorruptSegment }
+        let arr: [u8; 34] = [0u8; 34]
+        arr[0u64] = 0x00u8
+        arr[1u64] = 0x14u8
+        for i in 0u64..20u64 { arr[2u64 + i] = buf[cur.offset + i] }
+        cur.offset = cur.offset + 20u64
+        return ScriptBuf.Inline { len: 22u8, bytes: arr }
+    } else if tag == 0x03u8 {
+        if cur.remaining(buf) < 32u64 { fail StoreError.CorruptSegment }
+        let arr: [u8; 34] = [0u8; 34]
+        arr[0u64] = 0x00u8
+        arr[1u64] = 0x20u8
+        for i in 0u64..32u64 { arr[2u64 + i] = buf[cur.offset + i] }
+        cur.offset = cur.offset + 32u64
+        return ScriptBuf.Inline { len: 34u8, bytes: arr }
+    } else if tag == 0x04u8 {
+        if cur.remaining(buf) < 32u64 { fail StoreError.CorruptSegment }
+        let arr: [u8; 34] = [0u8; 34]
+        arr[0u64] = 0x51u8
+        arr[1u64] = 0x20u8
+        for i in 0u64..32u64 { arr[2u64 + i] = buf[cur.offset + i] }
+        cur.offset = cur.offset + 32u64
+        return ScriptBuf.Inline { len: 34u8, bytes: arr }
+    } else if tag == 0x05u8 {
+        let spk_len = read_uvarint(buf, mut cur)?
+        if spk_len > btc.wire.MAX_BLOCK_SERIALIZED_SIZE || cur.remaining(buf) < spk_len {
+            fail StoreError.CorruptSegment
+        }
+        let spk = ScriptBuf.from_slice(buf[cur.offset..cur.offset + spk_len])
+        cur.offset = cur.offset + spk_len
+        return spk
+    }
+    fail StoreError.CorruptSegment
+}
+
+priv fn skip_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) fails { StoreError } {
+    if cur.offset >= buf.len { fail StoreError.CorruptSegment }
+    let tag = buf[cur.offset]
+    cur.offset = cur.offset + 1u64
+    if tag <= 0x02u8 {
+        if cur.remaining(buf) < 20u64 { fail StoreError.CorruptSegment }
+        cur.offset = cur.offset + 20u64
+    } else if tag <= 0x04u8 {
+        if cur.remaining(buf) < 32u64 { fail StoreError.CorruptSegment }
+        cur.offset = cur.offset + 32u64
+    } else if tag == 0x05u8 {
+        let spk_len = read_uvarint(buf, mut cur)?
+        if spk_len > btc.wire.MAX_BLOCK_SERIALIZED_SIZE || cur.remaining(buf) < spk_len {
+            fail StoreError.CorruptSegment
+        }
+        cur.offset = cur.offset + spk_len
+    } else {
+        fail StoreError.CorruptSegment
+    }
+}
+
+priv fn write_v2_payload(mut out: std.bytes.Bytes, entry: UtxoEntry) {
+    write_uvarint(mut out, entry.value.to_u64())
+    let hc = (entry.height << 1u32) | (if entry.is_coinbase { 1u32 } else { 0u32 })
+    write_uvarint(mut out, hc.to_u64())
+    write_compressed_script(mut out, entry.script_pubkey)
+}
+
+priv fn decode_v2_payload_at(buf: [u8], payload_off: u64) -> UtxoEntry fails { StoreError } {
+    let cur = btc.wire.Cursor.at(payload_off)
+    let value = read_uvarint(buf, mut cur)?.to_i64()
+    let hc = read_uvarint(buf, mut cur)?.to_u32()
+    let spk = read_compressed_script(buf, mut cur)?
+    UtxoEntry {
+        value,
+        height: hc >> 1u32,
+        is_coinbase: (hc & 1u32) != 0u32,
+        script_pubkey: move spk,
+    }
+}
+
+/// O(1) hash-table lookup on a `WSEG0002` segment.
+/// Returns `.Some((slot_idx, payload_offset))` in 1 bucket probe + 1 record page read.
+priv fn ColdSegment.lookup_v2(seg: ColdSegment, key: OutPointKey) -> Option<(u64, u64)> {
+    if seg.count == 0u64 || seg.num_buckets == 0u64 { return .None }
+    let buf = seg.map.view_of()
+    let h = hash_outpoint_v2(key)
+    let part_size = seg.num_buckets / seg.num_parts
+    let part = if seg.num_parts == 1u64 { 0u64 } else { (h >> 60u64) & (seg.num_parts - 1u64) }
+    let part_base = part * part_size
+    let mask = part_size - 1u64
+    let tag24 = (h >> 36u64) & 0x00ff_ffffu64
+    let local = h & mask
+    let key_tx = key.txid.to_le_bytes()
+
+    let step = 0u64
+    while step < part_size {
+        let bidx = part_base + ((local + step) & mask)
+        let bucket = read_u64_at(buf, seg.buckets_offset + bidx * 8u64)
+        if bucket == 0u64 { return .None }
+        if (bucket >> 40u64) == tag24 {
+            let rec_off = (bucket & 0x0000_00ff_ffff_ffffu64) - 1u64
+            if rec_off + 37u64 <= seg.buckets_offset {
+                let tx_ok = true
+                for i in 0u64..32u64 {
+                    if buf[rec_off + i] != key_tx[i] {
+                        tx_ok = false
+                        break
+                    }
+                }
+                if tx_ok {
+                    let cur = btc.wire.Cursor.at(rec_off + 32u64)
+                    if (try read_uvarint(buf, mut cur)) is .Ok(vout_u64) {
+                        if vout_u64 == key.vout.to_u64() && cur.offset + 4u64 <= seg.buckets_offset {
+                            let slot_idx = read_u32_at(buf, cur.offset).to_u64()
+                            return .Some((slot_idx, cur.offset + 4u64))
+                        }
+                    }
+                }
+            }
+        }
+        step = step + 1u64
+    }
+    .None
+}
+
+/// Binary searches a sorted immutable `WSEG0001` segment for `key` using the in-RAM sparse page index
 /// first (zero mmap faults), then binary-searching only the narrowed 512-entry window.
-priv fn ColdSegment.find_slot(seg: ColdSegment, key: OutPointKey) -> Option<u64> {
+priv fn ColdSegment.find_slot_v1(seg: ColdSegment, key: OutPointKey) -> Option<u64> {
     if seg.count == 0u64 || seg.sparse_keys.is_empty() { return .None }
 
     // 1. Binary search in-RAM sparse keys to locate the 512-entry block.
@@ -291,7 +534,18 @@ priv fn ColdSegment.find_slot(seg: ColdSegment, key: OutPointKey) -> Option<u64>
     .None
 }
 
-priv fn ColdSegment.decode_entry_at(seg: ColdSegment, slot: u64) -> UtxoEntry fails { StoreError } {
+priv fn ColdSegment.find_slot(seg: ColdSegment, key: OutPointKey) -> Option<u64> {
+    if seg.version == 2u8 {
+        match seg.lookup_v2(key) {
+            .Some((slot, _)) => .Some(slot),
+            .None => .None,
+        }
+    } else {
+        seg.find_slot_v1(key)
+    }
+}
+
+priv fn ColdSegment.decode_entry_v1_at(seg: ColdSegment, slot: u64) -> UtxoEntry fails { StoreError } {
     let buf = seg.map.view_of()
     let off = index_offset_at(buf, slot)
     let cur = btc.wire.Cursor.at(off)
@@ -316,46 +570,47 @@ priv fn ColdSegment.decode_entry_at(seg: ColdSegment, slot: u64) -> UtxoEntry fa
     }
 }
 
-/// Returns the raw `(start, end)` byte range of the serialized payload record at `slot`
-/// inside `seg.map`, enabling zero-allocation raw-byte copying during segment compaction.
-priv fn ColdSegment.raw_payload_range_at(seg: ColdSegment, slot: u64) -> (u64, u64) fails { StoreError } {
-    let buf = seg.map.view_of()
-    let off = index_offset_at(buf, slot)
-    let cur = btc.wire.Cursor.at(off)
-    if cur.remaining(buf) < 12u64 { fail StoreError.CorruptSegment }
-    cur.offset = cur.offset + 12u64
-    let spk_len = match try btc.wire.read_compact_size(buf, mut cur) {
-        .Ok(n) => n,
-        .Err(_) => fail StoreError.CorruptSegment,
-    }
-    if spk_len > btc.wire.MAX_BLOCK_SERIALIZED_SIZE || cur.remaining(buf) < spk_len {
-        fail StoreError.CorruptSegment
-    }
-    (off, cur.offset + spk_len)
-}
-
 priv fn ColdSegment.open(dir: str, id: u64) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let fd = std.sys.Fs.open(seg_bin_path(dir, id), std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let map = std.sys.Fs.mmap_ro_fd(fd)?
-    let count = {
+    let (version, count, num_buckets, num_parts, buckets_offset) = {
         let buf = map.view_of()
         if buf.len < SEG_HEADER_LEN {
             close_map_quiet(move map)
             fail StoreError.CorruptSegment
         }
+        let is_v1 = true
+        let is_v2 = true
         for i in 0u64..8u64 {
-            if buf[i] != SEG_MAGIC[i] {
+            if buf[i] != SEG_MAGIC[i] { is_v1 = false }
+            if buf[i] != SEG_MAGIC_V2[i] { is_v2 = false }
+        }
+        if is_v2 {
+            if buf.len < SEG_V2_HEADER_LEN {
                 close_map_quiet(move map)
                 fail StoreError.CorruptSegment
             }
-        }
-        let c = read_u64_at(buf, 8u64)
-        if buf.len < SEG_HEADER_LEN + c * INDEX_REC_LEN {
+            let c = read_u64_at(buf, 8u64)
+            let nb = read_u64_at(buf, 16u64)
+            let np = read_u64_at(buf, 24u64)
+            let bo = read_u64_at(buf, 32u64)
+            if np == 0u64 || nb == 0u64 || (nb % np) != 0u64 || bo < SEG_V2_HEADER_LEN || bo + nb * 8u64 > buf.len {
+                close_map_quiet(move map)
+                fail StoreError.CorruptSegment
+            }
+            (2u8, c, nb, np, bo)
+        } else if is_v1 {
+            let c = read_u64_at(buf, 8u64)
+            if buf.len < SEG_HEADER_LEN + c * INDEX_REC_LEN {
+                close_map_quiet(move map)
+                fail StoreError.CorruptSegment
+            }
+            (1u8, c, 0u64, 0u64, 0u64)
+        } else {
             close_map_quiet(move map)
             fail StoreError.CorruptSegment
         }
-        c
     }
 
     let bits_raw = std.bytes.Bytes.new()
@@ -378,17 +633,23 @@ priv fn ColdSegment.open(dir: str, id: u64) -> ColdSegment needs { std.sys.Fs } 
             spent_count = spent_count + 1u64
         }
     }
-    let sparse_len = if count == 0u64 { 0u64 } else { (count + SPARSE_STRIDE - 1u64) / SPARSE_STRIDE }
-    let sparse_keys = Vec.with_capacity<OutPointKey>(sparse_len)
-    {
+    let sparse_keys = if version == 1u8 {
+        let sparse_len = if count == 0u64 { 0u64 } else { (count + SPARSE_STRIDE - 1u64) / SPARSE_STRIDE }
+        let sk = Vec.with_capacity<OutPointKey>(sparse_len)
         let buf = map.view_of()
         let sidx = 0u64
         while sidx < count {
-            sparse_keys.push(index_key_at(buf, sidx))
+            sk.push(index_key_at(buf, sidx))
             sidx = sidx + SPARSE_STRIDE
         }
+        sk
+    } else {
+        Vec.new<OutPointKey>()
     }
-    ColdSegment { id, count, spent_count, spent_bits, sparse_keys, map }
+    ColdSegment {
+        id, version, count, spent_count, spent_bits, sparse_keys,
+        num_buckets, num_parts, buckets_offset, map,
+    }
 }
 
 /// Pair used for sorting entries before writing an immutable segment.
@@ -478,89 +739,178 @@ priv fn stream_copy_file(src_path: str, dst_fd: std.os.Fd) needs { std.sys.Fs } 
     }
 }
 
-priv fn stream_copy_index_adjusted(
-    src_path: str,
-    dst_fd: std.os.Fd,
-    delta: u64,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let src_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move src_fd)
-    let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-    let out = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-    let pos = 0u64
-    loop {
-        chunk.clear()
-        let n = std.sys.Fs.read_at(src_fd, pos, STREAM_BUF_BYTES, mut chunk)?
-        if n == 0u64 { break }
-        let ib = chunk.view_of()
-        let recs = n / INDEX_REC_LEN
-        out.clear()
-        for r in 0u64..recs {
-            let base = r * INDEX_REC_LEN
-            out.push_bytes(ib[base..base + 36u64])
-            let old_off = read_u64_at(ib, base + 36u64)
-            out.push_u64_le(old_off - delta)
+priv fn choose_hash_params(count: u64) -> (u64, u64) {
+    // Target <= 60% load factor (power-of-two buckets).
+    let min_b = (count * 10u64) / 6u64 + 16u64
+    let nb = 16u64
+    while nb < min_b {
+        nb = nb * 2u64
+    }
+    // Use 1 partition (zero temp files) when bucket table <= 32 MiB; 16 partitions otherwise
+    // (caps compaction hash-table RAM to <= 64 MiB even at 75M+ UTXOs).
+    let np = if nb * 8u64 <= 33_554_432u64 { 1u64 } else { 16u64 }
+    (nb, np)
+}
+
+priv fn insert_bucket_entry(mut buckets: Vec<u64>, part_size: u64, h: u64, rec_off: u64) {
+    let mask = part_size - 1u64
+    let tag24 = (h >> 36u64) & 0x00ff_ffffu64
+    let packed = (tag24 << 40u64) | ((rec_off + 1u64) & 0x0000_00ff_ffff_ffffu64)
+    let local = h & mask
+    let step = 0u64
+    while step < part_size {
+        let idx = (local + step) & mask
+        if buckets[idx] == 0u64 {
+            buckets[idx] = packed
+            return
         }
-        std.sys.Fs.write_all(dst_fd, out.view_of())?
-        pos = pos + n
+        step = step + 1u64
     }
 }
 
+priv fn write_buckets_chunked(dst_fd: std.os.Fd, buckets: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+    for b in buckets {
+        out.push_u64_le(b)
+        if out.len() >= STREAM_BUF_BYTES {
+            flush_stream_buf(dst_fd, mut out)?
+        }
+    }
+    flush_stream_buf(dst_fd, mut out)?
+}
+
+priv fn write_v2_header(
+    bin_fd: std.os.Fd,
+    count: u64,
+    num_buckets: u64,
+    num_parts: u64,
+    buckets_offset: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = std.bytes.Bytes.with_capacity(SEG_V2_HEADER_LEN)
+    let mag: [u8] = SEG_MAGIC_V2
+    hdr.push_bytes(mag)
+    hdr.push_u64_le(count)
+    hdr.push_u64_le(num_buckets)
+    hdr.push_u64_le(num_parts)
+    hdr.push_u64_le(buckets_offset)
+    let _ = std.sys.Fs.write_at(bin_fd, 0u64, hdr.view_of())?
+}
+
+/// Writes a brand-new `WSEG0002` cold segment (O(1) hash index + Core-style compressed payloads,
+/// zero sorting, single-pass record write).
 priv fn write_cold_segment(
     dir: str,
     id: u64,
     mut items: Vec<KeyedEntry>,
 ) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
-    sort_keyed_entries(mut items)
     let count = items.len()
-    let data_base = SEG_HEADER_LEN + count * INDEX_REC_LEN
-
+    let (num_buckets, num_parts) = choose_hash_params(count)
     let bin_tmp = "$dir/seg_$id.bin.tmp"
-    let pay_tmp = "$dir/seg_$id.pay.tmp"
-    defer remove_file_quiet(pay_tmp)
 
     {
         let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move bin_fd)
-        let pay_fd = std.sys.Fs.open(pay_tmp, std.sys.OpenHow.Truncate)?
-        defer std.sys.Fs.close_quiet(move pay_fd)
 
-        let idx_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-        let pay_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-        let mag: [u8] = SEG_MAGIC
-        idx_buf.push_bytes(mag)
-        idx_buf.push_u64_le(count)
+        let zero_hdr = std.bytes.Bytes.zeroed(SEG_V2_HEADER_LEN)
+        std.sys.Fs.write_all(bin_fd, zero_hdr.view_of())?
+        let bin_written = SEG_V2_HEADER_LEN
+        let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
 
-        let pay_written = 0u64
-        for item in items {
-            let off = data_base + pay_written + pay_buf.len()
-            let tx_b = item.key.txid.to_le_bytes()
-            btc.wire.write_hash32(mut idx_buf, tx_b)
-            idx_buf.push_u32_le(item.key.vout)
-            idx_buf.push_u64_le(off)
-            if idx_buf.len() >= STREAM_BUF_BYTES {
-                flush_stream_buf(bin_fd, mut idx_buf)?
+        if num_parts == 1u64 {
+            let buckets = Vec.with_capacity<u64>(num_buckets)
+            for _ in 0u64..num_buckets { buckets.push(0u64) }
+
+            for slot_i in 0u64..count {
+                let item = items[slot_i]
+                let rec_off = bin_written + bin_buf.len()
+                let tx_b = item.key.txid.to_le_bytes()
+                btc.wire.write_hash32(mut bin_buf, tx_b)
+                write_uvarint(mut bin_buf, item.key.vout.to_u64())
+                bin_buf.push_u32_le(slot_i.to_u32())
+                write_v2_payload(mut bin_buf, item.entry)
+                if bin_buf.len() >= STREAM_BUF_BYTES {
+                    bin_written = bin_written + bin_buf.len()
+                    flush_stream_buf(bin_fd, mut bin_buf)?
+                }
+                let h = hash_outpoint_v2(item.key)
+                insert_bucket_entry(mut buckets, num_buckets, h, rec_off)
             }
-
-            btc.wire.write_i64_le(mut pay_buf, item.entry.value)
-            let hc = (item.entry.height << 1u32) | (if item.entry.is_coinbase { 1u32 } else { 0u32 })
-            pay_buf.push_u32_le(hc)
-            item.entry.script_pubkey.write_var_bytes(mut pay_buf)
-            if pay_buf.len() >= STREAM_BUF_BYTES {
-                pay_written = pay_written + pay_buf.len()
-                flush_stream_buf(pay_fd, mut pay_buf)?
+            bin_written = bin_written + bin_buf.len()
+            flush_stream_buf(bin_fd, mut bin_buf)?
+            let buckets_offset = bin_written
+            write_buckets_chunked(bin_fd, buckets.view_of())?
+            write_v2_header(bin_fd, count, num_buckets, 1u64, buckets_offset)?
+        } else {
+            let part_fds = Vec.new_linear<std.os.Fd>()
+            defer { part_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) } }
+            let part_bufs = Vec.with_capacity<std.bytes.Bytes>(num_parts)
+            for p in 0u64..num_parts {
+                let ppath = "$dir/seg_${id}.p${p}.tmp"
+                let pfd = std.sys.Fs.open(ppath, std.sys.OpenHow.Truncate)?
+                part_fds.push_linear(move pfd)
+                part_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
             }
+            for slot_i in 0u64..count {
+                let item = items[slot_i]
+                let rec_off = bin_written + bin_buf.len()
+                let tx_b = item.key.txid.to_le_bytes()
+                btc.wire.write_hash32(mut bin_buf, tx_b)
+                write_uvarint(mut bin_buf, item.key.vout.to_u64())
+                bin_buf.push_u32_le(slot_i.to_u32())
+                write_v2_payload(mut bin_buf, item.entry)
+                if bin_buf.len() >= STREAM_BUF_BYTES {
+                    bin_written = bin_written + bin_buf.len()
+                    flush_stream_buf(bin_fd, mut bin_buf)?
+                }
+                let h = hash_outpoint_v2(item.key)
+                let p = (h >> 60u64) & (num_parts - 1u64)
+                part_bufs[p].push_u64_le(h)
+                part_bufs[p].push_u64_le(rec_off)
+                if part_bufs[p].len() >= 65_536u64 {
+                    flush_stream_buf(part_fds[p], mut part_bufs[p])?
+                }
+            }
+            bin_written = bin_written + bin_buf.len()
+            flush_stream_buf(bin_fd, mut bin_buf)?
+            for p in 0u64..num_parts {
+                flush_stream_buf(part_fds[p], mut part_bufs[p])?
+            }
+            let old_pfds = std.mem.replace(mut part_fds, Vec.new_linear<std.os.Fd>())
+            old_pfds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+
+            let buckets_offset = bin_written
+            let part_size = num_buckets / num_parts
+            let buckets = Vec.with_capacity<u64>(part_size)
+            for _ in 0u64..part_size { buckets.push(0u64) }
+            let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+            for p in 0u64..num_parts {
+                for bi in 0u64..part_size { buckets[bi] = 0u64 }
+                let ppath = "$dir/seg_${id}.p${p}.tmp"
+                {
+                    let pfd = std.sys.Fs.open(ppath, std.sys.OpenHow.Read)?
+                    defer std.sys.Fs.close_quiet(move pfd)
+                    let pos = 0u64
+                    loop {
+                        chunk.clear()
+                        let n = std.sys.Fs.read_at(pfd, pos, 1_048_576u64, mut chunk)?
+                        if n == 0u64 { break }
+                        let cb = chunk.view_of()
+                        let pairs = n / 16u64
+                        for r in 0u64..pairs {
+                            let h = read_u64_at(cb, r * 16u64)
+                            let ro = read_u64_at(cb, r * 16u64 + 8u64)
+                            insert_bucket_entry(mut buckets, part_size, h, ro)
+                        }
+                        pos = pos + n
+                    }
+                }
+                remove_file_quiet(ppath)
+                write_buckets_chunked(bin_fd, buckets.view_of())?
+            }
+            write_v2_header(bin_fd, count, num_buckets, num_parts, buckets_offset)?
         }
-        flush_stream_buf(bin_fd, mut idx_buf)?
-        flush_stream_buf(pay_fd, mut pay_buf)?
     }
 
-    // Append payload temp file onto `bin_tmp` in 1 MiB chunks, then atomically rename into place.
-    {
-        let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Append)?
-        defer std.sys.Fs.close_quiet(move bin_fd)
-        stream_copy_file(pay_tmp, bin_fd)?
-    }
     std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, id))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(count))
     std.sys.Fs.write_atomic(seg_bits_path(dir, id), zeros.view_of())?
@@ -760,12 +1110,22 @@ pub fn GenUtxoStore.get_cold_only_loc(
     let i = store.segments.len()
     while i > 0u64 {
         i = i - 1u64
-        if store.segments[i].find_slot(key) is .Some(slot) {
-            if bit_is_set(store.segments[i].spent_bits.view_of(), slot) {
-                return .None
+        if store.segments[i].version == 2u8 {
+            if store.segments[i].lookup_v2(key) is .Some((slot, payload_off)) {
+                if bit_is_set(store.segments[i].spent_bits.view_of(), slot) {
+                    return .None
+                }
+                let entry = decode_v2_payload_at(store.segments[i].map.view_of(), payload_off)?
+                return .Some(ColdHit { entry: move entry, seg_id: store.segments[i].id, slot })
             }
-            let entry = store.segments[i].decode_entry_at(slot)?
-            return .Some(ColdHit { entry: move entry, seg_id: store.segments[i].id, slot })
+        } else {
+            if store.segments[i].find_slot_v1(key) is .Some(slot) {
+                if bit_is_set(store.segments[i].spent_bits.view_of(), slot) {
+                    return .None
+                }
+                let entry = store.segments[i].decode_entry_v1_at(slot)?
+                return .Some(ColdHit { entry: move entry, seg_id: store.segments[i].id, slot })
+            }
         }
     }
     .None
@@ -933,15 +1293,15 @@ pub fn GenUtxoStore.spend(
     existing
 }
 
-/// Zero-sort k-way streaming merge of `segments[start_seg..segments.len]` into one new
-/// immutable cold segment on disk, returning `true` if any live entries were written.
+/// Linear-scan streaming compaction of `segments[start_seg..segments.len]` (accepting any mix
+/// of legacy `WSEG0001` and `WSEG0002` segments) into a single new `WSEG0002` hash-indexed segment
+/// with bounded RAM (<= 64 MiB even at 75M+ UTXOs) and zero sorting.
 priv fn merge_cold_segments_to_disk(
     dir: str,
     new_id: u64,
     segments: [ColdSegment],
     start_seg: u64,
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
-    let k = segments.len - start_seg
     let live_total = 0u64
     for s in start_seg..segments.len {
         live_total = live_total + (segments[s].count - segments[s].spent_count)
@@ -950,119 +1310,164 @@ priv fn merge_cold_segments_to_disk(
         return false
     }
 
-    let cursors = Vec.with_capacity<u64>(k)
-    for _ in 0u64..k { cursors.push(0u64) }
-
-    // Advance each cursor to its first unspent slot.
-    for j in 0u64..k {
-        let seg_i = start_seg + j
-        let pos = 0u64
-        while pos < segments[seg_i].count && bit_is_set(segments[seg_i].spent_bits.view_of(), pos) {
-            pos = pos + 1u64
-        }
-        cursors[j] = pos
-    }
-
-    let data_base = SEG_HEADER_LEN + live_total * INDEX_REC_LEN
-    let idx_tmp = "$dir/seg_$new_id.idx.tmp"
-    let pay_tmp = "$dir/seg_$new_id.pay.tmp"
+    let (num_buckets, num_parts) = choose_hash_params(live_total)
     let bin_tmp = "$dir/seg_$new_id.bin.tmp"
-    defer remove_file_quiet(idx_tmp)
-    defer remove_file_quiet(pay_tmp)
-
     let written_count = 0u64
-    {
-        let idx_fd = std.sys.Fs.open(idx_tmp, std.sys.OpenHow.Truncate)?
-        defer std.sys.Fs.close_quiet(move idx_fd)
-        let pay_fd = std.sys.Fs.open(pay_tmp, std.sys.OpenHow.Truncate)?
-        defer std.sys.Fs.close_quiet(move pay_fd)
 
-        let index_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-        let payload_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-        let pay_written = 0u64
-
-        loop {
-            // Pick the smallest current key across all k already-sorted segments.
-            // If two segments have the same key, prefer the newer segment (higher index) and skip the older.
-            let best_j: Option<u64> = .None
-            let best_key = OutPointKey { txid: uint.U256.ZERO, vout: 0u32 }
-            for j in 0u64..k {
-                let seg_i = start_seg + j
-                let pos = cursors[j]
-                if pos >= segments[seg_i].count { continue }
-                let cur_key = index_key_at(segments[seg_i].map.view_of(), pos)
-                match best_j {
-                    .None => {
-                        best_j = .Some(j)
-                        best_key = cur_key
-                    },
-                    .Some(_) => {
-                        let ord = std.Ord.cmp(cur_key, best_key)
-                        if (ord is .Less) || (ord is .Equal) {
-                            best_j = .Some(j)
-                            best_key = cur_key
-                        }
-                    },
-                }
-            }
-            let .Some(win_j) = best_j else { break }
-
-            let win_seg_i = start_seg + win_j
-            let win_pos = cursors[win_j]
-            let (p_start, p_end) = segments[win_seg_i].raw_payload_range_at(win_pos)?
-
-            let tx_b = best_key.txid.to_le_bytes()
-            btc.wire.write_hash32(mut index_buf, tx_b)
-            index_buf.push_u32_le(best_key.vout)
-            index_buf.push_u64_le(data_base + pay_written + payload_buf.len())
-            if index_buf.len() >= STREAM_BUF_BYTES {
-                flush_stream_buf(idx_fd, mut index_buf)?
-            }
-
-            payload_buf.push_bytes(segments[win_seg_i].map.view_of()[p_start..p_end])
-            if payload_buf.len() >= STREAM_BUF_BYTES {
-                pay_written = pay_written + payload_buf.len()
-                flush_stream_buf(pay_fd, mut payload_buf)?
-            }
-            written_count = written_count + 1u64
-
-            // Advance every segment cursor currently pointing at `best_key` to its next unspent slot.
-            for j in 0u64..k {
-                let seg_i = start_seg + j
-                let pos = cursors[j]
-                if pos < segments[seg_i].count {
-                    let cur_key = index_key_at(segments[seg_i].map.view_of(), pos)
-                    if cur_key == best_key {
-                        pos = pos + 1u64
-                        while pos < segments[seg_i].count && bit_is_set(segments[seg_i].spent_bits.view_of(), pos) {
-                            pos = pos + 1u64
-                        }
-                        cursors[j] = pos
-                    }
-                }
-            }
-        }
-        flush_stream_buf(idx_fd, mut index_buf)?
-        flush_stream_buf(pay_fd, mut payload_buf)?
-    }
-
-    // Stream-assemble header + index + payload into `bin_tmp` (~2 MiB constant RAM), then rename.
     {
         let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move bin_fd)
-        let hdr = std.bytes.Bytes.with_capacity(SEG_HEADER_LEN)
-        let mag: [u8] = SEG_MAGIC
-        hdr.push_bytes(mag)
-        hdr.push_u64_le(written_count)
-        std.sys.Fs.write_all(bin_fd, hdr.view_of())?
 
-        let actual_data_base = SEG_HEADER_LEN + written_count * INDEX_REC_LEN
-        if written_count == live_total {
-            stream_copy_file(idx_tmp, bin_fd)?
+        let zero_hdr = std.bytes.Bytes.zeroed(SEG_V2_HEADER_LEN)
+        std.sys.Fs.write_all(bin_fd, zero_hdr.view_of())?
+        let bin_written = SEG_V2_HEADER_LEN
+        let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+
+        let buckets_single = if num_parts == 1u64 {
+            let b = Vec.with_capacity<u64>(num_buckets)
+            for _ in 0u64..num_buckets { b.push(0u64) }
+            b
         } else {
-            stream_copy_index_adjusted(idx_tmp, bin_fd, data_base - actual_data_base)?
+            Vec.new<u64>()
         }
-        stream_copy_file(pay_tmp, bin_fd)?
+
+        let part_fds = Vec.new_linear<std.os.Fd>()
+        defer { part_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) } }
+        let part_bufs = Vec.new<std.bytes.Bytes>()
+        if num_parts > 1u64 {
+            for p in 0u64..num_parts {
+                let ppath = "$dir/seg_${new_id}.p${p}.tmp"
+                let pfd = std.sys.Fs.open(ppath, std.sys.OpenHow.Truncate)?
+                part_fds.push_linear(move pfd)
+                part_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
+            }
+        }
+
+        // Scan newest-to-oldest so if any duplicate key ever existed across segments,
+        // the newest version lands first in the open-addressed probe chain.
+        let seg_i = segments.len
+        while seg_i > start_seg {
+            seg_i = seg_i - 1u64
+            let buf = segments[seg_i].map.view_of()
+            if segments[seg_i].version == 2u8 {
+                let cur = btc.wire.Cursor.at(SEG_V2_HEADER_LEN)
+                let end_off = segments[seg_i].buckets_offset
+                while cur.offset < end_off {
+                    if cur.offset + 32u64 > end_off { fail StoreError.CorruptSegment }
+                    let tx_start = cur.offset
+                    let tx_b: [u8; 32] = [0u8; 32]
+                    for ti in 0u64..32u64 { tx_b[ti] = buf[tx_start + ti] }
+                    cur.offset = cur.offset + 32u64
+                    let vout_u64 = read_uvarint(buf, mut cur)?
+                    if cur.offset + 4u64 > end_off { fail StoreError.CorruptSegment }
+                    let old_slot = read_u32_at(buf, cur.offset).to_u64()
+                    cur.offset = cur.offset + 4u64
+                    let pay_start = cur.offset
+                    let _ = read_uvarint(buf, mut cur)? // value
+                    let _ = read_uvarint(buf, mut cur)? // hc
+                    skip_compressed_script(buf, mut cur)?
+                    let pay_end = cur.offset
+
+                    if old_slot < segments[seg_i].count && !bit_is_set(segments[seg_i].spent_bits.view_of(), old_slot) {
+                        let key = OutPointKey { txid: uint.U256.from_le_bytes(tx_b), vout: vout_u64.to_u32() }
+                        let rec_off = bin_written + bin_buf.len()
+                        bin_buf.push_bytes(buf[tx_start..tx_start + 32u64])
+                        write_uvarint(mut bin_buf, vout_u64)
+                        bin_buf.push_u32_le(written_count.to_u32())
+                        bin_buf.push_bytes(buf[pay_start..pay_end])
+                        if bin_buf.len() >= STREAM_BUF_BYTES {
+                            bin_written = bin_written + bin_buf.len()
+                            flush_stream_buf(bin_fd, mut bin_buf)?
+                        }
+                        let h = hash_outpoint_v2(key)
+                        if num_parts == 1u64 {
+                            insert_bucket_entry(mut buckets_single, num_buckets, h, rec_off)
+                        } else {
+                            let p = (h >> 60u64) & (num_parts - 1u64)
+                            part_bufs[p].push_u64_le(h)
+                            part_bufs[p].push_u64_le(rec_off)
+                            if part_bufs[p].len() >= 65_536u64 {
+                                flush_stream_buf(part_fds[p], mut part_bufs[p])?
+                            }
+                        }
+                        written_count = written_count + 1u64
+                    }
+                }
+            } else {
+                // Legacy WSEG0001 segment: decode and upgrade seamlessly into WSEG0002.
+                for old_slot in 0u64..segments[seg_i].count {
+                    if bit_is_set(segments[seg_i].spent_bits.view_of(), old_slot) { continue }
+                    let key = index_key_at(buf, old_slot)
+                    let entry = segments[seg_i].decode_entry_v1_at(old_slot)?
+                    let rec_off = bin_written + bin_buf.len()
+                    let tx_b = key.txid.to_le_bytes()
+                    btc.wire.write_hash32(mut bin_buf, tx_b)
+                    write_uvarint(mut bin_buf, key.vout.to_u64())
+                    bin_buf.push_u32_le(written_count.to_u32())
+                    write_v2_payload(mut bin_buf, entry)
+                    if bin_buf.len() >= STREAM_BUF_BYTES {
+                        bin_written = bin_written + bin_buf.len()
+                        flush_stream_buf(bin_fd, mut bin_buf)?
+                    }
+                    let h = hash_outpoint_v2(key)
+                    if num_parts == 1u64 {
+                        insert_bucket_entry(mut buckets_single, num_buckets, h, rec_off)
+                    } else {
+                        let p = (h >> 60u64) & (num_parts - 1u64)
+                        part_bufs[p].push_u64_le(h)
+                        part_bufs[p].push_u64_le(rec_off)
+                        if part_bufs[p].len() >= 65_536u64 {
+                            flush_stream_buf(part_fds[p], mut part_bufs[p])?
+                        }
+                    }
+                    written_count = written_count + 1u64
+                }
+            }
+        }
+
+        bin_written = bin_written + bin_buf.len()
+        flush_stream_buf(bin_fd, mut bin_buf)?
+        let buckets_offset = bin_written
+
+        if num_parts == 1u64 {
+            write_buckets_chunked(bin_fd, buckets_single.view_of())?
+        } else {
+            for p in 0u64..num_parts {
+                flush_stream_buf(part_fds[p], mut part_bufs[p])?
+            }
+            let old_pfds = std.mem.replace(mut part_fds, Vec.new_linear<std.os.Fd>())
+            old_pfds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+
+            let part_size = num_buckets / num_parts
+            let buckets = Vec.with_capacity<u64>(part_size)
+            for _ in 0u64..part_size { buckets.push(0u64) }
+            let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+            for p in 0u64..num_parts {
+                for bi in 0u64..part_size { buckets[bi] = 0u64 }
+                let ppath = "$dir/seg_${new_id}.p${p}.tmp"
+                {
+                    let pfd = std.sys.Fs.open(ppath, std.sys.OpenHow.Read)?
+                    defer std.sys.Fs.close_quiet(move pfd)
+                    let pos = 0u64
+                    loop {
+                        chunk.clear()
+                        let n = std.sys.Fs.read_at(pfd, pos, 1_048_576u64, mut chunk)?
+                        if n == 0u64 { break }
+                        let cb = chunk.view_of()
+                        let pairs = n / 16u64
+                        for r in 0u64..pairs {
+                            let h = read_u64_at(cb, r * 16u64)
+                            let ro = read_u64_at(cb, r * 16u64 + 8u64)
+                            insert_bucket_entry(mut buckets, part_size, h, ro)
+                        }
+                        pos = pos + n
+                    }
+                }
+                remove_file_quiet(ppath)
+                write_buckets_chunked(bin_fd, buckets.view_of())?
+            }
+        }
+        write_v2_header(bin_fd, written_count, num_buckets, num_parts, buckets_offset)?
     }
 
     std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, new_id))?
