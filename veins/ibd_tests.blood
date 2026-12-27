@@ -354,3 +354,229 @@ test "Multi-peer IBD downloads disjoint blocks across 2 SimNet peers and reorder
         assert cs.tip_hash == tip5_hash
     }
 }
+
+priv fn mine_ibd_block_with_extra_tx(
+    prev_hash: [u8; 32],
+    height: u32,
+    time: u32,
+    extra: Option<btc.wire.Tx>,
+) -> btc.wire.Block {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let sig = btc.bloodtest.encode_bip34_height(height)
+    if sig.len() < 2u64 { sig.push(0x00u8) }
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+        script_sig: move sig,
+        sequence: 0xffff_ffffu32,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8)
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: move spk })
+    let cb = btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
+    let txs = Vec.new<btc.wire.Tx>()
+    txs.push(move cb)
+    if extra is .Some(etx) {
+        txs.push(etx.clone())
+    }
+
+    let hashes = Vec.new<[u8; 32]>()
+    for t in txs {
+        hashes.push(t.txid())
+    }
+    let mr = btc.wire.compute_merkle_root(hashes.view_of()).root
+
+    let nonce = 0u32
+    let hdr = loop {
+        let h = btc.wire.Header {
+            version: 0x2000_0000i32,
+            prev_block: prev_hash,
+            merkle_root: mr,
+            time,
+            bits: 0x207f_ffffu32,
+            nonce,
+        }
+        if btc.bloodline.check_proof_of_work(h.block_hash(), h.bits, params.pow_limit) {
+            break h
+        }
+        nonce = nonce + 1u32
+    }
+    btc.wire.Block { header: hdr, txs }
+}
+
+priv fn make_spend_tx(prev_op: btc.wire.OutPoint, script_sig_byte: u8, value: i64) -> btc.wire.Tx {
+    let ss = Vec.new<u8>()
+    ss.push(script_sig_byte)
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: prev_op,
+        script_sig: move ss,
+        sequence: 0xffff_ffffu32,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8) // OP_1
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut { value, script_pubkey: move spk })
+    btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
+}
+
+test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scripts before flush" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let seed_op = btc.wire.OutPoint { txid: [0x42u8; 32], vout: 0u32 }
+    // Valid spend in batch 1 (height 2) -> creates coin spent in batch 2 (height 9).
+    let tx_b2 = make_spend_tx(seed_op, 0x51u8, 900i64)
+    let tx_b2_op = btc.wire.OutPoint { txid: tx_b2.txid(), vout: 0u32 }
+    let tx_b9 = make_spend_tx(tx_b2_op, 0x51u8, 800i64)
+
+    let ok_blocks = Vec.new<btc.wire.Block>()
+    let ok_hdrs = Vec.new<btc.wire.Header>()
+    let prev = params.genesis.block_hash()
+    for h in 1u32..11u32 {
+        let extra: Option<btc.wire.Tx> = if h == 2u32 {
+            .Some(tx_b2.clone())
+        } else if h == 9u32 {
+            .Some(tx_b9.clone())
+        } else {
+            .None
+        }
+        let blk = mine_ibd_block_with_extra_tx(prev, h, base_t + h * 10u32, extra)
+        prev = blk.header.block_hash()
+        ok_hdrs.push(blk.header.clone())
+        ok_blocks.push(move blk)
+    }
+    let ok_tip10 = prev
+
+    // Invalid spend in batch 1 (height 2): OP_0 against OP_VERIFY fails script execution.
+    let bad_tx_b2 = make_spend_tx(seed_op, 0x00u8, 900i64)
+    let bad_blocks = Vec.new<btc.wire.Block>()
+    let bad_hdrs = Vec.new<btc.wire.Header>()
+    let prev_bad = params.genesis.block_hash()
+    for h in 1u32..11u32 {
+        let extra: Option<btc.wire.Tx> = if h == 2u32 { .Some(bad_tx_b2.clone()) } else { .None }
+        let blk = mine_ibd_block_with_extra_tx(prev_bad, h, base_t + h * 10u32, extra)
+        prev_bad = blk.header.block_hash()
+        bad_hdrs.push(blk.header.clone())
+        bad_blocks.push(move blk)
+    }
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        // Case 1: 10 valid blocks across 2 pipelined batches (8 + 2) under PoolTasks.
+        let hc1 = btc.bloodline.HeaderChain.new(params)
+        let cs1 = btc.badblood.ChainState.open("pipe_ok_utxo", 100u64, 288u64)?
+        defer cs1.close()
+        let seed_spk = Vec.new<u8>()
+        seed_spk.push(0x69u8) // OP_VERIFY (succeeds on OP_1, fails on OP_0)
+        seed_spk.push(0x51u8) // OP_1
+        cs1.utxo.put(seed_op, btc.written.UtxoEntry {
+            value: 1000i64,
+            height: 0u32,
+            is_coinbase: false,
+            script_pubkey: seed_spk.clone(),
+        })
+
+        let (c1, s1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        let fds1 = Vec.new<std.os.Fd>()
+        fds1.push_linear(move c1)
+        let s1_res = try {
+            send_msg(s1, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 31u64,
+                user_agent: "/mock-pipe-ok/",
+                start_height: 10i32,
+                relay: false,
+            }))?
+            send_msg(s1, magic, P2pMessage.Verack)?
+            send_msg(s1, magic, P2pMessage.Headers(move ok_hdrs))?
+            for b in ok_blocks {
+                send_msg(s1, magic, P2pMessage.Block(b.clone()))?
+            }
+        }
+        if s1_res is .Err(e) {
+            close_fd_vec(move fds1)
+            fail e
+        }
+
+        let cfg = IbdConfig {
+            batch_window: 16u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+        let st1 = ibd_sync_multi_fds(move fds1, mut hc1, mut cs1, cfg)?
+        assert st1.blocks_connected == 10u64
+        assert st1.tip_height == 10u32
+        assert cs1.tip_hash == ok_tip10
+
+        // Case 2: Invalid script in batch 1 must fail with ConnectError.Script and NOT flush.
+        let hc2 = btc.bloodline.HeaderChain.new(params)
+        let cs2 = btc.badblood.ChainState.open("pipe_bad_utxo", 100u64, 288u64)?
+        defer cs2.close()
+        cs2.utxo.put(seed_op, btc.written.UtxoEntry {
+            value: 1000i64,
+            height: 0u32,
+            is_coinbase: false,
+            script_pubkey: move seed_spk,
+        })
+
+        let (c2, s2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s2)
+        let fds2 = Vec.new<std.os.Fd>()
+        fds2.push_linear(move c2)
+        let s2_res = try {
+            send_msg(s2, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 32u64,
+                user_agent: "/mock-pipe-bad/",
+                start_height: 10i32,
+                relay: false,
+            }))?
+            send_msg(s2, magic, P2pMessage.Verack)?
+            send_msg(s2, magic, P2pMessage.Headers(move bad_hdrs))?
+            for b in bad_blocks {
+                send_msg(s2, magic, P2pMessage.Block(b.clone()))?
+            }
+        }
+        if s2_res is .Err(e) {
+            close_fd_vec(move fds2)
+            fail e
+        }
+
+        let got_script_err = try {
+            let _ = ibd_sync_multi_fds(move fds2, mut hc2, mut cs2, cfg)?
+            false
+        } catch {
+            btc.badblood.ConnectError.Script(_) => true,
+            _ => false,
+        }
+        assert got_script_err
+        // Verify MANIFEST was NOT flushed on disk with the invalid chain tip!
+        let reopened = btc.badblood.ChainState.open("pipe_bad_utxo", 100u64, 288u64)?
+        defer reopened.close()
+        assert reopened.tip_height == 0u32
+    }
+}

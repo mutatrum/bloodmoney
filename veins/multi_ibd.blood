@@ -517,7 +517,14 @@ priv fn ibd_sync_multi_core(
     let last_topup_ns = start_ns
     let topup_dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
 
-    while target_connect < target_end {
+    let script_work_ch = std.sync.Channel.new<ScriptBatchPayload>(1u64)
+    defer std.sync.Channel.release<ScriptBatchPayload>(move script_work_ch)
+
+    scope {
+        let pending_scripts = Vec.new<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>()
+        defer drain_pending_scripts(move pending_scripts)
+
+        while target_connect < target_end {
         let now_ns = std.sys.Clock.now()
 
         // 1. Check for stalled peers and count alive peers.
@@ -642,6 +649,7 @@ priv fn ibd_sync_multi_core(
         }
 
         if alive_count == 0u64 {
+            await_pending_scripts(mut pending_scripts)?
             if blocks_connected > 0u64 {
                 chainstate.flush()?
             }
@@ -763,11 +771,28 @@ priv fn ibd_sync_multi_core(
                 )?
             }
 
+            // Join previous batch's background script verification before launching the next
+            // (caps in-flight script batches to 1 while overlapping Batch N decode/UTXO with
+            // Batch N-1 script verification across all worker threads).
+            await_pending_scripts(mut pending_scripts)?
+
             if cfg.verify_scripts && !batch_jobs.is_empty() {
-                btc.badblood.verify_script_batch(prechecked_blocks.view_of(), batch_jobs.view_of())?
+                let _ = script_work_ch.send(ScriptBatchPayload {
+                    blocks: move prechecked_blocks,
+                    jobs: move batch_jobs,
+                })
+                let script_task = fork {
+                    let r: Option<btc.badblood.ConnectError> = match try script_work_ch.recv() {
+                        .Ok(payload) => btc.badblood.verify_script_batch_owned(move payload.blocks, move payload.jobs),
+                        .Err(_) => .None,
+                    }
+                    r
+                }
+                pending_scripts.push_linear(move script_task)
             }
 
             if chainstate.utxo.hot.len() >= chainstate.utxo.hot_limit {
+                await_pending_scripts(mut pending_scripts)?
                 chainstate.flush()?
             }
 
@@ -949,6 +974,9 @@ priv fn ibd_sync_multi_core(
                 peers[pi].in_flight.clear()
             }
         }
+        }
+
+        await_pending_scripts(mut pending_scripts)?
     }
 
     if blocks_connected > 0u64 {
@@ -960,6 +988,39 @@ priv fn ibd_sync_multi_core(
         blocks_connected,
         total_txs,
         tip_height: chainstate.tip_height,
+    }
+}
+
+priv struct ScriptBatchPayload {
+    blocks: Vec<btc.badblood.PrecheckedBlock>,
+    jobs: Vec<btc.badblood.BatchScriptJob>,
+}
+
+priv fn drain_pending_scripts(
+    move pending: Vec<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>,
+) needs { std.tasks.Tasks } {
+    for t in move pending {
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+}
+
+priv fn await_pending_scripts(
+    mut pending: Vec<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>,
+) needs { std.tasks.Tasks } fails { btc.badblood.ConnectError } {
+    let first_err: Option<btc.badblood.ConnectError> = .None
+    while !pending.is_empty() {
+        match try pending.pop_linear() {
+            .Ok(t) => {
+                let res = std.tasks.Task.join_ok(move t)
+                if first_err is .None {
+                    first_err = res
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
     }
 }
 

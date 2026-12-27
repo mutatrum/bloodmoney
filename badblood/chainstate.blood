@@ -147,6 +147,19 @@ pub fn verify_script_batch(
     }
 }
 
+/// Owned variant of `verify_script_batch` for moving a batch of prechecked blocks and
+/// deferred script jobs into a background `fork` task (offloading both script verification
+/// and batch teardown from the main thread).
+pub fn verify_script_batch_owned(
+    move blocks: Vec<PrecheckedBlock>,
+    move jobs: Vec<BatchScriptJob>,
+) -> Option<ConnectError> needs { std.tasks.Tasks, btc.bloodtest.Sigs } {
+    match try verify_script_batch(blocks.view_of(), jobs.view_of()) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
 /// Connects a pre-decoded, prechecked block (skipping `precheck_tx` and `check_block_with_prechecks`),
 /// appending script jobs to `out_jobs` so the caller can verify scripts across an entire multi-block
 /// batch in one `verify_script_batch` call, and deferring `utxo.flush()` until scripts pass.
