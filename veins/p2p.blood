@@ -52,6 +52,7 @@ pub enum P2pMessage {
     SendHeaders,
     GetHeaders(GetHeadersPayload),
     Headers(Vec<btc.wire.Header>),
+    Inv(Vec<InvVector>),
     GetData(Vec<InvVector>),
     NotFound(Vec<InvVector>),
     Block(btc.wire.Block),
@@ -73,6 +74,7 @@ priv fn command_name(msg: P2pMessage) -> str {
         P2pMessage.SendHeaders => "sendheaders",
         P2pMessage.GetHeaders(_) => "getheaders",
         P2pMessage.Headers(_) => "headers",
+        P2pMessage.Inv(_) => "inv",
         P2pMessage.GetData(_) => "getdata",
         P2pMessage.NotFound(_) => "notfound",
         P2pMessage.Block(_) => "block",
@@ -124,7 +126,7 @@ priv fn encode_payload(msg: P2pMessage, mut out: std.bytes.Bytes) {
                 out.push_byte(0u8) // tx_count = 0 in P2P headers messages
             }
         },
-        P2pMessage.GetData(invs) | P2pMessage.NotFound(invs) => {
+        P2pMessage.Inv(invs) | P2pMessage.GetData(invs) | P2pMessage.NotFound(invs) => {
             btc.wire.write_compact_size(mut out, invs.len())
             for inv in invs {
                 out.push_u32_le(inv.kind)
@@ -138,6 +140,25 @@ priv fn encode_payload(msg: P2pMessage, mut out: std.bytes.Bytes) {
             out.push_bytes(payload.view_of())
         },
     }
+}
+
+/// Encodes a full P2P v1 framed message from an already-serialized payload (zero re-encode).
+pub fn encode_raw_frame(magic: [u8; 4], command: str, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEADER_ENVELOPE_LEN + payload.len)
+    let m: [u8] = magic
+    out.push_bytes(m)
+    let cmd_bytes: [u8] = command
+    let n = if cmd_bytes.len > 12u64 { 12u64 } else { cmd_bytes.len }
+    out.push_bytes(cmd_bytes[0u64..n])
+    for _ in n..12u64 {
+        out.push_byte(0u8)
+    }
+    out.push_u32_le(payload.len.to_u32())
+    let csum = payload_checksum(payload)
+    let cs: [u8] = csum
+    out.push_bytes(cs)
+    out.push_bytes(payload)
+    out
 }
 
 /// Encodes a full P2P v1 framed message (24-byte header + payload).
@@ -276,7 +297,7 @@ pub fn decode_payload(command: str, payload: [u8]) -> P2pMessage fails { P2pErro
     if command == "headers" {
         return P2pMessage.Headers(decode_headers_payload(payload)?)
     }
-    if command == "getdata" || command == "notfound" {
+    if command == "inv" || command == "getdata" || command == "notfound" {
         let cur = btc.wire.Cursor.new()
         let res = try {
             let count = btc.wire.read_compact_size(payload, mut cur)?
@@ -291,7 +312,9 @@ pub fn decode_payload(command: str, payload: [u8]) -> P2pMessage fails { P2pErro
             invs
         }
         return match res {
-            .Ok(v) => if command == "getdata" {
+            .Ok(v) => if command == "inv" {
+                P2pMessage.Inv(move v)
+            } else if command == "getdata" {
                 P2pMessage.GetData(move v)
             } else {
                 P2pMessage.NotFound(move v)

@@ -256,6 +256,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(s) => std.num.parse_u64(s) ?? 1000u64,
                 .None => 1000u64,
             }
+            let enable_archive = match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
+            let archive_dir = if enable_archive { "$datadir/blocks" } else { "" }
+            let follow_tip = match std.sys.Env.var("BLOODMONEY_FOLLOW") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
             let halving = if chain_id is btc.bloodline.ChainId.Regtest { 150u32 } else { 210_000u32 }
             let cfg = btc.veins.IbdConfig {
                 batch_window,
@@ -268,6 +277,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 now_unix: 0u32,
                 headers_path: headers_path.clone(),
                 peers_path: peers_path.clone(),
+                archive_dir: archive_dir.clone(),
                 max_reconnects,
             }
 
@@ -349,6 +359,36 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         header_chain.save_to_file(headers_path)?
                         let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
                         std.sys.Stdio.write_out("IBD complete: headers=${stats.headers_synced} blocks=${stats.blocks_connected} txs=${stats.total_txs} tip=${stats.tip_height} ($tip_hex)\n")?
+                        if follow_tip {
+                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive)...\n")?
+                            let live_arch: Option<btc.written.BlockArchive> = if enable_archive {
+                                try {
+                                    .Some(btc.written.BlockArchive.open(archive_dir, params.magic, 0u64)?)
+                                } catch {
+                                    std.sys.IoError { .. } => .None,
+                                    btc.written.ArchiveError.CorruptIndex => .None,
+                                    btc.written.ArchiveError.CorruptBlockFile => .None,
+                                }
+                            } else {
+                                .None
+                            }
+                            let live_cfg = btc.veins.LiveConfig {
+                                halving_interval: halving,
+                                verify_scripts,
+                                now_unix: 0u32,
+                                headers_path: headers_path.clone(),
+                                peers_path: peers_path.clone(),
+                                max_tip_updates: 0u64,
+                            }
+                            let _ = btc.veins.follow_tip_multi_addrs(
+                                addrs.view_of(),
+                                max_peers,
+                                mut header_chain,
+                                mut cs,
+                                mut live_arch,
+                                live_cfg,
+                            )?
+                        }
                         0u8
                     } catch {
                         std.sys.IoError { kind, .. } => {

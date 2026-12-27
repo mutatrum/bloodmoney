@@ -68,9 +68,10 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 
 ## Post-MVP Roadmap (Archival + Mining)
 
-### Phase 1: Always-On Archival Node (`veins`, `archive`)
-- **Live tip-following (`veins`):** stay connected after IBD reaches tip, handle `sendheaders` / `headers` / `inv(MSG_BLOCK)`, fetch new tip blocks immediately, persist `MANIFEST` + `headers.bin`, and trigger `ChainState.reorg_to_branch` on live forks.
-- **Core-compatible archival block store (`BLOODMONEY_ARCHIVE=1`):** write Core-format 128 MiB `blocks/blkNNNNN.dat` (`[magic][len][raw_block]`) + pure-Blood `block_hash -> (file_num, offset, len)` index; serve `getdata(MSG_BLOCK)` / `getheaders` as a `NODE_NETWORK` peer and support offline reindex from an existing Core `blocks/` directory.
+### Phase 1: Always-On Archival Node (`written`, `veins`, `node`) (Done)
+- **Live tip-following (`veins/live.blood`):** `follow_tip_on_fds` / `follow_tip_multi_addrs` stays connected after IBD reaches tip (`BLOODMONEY_FOLLOW=1`), handles `sendheaders` / `headers` / `inv(MSG_BLOCK)`, fetches new tip blocks immediately, persists `MANIFEST` + `headers.bin`, and triggers `ChainState.reorg_to_branch` automatically on live forks.
+- **Core-compatible archival block store (`written/archive.blood`, `BLOODMONEY_ARCHIVE=1`):** writes Core-format 128 MiB `blocks/blkNNNNN.dat` (`[magic][len][raw_block]`) + 48-byte append-only `block_index.bin` with O(1) `pread` lookups, offline `reindex_from_blk_files` from an existing Core `blocks/` directory, and serves `getdata(MSG_BLOCK / MSG_WITNESS_BLOCK)` + `getheaders` to peers.
+- **Gate:** Deterministic `BlockArchive` rollover/reindex test and `SimNet` live tip-following + automatic fork reorg + archival `getdata` serving test passing (`50/50` workspace tests). (Passing)
 
 ### Phase 2: Mempool & Tx Relay (`newblood`)
 - **In-RAM mempool (`newblood`):** validate unconfirmed transactions against `ChainState.utxo` + in-mempool parents, track ancestor/descendant package fee-rates (CPFP), support BIP125 RBF, evict lowest descendant fee-rate packages at RAM cap, subscribe to `BlockConnected` / `BlockDisconnected`, and persist/reload `mempool.dat` atomically across clean restarts.

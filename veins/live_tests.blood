@@ -1,0 +1,103 @@
+namespace btc.veins;
+
+test "Live tip-following connects new blocks, performs automatic fork reorg, and serves archived blocks" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    // Initial chain: genesis -> blk1 -> blk2a (Branch A).
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2a = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+
+    // Competing heavier Branch B off blk1: blk2b -> blk3b (reorg from height 2 -> 3).
+    let blk2b = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 25u32)
+    let blk3b = mine_ibd_block(blk2b.header.block_hash(), 3u32, base_t + 35u32)
+    let tip3b_hash = blk3b.header.block_hash()
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let hc = btc.bloodline.HeaderChain.new(params.clone())
+        let _ = hc.add_header(blk1.header.clone(), 0u32)?
+        let _ = hc.add_header(blk2a.header.clone(), 0u32)?
+
+        let cs = btc.badblood.ChainState.open("live_utxo", 100u64, 288u64)?
+        defer cs.close()
+        // Seed genesis on ChainState, then connect blk1 and blk2a (Branch A).
+        cs.tip_hash = params.genesis.block_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+        cs.connect_block(blk1.clone(), 1u32, 150u32, block_flags_for_height(btc.bloodline.ChainId.Regtest, 1u32), true)?
+        cs.connect_block(blk2a.clone(), 2u32, 150u32, block_flags_for_height(btc.bloodline.ChainId.Regtest, 2u32), true)?
+        assert cs.tip_height == 2u32
+
+        let arch = btc.written.BlockArchive.open("live_blocks", magic, 0u64)?
+        let b1_raw = std.bytes.Bytes.new()
+        blk1.encode(mut b1_raw)
+        let _ = arch.put_raw_block(blk1.header.block_hash(), b1_raw.view_of())?
+        let archive_opt: Option<btc.written.BlockArchive> = .Some(move arch)
+
+        let (c, s) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s)
+        let fds = Vec.new<std.os.Fd>()
+        fds.push_linear(move c)
+
+        let setup_res = try {
+            send_msg(s, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 91u64,
+                user_agent: "/mock-live/",
+                start_height: 3i32,
+                relay: true,
+            }))?
+            send_msg(s, magic, P2pMessage.Verack)?
+
+            // 1. Peer asks for archived blk1 via GetData -> node must serve it!
+            let ask = Vec.new<InvVector>()
+            ask.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: blk1.header.block_hash() })
+            send_msg(s, magic, P2pMessage.GetData(move ask))?
+
+            // 2. Peer announces competing heavier Branch B (blk2b + blk3b) -> automatic reorg to height 3!
+            let h_b = Vec.new<btc.wire.Header>()
+            h_b.push(blk2b.header.clone())
+            h_b.push(blk3b.header.clone())
+            send_msg(s, magic, P2pMessage.Headers(move h_b))?
+            send_msg(s, magic, P2pMessage.Block(blk2b))?
+            send_msg(s, magic, P2pMessage.Block(blk3b))?
+        }
+        if setup_res is .Err(e) {
+            close_fd_vec(move fds)
+            fail e
+        }
+
+        let cfg = LiveConfig {
+            halving_interval: 150u32,
+            verify_scripts: true,
+            now_unix: 0u32,
+            headers_path: "live_headers.bin",
+            peers_path: "",
+            max_tip_updates: 1u64, // reorg to blk2b + blk3b
+        }
+        let st = follow_tip_on_fds(move fds, mut hc, mut cs, mut archive_opt, cfg)?
+        assert st.tip_height == 3u32
+        assert st.reorgs == 1u64
+        assert st.blocks_served == 1u64
+        assert cs.tip_hash == tip3b_hash
+        if archive_opt is .Some(a) {
+            assert a.contains(tip3b_hash)
+            assert a.len() == 3u64 // blk1, blk2b, blk3b archived!
+        } else {
+            assert false
+        }
+    }
+}

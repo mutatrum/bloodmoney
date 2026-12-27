@@ -58,7 +58,9 @@ BLOODMONEY_PROGRESS_EVERY=100 \
 | `BLOODMONEY_MAX_PEERS` | `4` | Target number of concurrent peers |
 | `BLOODMONEY_MEM_MB` | `1024` | Unified RAM budget (80% byte-tracked `utxo.hot`, 20% byte-budgeted `raw_reorder` clamped to 32-256 MiB) |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
-| `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`) |
+| `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/`) |
+| `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist Core-format 128 MiB `blocks/blkNNNNN.dat` + `block_index.bin` and serve `getdata` |
+| `BLOODMONEY_FOLLOW` | `0` | Set `1` to stay connected after IBD, following live tip blocks and handling automatic reorgs |
 | `BLOODMONEY_ASSUMEVALID` | `0` | Set `1` to skip script verification (verify_scripts=false) |
 | `BLOODMONEY_HEADERS_ONLY` | `0` | Set `1` to sync headers only |
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |

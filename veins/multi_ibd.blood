@@ -592,6 +592,17 @@ priv fn ibd_sync_multi_core(
     let reorder_bytes = 0u64
     let avg_blk_bytes = 1_048_576u64
     let requeue = Vec.new<u64>()
+    let archive_opt: Option<btc.written.BlockArchive> = if cfg.archive_dir != "" {
+        try {
+            .Some(btc.written.BlockArchive.open(cfg.archive_dir, magic, 0u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            btc.written.ArchiveError.CorruptIndex => .None,
+            btc.written.ArchiveError.CorruptBlockFile => .None,
+        }
+    } else {
+        .None
+    }
     let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
 
     let initial_alive = 0u64
@@ -903,6 +914,10 @@ priv fn ibd_sync_multi_core(
                     cfg.verify_scripts,
                     mut batch_jobs,
                 )?
+                if archive_opt is .Some(_) {
+                    let bh = active_path[target_connect + bi]
+                    archive_put_if_some(mut archive_opt, bh, raw_batch[bi].frame.payload.view_of())?
+                }
             }
 
             // Join previous batch's background script verification before launching the next
@@ -1295,6 +1310,7 @@ pub fn ibd_sync_multi_addrs(
             now_unix: cfg.now_unix,
             headers_path: cfg.headers_path.clone(),
             peers_path: cfg.peers_path.clone(),
+            archive_dir: cfg.archive_dir.clone(),
             max_reconnects: cfg.max_reconnects,
         }
 
