@@ -66,9 +66,22 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
   - Full block-level consensus checks wired in `ChainState.connect_block`: BIP34, BIP30, `IsFinalTx` (with BIP113 MTP cutoff), BIP68 relative locktimes, 80,000 weighted sigop cost limit, transactional UTXO rollback on mid-block failure, `reorg_to_branch` fork-choice reorgs, BIP325 Signet block signature verification (tested on real Signet blocks #1 and #100,003 with `libsecp256k1`), and 64-byte tx malleability detection.
   - Resumable IBD from `MANIFEST` + `block_times` seeding, incremental `headers.bin` checkpointing, `$datadir/peers.txt` good-peer caching, `HeaderChain.trim_index()` (~250 MiB RAM saved during block IBD), unified `BLOODMONEY_MEM_MB` memory budget (80% byte-tracked `utxo.hot`, 20% byte-budgeted `raw_reorder` clamped to 32-256 MiB with adaptive per-peer windowing), multi-peer `std.sys.Poll` (`epoll`) + `std.sys.Dns` seed discovery, 5s handshake / 10s header timeouts, zero-copy `PeerBuf.off` cursor, 3s head-of-line hedging, `notfound` immediate requeue, 8-core parallel P2P checksum + `Block.decode_exact` batching, and cross-block script verification pipelining (`std.sync.Channel` + `fork` overlapping Batch N-1 script verification with Batch N decode/UTXO/socket reads, joining before every `MANIFEST` flush).
 
-## Post-IBD Extensions (Out of Scope for MVP)
+## Post-MVP Roadmap (Archival + Mining)
 
-- **`newblood`:** Mempool with ancestor/descendant fee-rate tracking and P2P tx relay.
-- **`stone`:** Fee estimator and Stratum local Unix-socket IPC / SV2 template provider subscribing to `TipChanged` events.
-- **Optional indexers:** Flat block archive, `txindex`, or scripthash index subscribing to `BlockConnected` events without blocking IBD.
-- **BIP324 v2 transport:** Drop-in transport layer in `veins`.
+### Phase 1: Always-On Archival Node (`veins`, `archive`)
+- **Live tip-following (`veins`):** stay connected after IBD reaches tip, handle `sendheaders` / `headers` / `inv(MSG_BLOCK)`, fetch new tip blocks immediately, persist `MANIFEST` + `headers.bin`, and trigger `ChainState.reorg_to_branch` on live forks.
+- **Core-compatible archival block store (`BLOODMONEY_ARCHIVE=1`):** write Core-format 128 MiB `blocks/blkNNNNN.dat` (`[magic][len][raw_block]`) + pure-Blood `block_hash -> (file_num, offset, len)` index; serve `getdata(MSG_BLOCK)` / `getheaders` as a `NODE_NETWORK` peer and support offline reindex from an existing Core `blocks/` directory.
+
+### Phase 2: Mempool & Tx Relay (`newblood`)
+- **In-RAM mempool (`newblood`):** validate unconfirmed transactions against `ChainState.utxo` + in-mempool parents, track ancestor/descendant package fee-rates (CPFP), support BIP125 RBF, evict lowest descendant fee-rate packages at RAM cap, subscribe to `BlockConnected` / `BlockDisconnected`, and persist/reload `mempool.dat` atomically across clean restarts.
+- **P2P tx relay (`veins`):** handle `inv` / `getdata` / `tx` messages with peers.
+
+### Phase 3: Mining Backend (`stone`)
+- **Block template builder (`stone`):** pack highest ancestor-feerate packages within the 4M weight and 80k sigops limits (BIP34 + BIP141 witness commitment), rebuilding immediately on every `TipChanged` event.
+- **Miner interfaces:** minimal Bitcoin Core-compatible localhost JSON-RPC (`getblockchaininfo`, `getblocktemplate`, `submitblock`, `getblock`, `getblockhash`, `getmempoolinfo`) plus optional push-based Stratum v2 Template Provider / local Unix-socket IPC.
+
+### Phase 4: Optional Extras
+- Inbound P2P listener (`BLOODMONEY_LISTEN`) + `addr`/`addrv2` peer gossip.
+- Optional `txindex` (`txid -> block + offset`) for `getrawtransaction`.
+- Fee estimator (confirmed block fee-rate buckets).
+- BIP324 v2 encrypted transport (opportunistic wire privacy).
