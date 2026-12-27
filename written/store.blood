@@ -32,13 +32,65 @@ pub fn OutPointKey.to_outpoint(k: OutPointKey) -> btc.wire.OutPoint {
     btc.wire.OutPoint { txid: k.txid.to_le_bytes(), vout: k.vout }
 }
 
+/// Inline small-buffer script storage: avoids heap allocation for all standard scripts
+/// (P2WPKH=22B, P2SH=23B, P2PKH=25B, P2WSH=34B, P2TR=34B), falling back to `Vec<u8>`
+/// only for scripts longer than 34 bytes.
+pub const INLINE_SCRIPT_MAX: u64 = 34u64
+
+@derive(std.Eq, std.Show)
+pub enum ScriptBuf {
+    Inline { len: u8, bytes: [u8; 34] },
+    Heap(Vec<u8>),
+}
+
+pub fn ScriptBuf.from_slice(s: [u8]) -> ScriptBuf {
+    if s.len <= INLINE_SCRIPT_MAX {
+        let arr: [u8; 34] = [0u8; 34]
+        for i in 0u64..s.len {
+            arr[i] = s[i]
+        }
+        ScriptBuf.Inline { len: s.len.to_u8(), bytes: arr }
+    } else {
+        let v = Vec.with_capacity<u8>(s.len)
+        for i in 0u64..s.len {
+            v.push(s[i])
+        }
+        ScriptBuf.Heap(move v)
+    }
+}
+
+pub fn ScriptBuf.write_var_bytes(sb: ScriptBuf, mut out: std.bytes.Bytes) {
+    match sb {
+        ScriptBuf.Inline { len, bytes } => {
+            btc.wire.write_var_bytes(mut out, bytes[0u64..len.to_u64()])
+        },
+        ScriptBuf.Heap(v) => {
+            btc.wire.write_var_bytes(mut out, v.view_of())
+        },
+    }
+}
+
+pub fn ScriptBuf.to_vec(sb: ScriptBuf) -> Vec<u8> {
+    match sb {
+        ScriptBuf.Inline { len, bytes } => {
+            let n = len.to_u64()
+            let v = Vec.with_capacity<u8>(n)
+            for i in 0u64..n {
+                v.push(bytes[i])
+            }
+            v
+        },
+        ScriptBuf.Heap(v) => v.clone(),
+    }
+}
+
 /// Stored UTXO coin payload.
 @derive(std.Eq, std.Show)
 pub struct UtxoEntry {
     pub value: i64,
     pub height: u32,
     pub is_coinbase: bool,
-    pub script_pubkey: Vec<u8>,
+    pub script_pubkey: ScriptBuf,
 }
 
 pub fn UtxoEntry.to_spent_coin(u: UtxoEntry) -> btc.bloodtest.SpentCoin {
@@ -46,7 +98,7 @@ pub fn UtxoEntry.to_spent_coin(u: UtxoEntry) -> btc.bloodtest.SpentCoin {
         value: u.value,
         height: u.height,
         is_coinbase: u.is_coinbase,
-        script_pubkey: u.script_pubkey.clone(),
+        script_pubkey: u.script_pubkey.to_vec(),
     }
 }
 
@@ -232,7 +284,11 @@ priv fn ColdSegment.decode_entry_at(seg: ColdSegment, slot: u64) -> UtxoEntry fa
     let res = try {
         let value = btc.wire.read_i64_le(buf, mut cur)?
         let hc = btc.wire.read_u32_le(buf, mut cur)?
-        let spk = btc.wire.read_var_bytes(buf, mut cur, btc.wire.MAX_BLOCK_SERIALIZED_SIZE)?
+        let spk_len = btc.wire.read_compact_size(buf, mut cur)?
+        if spk_len > btc.wire.MAX_BLOCK_SERIALIZED_SIZE || cur.remaining(buf) < spk_len {
+            fail btc.wire.WireError.UnexpectedEof
+        }
+        let spk = ScriptBuf.from_slice(buf[cur.offset..cur.offset + spk_len])
         UtxoEntry {
             value,
             height: hc >> 1u32,
@@ -244,6 +300,24 @@ priv fn ColdSegment.decode_entry_at(seg: ColdSegment, slot: u64) -> UtxoEntry fa
         .Ok(u) => u,
         .Err(_) => fail StoreError.CorruptSegment,
     }
+}
+
+/// Returns the raw `(start, end)` byte range of the serialized payload record at `slot`
+/// inside `seg.map`, enabling zero-allocation raw-byte copying during segment compaction.
+priv fn ColdSegment.raw_payload_range_at(seg: ColdSegment, slot: u64) -> (u64, u64) fails { StoreError } {
+    let buf = seg.map.view_of()
+    let off = index_offset_at(buf, slot)
+    let cur = btc.wire.Cursor.at(off)
+    if cur.remaining(buf) < 12u64 { fail StoreError.CorruptSegment }
+    cur.offset = cur.offset + 12u64
+    let spk_len = match try btc.wire.read_compact_size(buf, mut cur) {
+        .Ok(n) => n,
+        .Err(_) => fail StoreError.CorruptSegment,
+    }
+    if spk_len > btc.wire.MAX_BLOCK_SERIALIZED_SIZE || cur.remaining(buf) < spk_len {
+        fail StoreError.CorruptSegment
+    }
+    (off, cur.offset + spk_len)
 }
 
 priv fn ColdSegment.open(dir: str, id: u64) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
@@ -383,7 +457,7 @@ priv fn write_cold_segment(
         btc.wire.write_i64_le(mut payload, item.entry.value)
         let hc = (item.entry.height << 1u32) | (if item.entry.is_coinbase { 1u32 } else { 0u32 })
         payload.push_u32_le(hc)
-        btc.wire.write_var_bytes(mut payload, item.entry.script_pubkey.view_of())
+        item.entry.script_pubkey.write_var_bytes(mut payload)
     }
 
     let file_buf = std.bytes.Bytes.with_capacity(data_base + payload.len())
@@ -686,17 +760,14 @@ priv fn merge_cold_segments(
 
         let win_seg_i = start_seg + win_j
         let win_pos = cursors[win_j]
-        let entry = segments[win_seg_i].decode_entry_at(win_pos)?
+        let (p_start, p_end) = segments[win_seg_i].raw_payload_range_at(win_pos)?
 
         let tx_b = best_key.txid.to_le_bytes()
         btc.wire.write_hash32(mut index_buf, tx_b)
         index_buf.push_u32_le(best_key.vout)
         index_buf.push_u64_le(data_base + payload_buf.len())
 
-        btc.wire.write_i64_le(mut payload_buf, entry.value)
-        let hc = (entry.height << 1u32) | (if entry.is_coinbase { 1u32 } else { 0u32 })
-        payload_buf.push_u32_le(hc)
-        btc.wire.write_var_bytes(mut payload_buf, entry.script_pubkey.view_of())
+        payload_buf.push_bytes(segments[win_seg_i].map.view_of()[p_start..p_end])
         written_count = written_count + 1u64
 
         // Advance every segment cursor currently pointing at `best_key` to its next unspent slot.

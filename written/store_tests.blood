@@ -11,7 +11,7 @@ priv fn make_outpoint(id: u32, vout: u32) -> btc.wire.OutPoint {
 priv fn make_entry(val: i64, height: u32) -> UtxoEntry {
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1
-    UtxoEntry { value: val, height, is_coinbase: false, script_pubkey: move spk }
+    UtxoEntry { value: val, height, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(spk.view_of()) }
 }
 
 test "GenUtxoStore hot churn, cold ReadMap flush, compaction, and crash-safe reload via MemFs" {

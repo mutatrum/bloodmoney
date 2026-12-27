@@ -337,7 +337,7 @@ pub fn ChainState.connect_block_prechecked_deferred(
                     value: outp.value,
                     height,
                     is_coinbase: false,
-                    script_pubkey: outp.script_pubkey.clone(),
+                    script_pubkey: btc.written.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 },
             )
             if record_undo {
@@ -378,7 +378,7 @@ pub fn ChainState.connect_block_prechecked_deferred(
                     value: outp.value,
                     height,
                     is_coinbase: true,
-                    script_pubkey: outp.script_pubkey.clone(),
+                    script_pubkey: btc.written.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 },
             )
             if record_undo {
@@ -618,7 +618,7 @@ pub fn ChainState.connect_block(
                     value: outp.value,
                     height,
                     is_coinbase: false,
-                    script_pubkey: outp.script_pubkey.clone(),
+                    script_pubkey: btc.written.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 },
             )
             created.push(op)
@@ -696,7 +696,7 @@ pub fn ChainState.connect_block(
                     value: outp.value,
                     height,
                     is_coinbase: true,
-                    script_pubkey: outp.script_pubkey.clone(),
+                    script_pubkey: btc.written.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 },
             )
             created.push(op)

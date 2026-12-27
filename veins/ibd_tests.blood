@@ -486,7 +486,7 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
             value: 1000i64,
             height: 0u32,
             is_coinbase: false,
-            script_pubkey: seed_spk.clone(),
+            script_pubkey: btc.written.ScriptBuf.from_slice(seed_spk.view_of()),
         })
 
         let (c1, s1) = std.sim.SimNet.pair()?
@@ -538,7 +538,7 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
             value: 1000i64,
             height: 0u32,
             is_coinbase: false,
-            script_pubkey: move seed_spk,
+            script_pubkey: btc.written.ScriptBuf.from_slice(seed_spk.view_of()),
         })
 
         let (c2, s2) = std.sim.SimNet.pair()?
