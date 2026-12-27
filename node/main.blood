@@ -1,6 +1,26 @@
 /// bloodmoney CLI entry point: full IBD node (headers + blocks + generational UTXO store).
 namespace btc.node;
 
+/// Wraps `std.tasks.PoolTasks` with a capped `width()` so CPU-bound `par_map` fan-outs
+/// leave headroom for the OS/desktop by default (e.g. `num_cores - 2` on >= 6-core hosts).
+priv layer CappedPoolTasks(max_w: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let base = std.tasks.Tasks.width()
+        if max_w > 0u64 && max_w < base { max_w } else { base }
+    }
+    ..
+}
+
+priv fn auto_worker_threads(avail: u64) -> u64 {
+    if avail >= 6u64 {
+        avail - 2u64
+    } else if avail > 1u64 {
+        avail - 1u64
+    } else {
+        1u64
+    }
+}
+
 priv fn parse_chain_id(name: str) -> btc.bloodline.ChainId {
     if name == "mainnet" || name == "main" { return btc.bloodline.ChainId.Mainnet }
     if name == "testnet3" || name == "testnet" { return btc.bloodline.ChainId.Testnet3 }
@@ -231,11 +251,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 }
             }
 
+            let avail_threads = provide { std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+            let blood_threads_env = std.sys.Env.var("BLOOD_THREADS")
+            let worker_threads = match std.sys.Env.var("BLOODMONEY_THREADS") {
+                .Some(s) => std.num.parse_u64(s) ?? auto_worker_threads(avail_threads),
+                .None => if blood_threads_env is .Some(_) {
+                    avail_threads
+                } else {
+                    auto_worker_threads(avail_threads)
+                },
+            }
+
             if cs.tip_height > 0u32 {
                 let resume_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
-                std.sys.Stdio.write_out("Resuming IBD from height=${cs.tip_height} ($resume_hex) via $raw_addr (verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
+                std.sys.Stdio.write_out("Resuming IBD from height=${cs.tip_height} ($resume_hex) via $raw_addr (threads=$worker_threads/$avail_threads, verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
             } else {
-                std.sys.Stdio.write_out("Starting IBD from $raw_addr (verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
+                std.sys.Stdio.write_out("Starting IBD from $raw_addr (threads=$worker_threads/$avail_threads, verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
             }
             provide { btc.bloodtest.SecpNative } {
                 let ctx = match try btc.bloodtest.SecpContext.open() {
@@ -246,7 +277,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                     },
                 }
                 defer ctx.close()
-                provide { std.tasks.PoolTasks, btc.bloodtest.Sigs.Secp(ctx.handle()) } {
+                provide { std.tasks.PoolTasks } {
+                provide { CappedPoolTasks(worker_threads), btc.bloodtest.Sigs.Secp(ctx.handle()) } {
                     try {
                         let stats = if addrs.len() > 1u64 {
                             btc.veins.ibd_sync_multi_addrs(addrs.view_of(), max_peers, mut header_chain, mut cs, cfg)?
@@ -284,6 +316,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             1u8
                         },
                     }
+                }
                 }
             }
     }
