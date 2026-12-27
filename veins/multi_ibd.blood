@@ -292,18 +292,31 @@ priv fn log_multi_ibd_progress(
     total_txs: u64,
     alive_peers: u64,
     start_ns: u64,
+    mut last_log_ns: u64,
+    mut last_log_blocks: u64,
+    mut last_log_txs: u64,
 ) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let now_ns = std.sys.Clock.now()
     let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 1u64 }
     let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
-    let blk_per_s = (blocks_connected * 1000u64) / eff_ms
-    let tx_per_s = (total_txs * 1000u64) / eff_ms
+    let avg_tx_s = (total_txs * 1000u64) / eff_ms
+
+    let win_ms = if now_ns > last_log_ns { (now_ns - last_log_ns) / 1_000_000u64 } else { 1u64 }
+    let eff_win_ms = if win_ms == 0u64 { 1u64 } else { win_ms }
+    let win_blks = blocks_connected - last_log_blocks
+    let win_txs = total_txs - last_log_txs
+    let blk_per_s = (win_blks * 1000u64) / eff_win_ms
+    let tx_per_s = (win_txs * 1000u64) / eff_win_ms
+    last_log_ns = now_ns
+    last_log_blocks = blocks_connected
+    last_log_txs = total_txs
+
     let cold_live = 0u64
     for s in 0u64..chainstate.utxo.segments.len() {
         cold_live = cold_live + (chainstate.utxo.segments[s].count - chainstate.utxo.segments[s].spent_count)
     }
     std.sys.Stdio.write_out(
-        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s) peers=$alive_peers hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms\n"
+        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s, avg ${avg_tx_s}) peers=$alive_peers hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms\n"
     )?
 }
 
@@ -620,6 +633,9 @@ priv fn ibd_sync_multi_core(
     let blocks_connected = 0u64
     let total_txs = 0u64
     let start_ns = std.sys.Clock.now()
+    let last_log_ns = start_ns
+    let last_log_blocks = 0u64
+    let last_log_txs = 0u64
     let head_wait_since_ns = start_ns
     let hedge_cursor = 0u64
     let topup_cursor = target_peers
@@ -978,7 +994,16 @@ priv fn ibd_sync_multi_core(
                 head_wait_since_ns = after_batch_ns
                 connected_any = true
                 if cfg.progress_every > 0u64 && ((target_connect - 1u64) % cfg.progress_every) == 0u64 {
-                    log_multi_ibd_progress(chainstate, blocks_connected, total_txs, alive_count, start_ns)?
+                    log_multi_ibd_progress(
+                        chainstate,
+                        blocks_connected,
+                        total_txs,
+                        alive_count,
+                        start_ns,
+                        mut last_log_ns,
+                        mut last_log_blocks,
+                        mut last_log_txs,
+                    )?
                 }
             }
         }
