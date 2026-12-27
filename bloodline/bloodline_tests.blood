@@ -140,11 +140,23 @@ test "HeaderChain tracks best fork, rejects stale MTP, builds locator, and persi
     assert loc[0u64] == chain.tip_hash()
     assert loc[loc.len() - 1u64] == params.genesis.block_hash()
 
+    // Trim index (freeing ~250 MiB on mainnet), verify contains + active_path still work,
+    // then add another header to verify automatic `ensure_index` rebuild.
+    let tip_before_trim = chain.tip_hash()
+    chain.trim_index()
+    assert chain.index.is_empty()
+    assert chain.contains(tip_before_trim)
+    assert chain.active_path_hashes().len() == 16u64
+    let extra = mine_regtest_header(tip_before_trim, base_time + 2000u32, 700u32)
+    assert chain.add_header(extra, 0u32)?
+    assert chain.tip_height() == 16u32
+    assert !chain.index.is_empty()
+
     // Persist to in-memory filesystem and reload.
     provide { std.sys.MemFs } {
         chain.save_to_file("headers.bin")?
         let reloaded = HeaderChain.load_from_file(params, "headers.bin")?
-        assert reloaded.tip_height() == 15u32
+        assert reloaded.tip_height() == 16u32
         assert reloaded.tip_hash() == chain.tip_hash()
         assert reloaded.tip_chainwork() == chain.tip_chainwork()
     }

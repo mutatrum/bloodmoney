@@ -747,7 +747,7 @@ pub fn ChainState.connect_block(
     })
     cs.events.push(ChainEvent.TipChanged { hash: block_hash, height })
 
-    if cs.utxo.hot.len() >= cs.utxo.hot_limit {
+    if cs.utxo.should_flush() {
         try {
             cs.utxo.flush(cs.tip_hash, cs.tip_height)?
         } catch {

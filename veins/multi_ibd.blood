@@ -418,6 +418,8 @@ priv fn ibd_sync_multi_core(
     }
 
     let next_height = chainstate.tip_height.to_u64() + 1u64
+    // Header sync is done for this session; drop `header_chain.index` (~250 MiB) during block IBD.
+    header_chain.trim_index()
     let target_end = if cfg.max_blocks > 0u64 && next_height + cfg.max_blocks < active_path.len() {
         next_height + cfg.max_blocks
     } else {
@@ -489,10 +491,11 @@ priv fn ibd_sync_multi_core(
     // Reverse hash -> height index for ONLY the active in-flight window (~10 KB instead of ~80 MiB).
     let hash_to_height = Map.new<uint.U256, u64>()
 
-    let per_peer_win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
-    let refill_at = per_peer_win / 2u64
-    let max_reorder = per_peer_win * peers.len() * 2u64 + 64u64
+    let base_per_peer_win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
+    let max_reorder = base_per_peer_win * peers.len() * 2u64 + 64u64
     let raw_reorder = Map.new<uint.U256, RawP2pFrame>()
+    let reorder_bytes = 0u64
+    let avg_blk_bytes = 1_048_576u64
     let requeue = Vec.new<u64>()
     let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
 
@@ -669,12 +672,31 @@ priv fn ibd_sync_multi_core(
         }
 
         // 2. Assign disjoint block windows to hungry peers (prioritizing requeued heights).
+        //    When `reorder_budget_bytes > 0` and `batch_window == 0`, size per-peer window
+        //    adaptively from the byte budget and observed average block size.
+        let per_peer_win = if cfg.batch_window > 0u64 {
+            cfg.batch_window
+        } else if cfg.reorder_budget_bytes > 0u64 {
+            let eff_peers = if alive_count > 0u64 { alive_count } else { 1u64 }
+            let eff_blk = if avg_blk_bytes < 65_536u64 { 65_536u64 } else { avg_blk_bytes }
+            let w = cfg.reorder_budget_bytes / (eff_peers * 2u64 * eff_blk)
+            if w < 4u64 { 4u64 } else if w > 32u64 { 32u64 } else { w }
+        } else {
+            32u64
+        }
+        let refill_at = per_peer_win / 2u64
         for i in 0u64..peers.len() {
             if !peers[i].alive { continue }
             if peers[i].in_flight.len() > refill_at { continue }
             if raw_reorder.len() >= max_reorder { break }
+            if cfg.reorder_budget_bytes > 0u64 && reorder_bytes >= cfg.reorder_budget_bytes { break }
 
-            let want_n = per_peer_win - peers[i].in_flight.len()
+            let want_n = if per_peer_win > peers[i].in_flight.len() {
+                per_peer_win - peers[i].in_flight.len()
+            } else {
+                0u64
+            }
+            if want_n == 0u64 { continue }
             let batch = Vec.with_capacity<u64>(want_n)
             while batch.len() < want_n && !requeue.is_empty() {
                 match try requeue.pop() {
@@ -732,6 +754,9 @@ priv fn ibd_sync_multi_core(
         while raw_batch.len() < 8u64 && batch_h < target_end {
             let want_key = uint.U256.from_le_bytes(active_path[batch_h])
             if raw_reorder.remove(want_key) is .Some(rf) {
+                let flen = rf.payload.len()
+                reorder_bytes = reorder_bytes.saturating_sub(flen)
+                avg_blk_bytes = (avg_blk_bytes * 15u64 + flen) / 16u64
                 let bf = block_flags_for_height(chain_id, batch_h.to_u32())
                 raw_batch.push(RawBlockWork { frame: move rf, check_witness: bf.script.witness })
                 batch_h = batch_h + 1u64
@@ -803,7 +828,7 @@ priv fn ibd_sync_multi_core(
                 pending_scripts.push_linear(move script_task)
             }
 
-            if chainstate.utxo.hot.len() >= chainstate.utxo.hot_limit {
+            if chainstate.utxo.should_flush() {
                 await_pending_scripts(mut pending_scripts)?
                 if !pending_compact.is_empty() && compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
                     await_and_apply_compact(mut pending_compact, mut chainstate)?
@@ -937,7 +962,12 @@ priv fn ibd_sync_multi_core(
                     if hash_to_height.remove(bkey) is .Some(bh) {
                         remove_in_flight(mut peers[pi].in_flight, bh)
                         if bh >= target_connect {
+                            let add_len = frame.payload.len()
+                            if raw_reorder.get_view(bkey) is .Some(old_f) {
+                                reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
+                            }
                             let _ = raw_reorder.insert(bkey, move frame)
+                            reorder_bytes = reorder_bytes + add_len
                         }
                     }
                     continue
@@ -1152,6 +1182,7 @@ pub fn ibd_sync_multi_addrs(
 
         let attempt_cfg = IbdConfig {
             batch_window: cfg.batch_window,
+            reorder_budget_bytes: cfg.reorder_budget_bytes,
             max_header_rounds: cfg.max_header_rounds,
             max_blocks: rem_blocks,
             halving_interval: cfg.halving_interval,

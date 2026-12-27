@@ -93,10 +93,35 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
 
-            let hot_limit = match std.sys.Env.var("BLOODMONEY_HOT_LIMIT") {
+            // Unified memory budget (`BLOODMONEY_MEM_MB`, default 1024 MiB):
+            //   80% -> byte-tracked `utxo.hot` (`hot_bytes_limit`)
+            //   20% -> byte-budgeted `raw_reorder` (clamped to 32..256 MiB)
+            // Explicit `BLOODMONEY_HOT_LIMIT` or `BLOODMONEY_BATCH_WINDOW` overrides remain supported.
+            let mem_mb = match std.sys.Env.var("BLOODMONEY_MEM_MB") {
+                .Some(s) => std.num.parse_u64(s) ?? 1024u64,
+                .None => 1024u64,
+            }
+            let eff_mem_mb = if mem_mb < 64u64 { 64u64 } else { mem_mb }
+            let hot_limit_override = std.sys.Env.var("BLOODMONEY_HOT_LIMIT")
+            let hot_limit = match hot_limit_override {
                 .Some(s) => std.num.parse_u64(s) ?? 200_000u64,
                 .None => 200_000u64,
             }
+            let hot_bytes_limit = if hot_limit_override is .Some(_) {
+                0u64
+            } else {
+                ((eff_mem_mb * 80u64) / 100u64) * 1_048_576u64
+            }
+            let reorder_mb_raw = (eff_mem_mb * 20u64) / 100u64
+            let reorder_mb = if reorder_mb_raw < 32u64 {
+                32u64
+            } else if reorder_mb_raw > 256u64 {
+                256u64
+            } else {
+                reorder_mb_raw
+            }
+            let reorder_budget_bytes = reorder_mb * 1_048_576u64
+
             let cs = try {
                 btc.badblood.ChainState.open(utxo_dir, hot_limit, btc.badblood.DEFAULT_MAX_UNDO_DEPTH)?
             } catch {
@@ -106,6 +131,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
             defer cs.close()
+            cs.utxo.hot_bytes_limit = hot_bytes_limit
 
             let verify_scripts = match std.sys.Env.var("BLOODMONEY_ASSUMEVALID") {
                 .Some(v) => v == "0" || v == "false",
@@ -120,8 +146,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .None => 600u64,
             }
             let batch_window = match std.sys.Env.var("BLOODMONEY_BATCH_WINDOW") {
-                .Some(s) => std.num.parse_u64(s) ?? 32u64,
-                .None => 32u64,
+                .Some(s) => std.num.parse_u64(s) ?? 0u64,
+                .None => 0u64,
             }
             let max_reconnects = match std.sys.Env.var("BLOODMONEY_MAX_RECONNECTS") {
                 .Some(s) => std.num.parse_u64(s) ?? 10u64,
@@ -134,6 +160,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             let halving = if chain_id is btc.bloodline.ChainId.Regtest { 150u32 } else { 210_000u32 }
             let cfg = btc.veins.IbdConfig {
                 batch_window,
+                reorder_budget_bytes,
                 max_header_rounds,
                 max_blocks,
                 halving_interval: halving,

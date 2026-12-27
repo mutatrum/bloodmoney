@@ -157,3 +157,29 @@ test "GenUtxoStore background compaction replays concurrent spends and preserves
         assert reloaded.get(make_outpoint(999u32, 0u32))? is .Some(_)
     }
 }
+
+test "GenUtxoStore tracks hot_bytes and enforces hot_bytes_limit via should_flush" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_hot_bytes", 1000u64)?
+        defer store.close()
+        store.hot_bytes_limit = 400u64
+        assert !store.should_flush()
+        assert store.hot_bytes == 0u64
+
+        store.put(make_outpoint(1u32, 0u32), make_entry(100i64, 1u32))
+        store.put(make_outpoint(2u32, 0u32), make_entry(200i64, 1u32))
+        assert !store.should_flush()
+        store.put(make_outpoint(3u32, 0u32), make_entry(300i64, 1u32))
+        assert store.should_flush()
+
+        // Removing a hot-only coin reduces hot_bytes back below threshold.
+        store.spend_known(make_outpoint(3u32, 0u32), .None)
+        assert !store.should_flush()
+
+        store.put(make_outpoint(4u32, 0u32), make_entry(400i64, 1u32))
+        assert store.should_flush()
+        store.flush([4u8; 32], 4u32)?
+        assert store.hot_bytes == 0u64
+        assert !store.should_flush()
+    }
+}

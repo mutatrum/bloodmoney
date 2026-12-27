@@ -6,6 +6,7 @@ namespace btc.veins;
 @derive(std.Eq, std.Show)
 pub struct IbdConfig {
     pub batch_window: u64,
+    pub reorder_budget_bytes: u64 = 0u64,
     pub max_header_rounds: u64,
     pub max_blocks: u64,
     pub halving_interval: u32,
@@ -325,6 +326,7 @@ pub fn ibd_sync_from_addr(
         }
         let attempt_cfg = IbdConfig {
             batch_window: cfg.batch_window,
+            reorder_budget_bytes: cfg.reorder_budget_bytes,
             max_header_rounds: cfg.max_header_rounds,
             max_blocks: rem_blocks,
             halving_interval: cfg.halving_interval,

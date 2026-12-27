@@ -225,7 +225,27 @@ pub fn HeaderChain.tip_chainwork(c: HeaderChain) -> uint.U256 {
 }
 
 pub fn HeaderChain.contains(c: HeaderChain, hash: [u8; 32]) -> bool {
-    c.index.get_view(hash_to_u256(hash)) is .Some(_)
+    if !c.index.is_empty() {
+        return c.index.get_view(hash_to_u256(hash)) is .Some(_)
+    }
+    for n in c.nodes {
+        if n.hash == hash { return true }
+    }
+    false
+}
+
+/// Drops the hash -> node index map to reclaim ~250 MiB of RAM during block IBD once
+/// header sync is complete. Calling `add_header` later automatically rebuilds it via `ensure_index`.
+pub fn HeaderChain.trim_index(mut c: HeaderChain) {
+    let _ = std.mem.replace(mut c.index, Map.new<uint.U256, u64>())
+}
+
+/// Rebuilds `c.index` from `c.nodes` if it was previously trimmed via `trim_index`.
+pub fn HeaderChain.ensure_index(mut c: HeaderChain) {
+    if !c.index.is_empty() || c.nodes.is_empty() { return }
+    for i in 0u64..c.nodes.len() {
+        let _ = c.index.insert(hash_to_u256(c.nodes[i].hash), i)
+    }
 }
 
 /// Walks back `steps` ancestors from `idx` (clamped at genesis).
@@ -315,6 +335,7 @@ pub fn HeaderChain.add_header(
     header: btc.wire.Header,
     now_unix: u32,
 ) -> bool fails { HeaderError } {
+    c.ensure_index()
     let hash = header.block_hash()
     let hash_key = hash_to_u256(hash)
     if c.index.get_view(hash_key) is .Some(_) {

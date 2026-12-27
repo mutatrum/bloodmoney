@@ -595,6 +595,20 @@ priv fn vec_contains_u64(v: [u64], x: u64) -> bool {
     false
 }
 
+priv fn hot_delta_approx_bytes(d: HotDelta) -> u64 {
+    match d {
+        HotDelta.Put(e) => match e.script_pubkey {
+            ScriptBuf.Inline { .. } => 144u64,
+            ScriptBuf.Heap(v) => 144u64 + v.len() + 32u64,
+        },
+        HotDelta.Restore(e) => match e.script_pubkey {
+            ScriptBuf.Inline { .. } => 144u64,
+            ScriptBuf.Heap(v) => 144u64 + v.len() + 32u64,
+        },
+        HotDelta.Spent { .. } => 112u64,
+    }
+}
+
 /// Pruned two-tier generational UTXO store (linear because it owns `std.ReadMap` handles).
 pub linear struct GenUtxoStore {
     pub dir: str,
@@ -602,6 +616,8 @@ pub linear struct GenUtxoStore {
     pub tip_height: u32,
     pub next_seg_id: u64,
     pub hot_limit: u64,
+    pub hot_bytes: u64,
+    pub hot_bytes_limit: u64,
     pub hot: Map<OutPointKey, HotDelta>,
     pub segments: Vec<ColdSegment>,
     pub compacting_ids: Vec<u64>,
@@ -610,7 +626,7 @@ pub linear struct GenUtxoStore {
 
 pub fn GenUtxoStore.close(move store: GenUtxoStore) {
     let GenUtxoStore {
-        dir, tip_hash, tip_height, next_seg_id, hot_limit, hot, segments,
+        dir, tip_hash, tip_height, next_seg_id, hot_limit, hot_bytes, hot_bytes_limit, hot, segments,
         compacting_ids, compaction_delta_log,
     } = store
     let _ = dir
@@ -618,10 +634,22 @@ pub fn GenUtxoStore.close(move store: GenUtxoStore) {
     let _ = tip_height
     let _ = next_seg_id
     let _ = hot_limit
+    let _ = hot_bytes
+    let _ = hot_bytes_limit
     let _ = hot
     let _ = compacting_ids
     let _ = compaction_delta_log
     segments.drain_with { move seg => seg.close_quiet() }
+}
+
+/// Returns `true` when the hot tier has reached its configured RAM budget (`hot_bytes_limit`
+/// when non-zero, otherwise entry-count `hot_limit`).
+pub fn GenUtxoStore.should_flush(store: GenUtxoStore) -> bool {
+    if store.hot_bytes_limit > 0u64 {
+        store.hot_bytes >= store.hot_bytes_limit
+    } else {
+        store.hot.len() >= store.hot_limit
+    }
 }
 
 priv fn write_manifest(
@@ -660,6 +688,8 @@ pub fn GenUtxoStore.open(
                 tip_height: 0u32,
                 next_seg_id: 1u64,
                 hot_limit,
+                hot_bytes: 0u64,
+                hot_bytes_limit: 0u64,
                 hot: Map.new<OutPointKey, HotDelta>(),
                 segments: Vec.new_linear<ColdSegment>(),
                 compacting_ids: Vec.new<u64>(),
@@ -712,6 +742,8 @@ pub fn GenUtxoStore.open(
         tip_height,
         next_seg_id,
         hot_limit,
+        hot_bytes: 0u64,
+        hot_bytes_limit: 0u64,
         hot: Map.new<OutPointKey, HotDelta>(),
         segments,
         compacting_ids: Vec.new<u64>(),
@@ -824,17 +856,34 @@ pub fn GenUtxoStore.get(
     store.get_cold_only(key)?
 }
 
+priv fn GenUtxoStore.hot_insert(mut store: GenUtxoStore, key: OutPointKey, move delta: HotDelta) {
+    let add_b = hot_delta_approx_bytes(delta)
+    if store.hot.get_view(key) is .Some(old) {
+        let old_b = hot_delta_approx_bytes(old)
+        store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
+    }
+    let _ = store.hot.insert(key, move delta)
+    store.hot_bytes = store.hot_bytes + add_b
+}
+
+priv fn GenUtxoStore.hot_remove(mut store: GenUtxoStore, key: OutPointKey) {
+    if store.hot.remove(key) is .Some(old) {
+        let old_b = hot_delta_approx_bytes(old)
+        store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
+    }
+}
+
 /// Inserts a newly created unspent output in the hot tier (fast path: skips cold-restore search on flush).
 pub fn GenUtxoStore.put(mut store: GenUtxoStore, outpoint: btc.wire.OutPoint, move entry: UtxoEntry) {
     let key = OutPointKey.from_outpoint(outpoint)
-    let _ = store.hot.insert(key, HotDelta.Put(move entry))
+    store.hot_insert(key, HotDelta.Put(move entry))
 }
 
 /// Restores a previously spent output during a reorg (`disconnect_tip`): flush checks cold segments
 /// to clear its spent bit in-place if it still resides in a cold segment.
 pub fn GenUtxoStore.restore(mut store: GenUtxoStore, outpoint: btc.wire.OutPoint, move entry: UtxoEntry) {
     let key = OutPointKey.from_outpoint(outpoint)
-    let _ = store.hot.insert(key, HotDelta.Restore(move entry))
+    store.hot_insert(key, HotDelta.Restore(move entry))
 }
 
 /// Marks an already-resolved output spent in O(1) RAM without re-searching cold segments.
@@ -848,10 +897,10 @@ pub fn GenUtxoStore.spend_known(
     let key = OutPointKey.from_outpoint(outpoint)
     match cold_loc {
         .Some((seg_id, slot)) => {
-            let _ = store.hot.insert(key, HotDelta.Spent { seg_id, slot })
+            store.hot_insert(key, HotDelta.Spent { seg_id, slot })
         },
         .None => {
-            let _ = store.hot.remove(key)
+            store.hot_remove(key)
         },
     }
 }
@@ -875,10 +924,10 @@ pub fn GenUtxoStore.spend(
     }
     match cold_loc {
         .Some((seg_id, slot)) => {
-            let _ = store.hot.insert(key, HotDelta.Spent { seg_id, slot })
+            store.hot_insert(key, HotDelta.Spent { seg_id, slot })
         },
         .None => {
-            let _ = store.hot.remove(key)
+            store.hot_remove(key)
         },
     }
     existing
@@ -1238,6 +1287,7 @@ pub fn GenUtxoStore.flush_defer_compact(
     let has_bg = !store.compacting_ids.is_empty()
     let new_puts = Vec.new<KeyedEntry>()
     let old_hot = std.mem.replace(mut store.hot, Map.new<OutPointKey, HotDelta>())
+    store.hot_bytes = 0u64
     for (key, delta) in move old_hot.into_entries() {
         match move delta {
             HotDelta.Spent { seg_id, slot } => {
