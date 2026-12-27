@@ -1,0 +1,252 @@
+/// Core-compatible archival flat block store (`blocks/blkNNNNN.dat` + `block_index.bin`).
+/// Record format matches Bitcoin Core's un-XORed `blk*.dat` layout:
+///   `[4B network magic][4B LE block size][raw serialized block bytes]`
+/// Default rollover size matches Core's `MAX_BLOCKFILE_SIZE` (128 MiB = 134,217,728 bytes).
+namespace btc.written;
+
+pub const DEFAULT_MAX_BLK_FILE_SIZE: u64 = 134_217_728u64 // 128 MiB
+priv const BLK_INDEX_REC_LEN: u64 = 48u64 // 32 hash + 4 file_num + 8 data_offset + 4 data_len
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BlockLoc {
+    pub file_num: u32,
+    pub data_offset: u64,
+    pub data_len: u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ArchiveError {
+    CorruptIndex,
+    CorruptBlockFile,
+}
+
+priv fn format_blk_filename(dir: str, file_num: u32) -> str {
+    let n = file_num.to_u64()
+    let d4 = (n / 10000u64) % 10u64
+    let d3 = (n / 1000u64) % 10u64
+    let d2 = (n / 100u64) % 10u64
+    let d1 = (n / 10u64) % 10u64
+    let d0 = n % 10u64
+    "$dir/blk${d4}${d3}${d2}${d1}${d0}.dat"
+}
+
+priv fn blk_index_path(dir: str) -> str {
+    "$dir/block_index.bin"
+}
+
+/// Core-compatible flat block archive with O(1) hash -> `(file_num, offset, len)` index
+/// and `pread`-based random reads (zero mmap address-space overhead).
+pub struct BlockArchive {
+    pub dir: str,
+    pub magic: [u8; 4],
+    pub max_file_size: u64,
+    pub cur_file_num: u32,
+    pub cur_file_size: u64,
+    pub index: Map<uint.U256, BlockLoc>,
+}
+
+/// Opens an existing block archive in `dir` (loading `block_index.bin`), or creates a fresh one.
+pub fn BlockArchive.open(
+    dir: str,
+    magic: [u8; 4],
+    max_file_size: u64,
+) -> BlockArchive needs { std.sys.Fs } fails { std.sys.IoError, ArchiveError } {
+    create_dir_if_missing(dir)
+    let eff_max = if max_file_size == 0u64 { DEFAULT_MAX_BLK_FILE_SIZE } else { max_file_size }
+    let index = Map.new<uint.U256, BlockLoc>()
+    let cur_file_num = 0u32
+    let cur_file_size = 0u64
+
+    let raw = std.bytes.Bytes.new()
+    let read_res = try std.sys.Fs.read_into(blk_index_path(dir), mut raw)
+    if read_res is .Ok(_) {
+        let buf = raw.view_of()
+        if (buf.len % BLK_INDEX_REC_LEN) != 0u64 {
+            fail ArchiveError.CorruptIndex
+        }
+        let count = buf.len / BLK_INDEX_REC_LEN
+        for i in 0u64..count {
+            let base = i * BLK_INDEX_REC_LEN
+            let h: [u8; 32] = [0u8; 32]
+            for b in 0u64..32u64 { h[b] = buf[base + b] }
+            let fnum = read_u32_at(buf, base + 32u64)
+            let doff = read_u64_at(buf, base + 36u64)
+            let dlen = read_u32_at(buf, base + 44u64)
+            let _ = index.insert(
+                uint.U256.from_le_bytes(h),
+                BlockLoc { file_num: fnum, data_offset: doff, data_len: dlen },
+            )
+            let end_off = doff + dlen.to_u64()
+            if fnum > cur_file_num {
+                cur_file_num = fnum
+                cur_file_size = end_off
+            } else if fnum == cur_file_num && end_off > cur_file_size {
+                cur_file_size = end_off
+            }
+        }
+    }
+
+    BlockArchive {
+        dir: dir.clone(),
+        magic,
+        max_file_size: eff_max,
+        cur_file_num,
+        cur_file_size,
+        index,
+    }
+}
+
+pub fn BlockArchive.contains(a: BlockArchive, block_hash: [u8; 32]) -> bool {
+    a.index.get_view(uint.U256.from_le_bytes(block_hash)) is .Some(_)
+}
+
+pub fn BlockArchive.len(a: BlockArchive) -> u64 {
+    a.index.len()
+}
+
+/// Appends a raw serialized block to the active `blkNNNNN.dat` file (rolling over at `max_file_size`)
+/// and persists its 48-byte index entry to `block_index.bin`. Idempotent if `block_hash` is already stored.
+pub fn BlockArchive.put_raw_block(
+    mut a: BlockArchive,
+    block_hash: [u8; 32],
+    raw_block: [u8],
+) -> BlockLoc needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = uint.U256.from_le_bytes(block_hash)
+    if a.index.get_view(key) is .Some(existing) {
+        return existing.to_owned()
+    }
+
+    let rec_total = 8u64 + raw_block.len
+    if a.cur_file_size > 0u64 && a.cur_file_size + rec_total > a.max_file_size {
+        a.cur_file_num = a.cur_file_num + 1u32
+        a.cur_file_size = 0u64
+    }
+
+    let path = format_blk_filename(a.dir, a.cur_file_num)
+    let data_offset = a.cur_file_size + 8u64
+    {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let hdr = std.bytes.Bytes.with_capacity(8u64)
+        let mag: [u8] = a.magic
+        hdr.push_bytes(mag)
+        hdr.push_u32_le(raw_block.len.to_u32())
+        std.sys.Fs.write_all(fd, hdr.view_of())?
+        std.sys.Fs.write_all(fd, raw_block)?
+    }
+    a.cur_file_size = a.cur_file_size + rec_total
+
+    let loc = BlockLoc {
+        file_num: a.cur_file_num,
+        data_offset,
+        data_len: raw_block.len.to_u32(),
+    }
+    {
+        let idx_fd = std.sys.Fs.open(blk_index_path(a.dir), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move idx_fd)
+        let rec = std.bytes.Bytes.with_capacity(BLK_INDEX_REC_LEN)
+        btc.wire.write_hash32(mut rec, block_hash)
+        rec.push_u32_le(loc.file_num)
+        rec.push_u64_le(loc.data_offset)
+        rec.push_u32_le(loc.data_len)
+        std.sys.Fs.write_all(idx_fd, rec.view_of())?
+    }
+    let _ = a.index.insert(key, loc)
+    loc
+}
+
+/// Reads the raw serialized block bytes for `block_hash` using O(1) `pread` (`read_at`).
+pub fn BlockArchive.get_raw_block(
+    a: BlockArchive,
+    block_hash: [u8; 32],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, ArchiveError } {
+    let key = uint.U256.from_le_bytes(block_hash)
+    let .Some(loc_v) = a.index.get_view(key) else { return .None }
+    let loc = loc_v.to_owned()
+    let path = format_blk_filename(a.dir, loc.file_num)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let want = loc.data_len.to_u64()
+    let out = std.bytes.Bytes.with_capacity(want)
+    let got = std.sys.Fs.read_at(fd, loc.data_offset, want, mut out)?
+    if got != want {
+        fail ArchiveError.CorruptBlockFile
+    }
+    .Some(out.into_vec())
+}
+
+/// Rebuilds `block_index.bin` by scanning existing Bitcoin Core-format `blk00000.dat`, `blk00001.dat`, ...
+/// files in `dir` sequentially (enables offline import/reindex from a Core `blocks/` directory).
+pub fn BlockArchive.reindex_from_blk_files(
+    dir: str,
+    magic: [u8; 4],
+    max_file_size: u64,
+) -> BlockArchive needs { std.sys.Fs } fails { std.sys.IoError, ArchiveError } {
+    create_dir_if_missing(dir)
+    let eff_max = if max_file_size == 0u64 { DEFAULT_MAX_BLK_FILE_SIZE } else { max_file_size }
+    let index = Map.new<uint.U256, BlockLoc>()
+    let idx_buf = std.bytes.Bytes.new()
+    let cur_file_num = 0u32
+    let cur_file_size = 0u64
+    let fnum = 0u32
+
+    loop {
+        let path = format_blk_filename(dir, fnum)
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(fd) = move fd_opt else { break }
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let fsize = std.sys.Fs.size(fd)?
+        let pos = 0u64
+        let hdr_buf = std.bytes.Bytes.with_capacity(88u64)
+        while pos + 8u64 <= fsize {
+            hdr_buf.clear()
+            let got8 = std.sys.Fs.read_at(fd, pos, 8u64, mut hdr_buf)?
+            if got8 < 8u64 { break }
+            let hb = hdr_buf.view_of()
+            // Skip zero-padding (Core pre-allocates trailing zeros in blk*.dat files).
+            if hb[0u64] == 0u8 && hb[1u64] == 0u8 && hb[2u64] == 0u8 && hb[3u64] == 0u8 {
+                break
+            }
+            if hb[0u64] != magic[0u64] || hb[1u64] != magic[1u64] || hb[2u64] != magic[2u64] || hb[3u64] != magic[3u64] {
+                fail ArchiveError.CorruptBlockFile
+            }
+            let dlen = read_u32_at(hb, 4u64)
+            let doff = pos + 8u64
+            if dlen < 80u32 || doff + dlen.to_u64() > fsize {
+                fail ArchiveError.CorruptBlockFile
+            }
+            hdr_buf.clear()
+            let got80 = std.sys.Fs.read_at(fd, doff, 80u64, mut hdr_buf)?
+            if got80 < 80u64 { fail ArchiveError.CorruptBlockFile }
+            let bhash = btc.wire.sha256d(hdr_buf.view_of())
+            let key = uint.U256.from_le_bytes(bhash)
+            let loc = BlockLoc { file_num: fnum, data_offset: doff, data_len: dlen }
+            if index.get_view(key) is .None {
+                let _ = index.insert(key, loc)
+                btc.wire.write_hash32(mut idx_buf, bhash)
+                idx_buf.push_u32_le(loc.file_num)
+                idx_buf.push_u64_le(loc.data_offset)
+                idx_buf.push_u32_le(loc.data_len)
+            }
+            pos = doff + dlen.to_u64()
+        }
+        cur_file_num = fnum
+        cur_file_size = pos
+        fnum = fnum + 1u32
+    }
+
+    std.sys.Fs.write_atomic(blk_index_path(dir), idx_buf.view_of())?
+    BlockArchive {
+        dir: dir.clone(),
+        magic,
+        max_file_size: eff_max,
+        cur_file_num,
+        cur_file_size,
+        index,
+    }
+}

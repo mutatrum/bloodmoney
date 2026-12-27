@@ -1,0 +1,62 @@
+namespace btc.written;
+
+priv fn make_dummy_raw_block(nonce: u32, extra_bytes: u64) -> ([u8; 32], Vec<u8>) {
+    let hdr = btc.wire.Header {
+        version: 1i32,
+        prev_block: [0x11u8; 32],
+        merkle_root: [0x22u8; 32],
+        time: 1_700_000_000u32 + nonce,
+        bits: 0x1d00_ffffu32,
+        nonce,
+    }
+    let out = std.bytes.Bytes.with_capacity(80u64 + extra_bytes)
+    hdr.encode(mut out)
+    for i in 0u64..extra_bytes {
+        out.push_byte((i & 0xffu64).to_u8())
+    }
+    (hdr.block_hash(), out.into_vec())
+}
+
+test "BlockArchive writes Core-format blkNNNNN.dat with rollover, pread lookup, and offline reindex" {
+    let magic: [u8; 4] = [0xf9u8, 0xbeu8, 0xb4u8, 0xd9u8]
+    provide { std.sys.MemFs } {
+        // Use a tiny 256-byte max_file_size to force rollover across blk00000.dat -> blk00001.dat -> blk00002.dat.
+        let arch = BlockArchive.open("arch_blocks", magic, 256u64)?
+        let (h1, b1) = make_dummy_raw_block(1u32, 100u64) // 180B + 8B hdr = 188B -> blk00000.dat
+        let (h2, b2) = make_dummy_raw_block(2u32, 100u64) // 188B -> rolls over to blk00001.dat
+        let (h3, b3) = make_dummy_raw_block(3u32, 40u64)  // 120B -> rolls over to blk00002.dat
+
+        let l1 = arch.put_raw_block(h1, b1.view_of())?
+        let l2 = arch.put_raw_block(h2, b2.view_of())?
+        let l3 = arch.put_raw_block(h3, b3.view_of())?
+        assert l1.file_num == 0u32
+        assert l2.file_num == 1u32
+        assert l3.file_num == 2u32
+        assert arch.len() == 3u64
+
+        // Idempotent re-put returns exact same location without duplicating.
+        let l2_dup = arch.put_raw_block(h2, b2.view_of())?
+        assert l2_dup == l2
+        assert arch.len() == 3u64
+
+        // Random pread lookups match byte-for-byte.
+        assert arch.get_raw_block(h1)? == .Some(b1.clone())
+        assert arch.get_raw_block(h2)? == .Some(b2.clone())
+        assert arch.get_raw_block(h3)? == .Some(b3.clone())
+        assert arch.get_raw_block([0xffu8; 32])? is .None
+
+        // Reopen from persisted block_index.bin.
+        let reopened = BlockArchive.open("arch_blocks", magic, 256u64)?
+        assert reopened.len() == 3u64
+        assert reopened.cur_file_num == 2u32
+        assert reopened.get_raw_block(h2)? == .Some(b2.clone())
+
+        // Delete block_index.bin and rebuild from Core-format blk00000..00002.dat!
+        std.sys.Fs.remove("arch_blocks/block_index.bin")?
+        let reindexed = BlockArchive.reindex_from_blk_files("arch_blocks", magic, 256u64)?
+        assert reindexed.len() == 3u64
+        assert reindexed.get_raw_block(h1)? == .Some(b1)
+        assert reindexed.get_raw_block(h2)? == .Some(b2)
+        assert reindexed.get_raw_block(h3)? == .Some(b3)
+    }
+}
