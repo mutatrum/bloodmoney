@@ -1,0 +1,267 @@
+/// BIP325 Signet block signature verification and 64-byte tx malleability check.
+namespace btc.bloodtest;
+
+priv const SIGNET_HEADER: [u8; 4] = [0xecu8, 0xc7u8, 0xdau8, 0xa2u8]
+
+/// Default Bitcoin Signet 1-of-2 multisig challenge script (hex).
+pub const DEFAULT_SIGNET_CHALLENGE_HEX: str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"
+
+/// Returns the default Bitcoin Signet challenge script bytes.
+pub fn default_signet_challenge() -> Vec<u8> {
+    match try std.enc.hex_decode_vec(DEFAULT_SIGNET_CHALLENGE_HEX) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+/// Appends a canonical Bitcoin script data push for `data` to `out`.
+priv fn push_script_data(mut out: Vec<u8>, data: [u8]) {
+    let n = data.len
+    if n < 0x4cu64 {
+        out.push(n.to_u8())
+    } else if n <= 0xffu64 {
+        out.push(0x4cu8)
+        out.push(n.to_u8())
+    } else if n <= 0xffffu64 {
+        out.push(0x4du8)
+        out.push((n & 0xffu64).to_u8())
+        out.push(((n >> 8u64) & 0xffu64).to_u8())
+    } else {
+        out.push(0x4eu8)
+        out.push((n & 0xffu64).to_u8())
+        out.push(((n >> 8u64) & 0xffu64).to_u8())
+        out.push(((n >> 16u64) & 0xffu64).to_u8())
+        out.push(((n >> 24u64) & 0xffu64).to_u8())
+    }
+    for i in 0u64..n {
+        out.push(data[i])
+    }
+}
+
+/// Extracts and clears the first BIP325 signet commitment section (`0xec 0xc7 0xda 0xa2` + data)
+/// from a coinbase witness-commitment `script_pubkey`.
+/// Returns `(found, solution_bytes, cleared_script)`.
+pub fn fetch_and_clear_signet_commitment(script: [u8]) -> (bool, Vec<u8>, Vec<u8>) {
+    let replacement = Vec.with_capacity<u8>(script.len)
+    let solution = Vec.new<u8>()
+    let found = false
+    let pc = 0u64
+
+    while pc < script.len {
+        let op = script[pc]
+        pc = pc + 1u64
+        if op > 0x00u8 && op <= 0x4eu8 {
+            let push_len = if op < 0x4cu8 {
+                op.to_u64()
+            } else if op == 0x4cu8 {
+                if pc >= script.len { break }
+                let l = script[pc].to_u64()
+                pc = pc + 1u64
+                l
+            } else if op == 0x4du8 {
+                if pc + 2u64 > script.len { break }
+                let l = script[pc].to_u64() | (script[pc + 1u64].to_u64() << 8u64)
+                pc = pc + 2u64
+                l
+            } else {
+                if pc + 4u64 > script.len { break }
+                let l = script[pc].to_u64()
+                    | (script[pc + 1u64].to_u64() << 8u64)
+                    | (script[pc + 2u64].to_u64() << 16u64)
+                    | (script[pc + 3u64].to_u64() << 24u64)
+                pc = pc + 4u64
+                l
+            }
+            if pc + push_len > script.len { break }
+            let data = script[pc..pc + push_len]
+            pc = pc + push_len
+
+            if !found
+                && data.len > 4u64
+                && data[0u64] == SIGNET_HEADER[0u64]
+                && data[1u64] == SIGNET_HEADER[1u64]
+                && data[2u64] == SIGNET_HEADER[2u64]
+                && data[3u64] == SIGNET_HEADER[3u64]
+            {
+                for i in 4u64..data.len {
+                    solution.push(data[i])
+                }
+                let hdr_slice: [u8] = SIGNET_HEADER
+                push_script_data(mut replacement, hdr_slice)
+                found = true
+            } else if data.len > 0u64 {
+                push_script_data(mut replacement, data)
+            } else {
+                replacement.push(0x00u8)
+            }
+        } else {
+            replacement.push(op)
+        }
+    }
+
+    if found {
+        (true, solution, replacement)
+    } else {
+        let orig = Vec.with_capacity<u8>(script.len)
+        for i in 0u64..script.len { orig.push(script[i]) }
+        (false, solution, orig)
+    }
+}
+
+/// Finds the last BIP141 witness commitment output index in `coinbase` (if any).
+priv fn witness_commitment_index(coinbase: btc.wire.Tx) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..coinbase.outputs.len() {
+        let spk = coinbase.outputs[i].script_pubkey.view_of()
+        if spk.len >= 38u64
+            && spk[0u64] == 0x6au8
+            && spk[1u64] == 0x24u8
+            && spk[2u64] == 0xaau8
+            && spk[3u64] == 0x21u8
+            && spk[4u64] == 0xa9u8
+            && spk[5u64] == 0xedu8
+        {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Constructs the synthetic BIP325 `(tx_to_spend, tx_spending)` pair for `block` and `challenge`.
+/// Returns `.None` if the block has no coinbase, no witness commitment, or a malformed solution.
+pub fn build_signet_txs(
+    block: btc.wire.Block,
+    challenge: [u8],
+) -> Option<(btc.wire.Tx, btc.wire.Tx)> {
+    if block.txs.is_empty() { return .None }
+    let modified_cb = block.txs[0u64].clone()
+    let .Some(cidx) = witness_commitment_index(modified_cb) else { return .None }
+
+    let (found, solution, cleared) = fetch_and_clear_signet_commitment(
+        modified_cb.outputs[cidx].script_pubkey.view_of(),
+    )
+    if found {
+        modified_cb.outputs[cidx].script_pubkey = move cleared
+    }
+
+    let spend_script_sig = Vec.new<u8>()
+    let spend_witness = Vec.new<Vec<u8>>()
+    if found {
+        let cur = btc.wire.Cursor.new()
+        let sol_view = solution.view_of()
+        let parsed_ok = try {
+            spend_script_sig = btc.wire.read_var_bytes(sol_view, mut cur, btc.wire.MAX_BLOCK_SERIALIZED_SIZE)?
+            let wit_count = btc.wire.read_compact_size(sol_view, mut cur)?
+            for _ in 0u64..wit_count {
+                let item = btc.wire.read_var_bytes(sol_view, mut cur, btc.wire.MAX_BLOCK_SERIALIZED_SIZE)?
+                spend_witness.push(move item)
+            }
+            cur.remaining(sol_view) == 0u64
+        } catch {
+            _ => false,
+        }
+        if !parsed_ok { return .None }
+    }
+
+    // Compute modified merkle root with the cleared coinbase txid.
+    let leaves = Vec.with_capacity<[u8; 32]>(block.txs.len())
+    leaves.push(modified_cb.txid())
+    let ti = 1u64
+    while ti < block.txs.len() {
+        leaves.push(block.txs[ti].txid())
+        ti = ti + 1u64
+    }
+    let signet_merkle = btc.wire.compute_merkle_root(leaves.view_of()).root
+
+    // Build 72-byte block_data = version (4) || prev_block (32) || signet_merkle (32) || time (4).
+    let block_data = std.bytes.Bytes.with_capacity(72u64)
+    btc.wire.write_i32_le(mut block_data, block.header.version)
+    btc.wire.write_hash32(mut block_data, block.header.prev_block)
+    btc.wire.write_hash32(mut block_data, signet_merkle)
+    block_data.push_u32_le(block.header.time)
+
+    let to_spend_sig = Vec.with_capacity<u8>(74u64)
+    to_spend_sig.push(0x00u8) // OP_0
+    push_script_data(mut to_spend_sig, block_data.view_of())
+
+    let to_spend_in = Vec.new<btc.wire.TxIn>()
+    to_spend_in.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+        script_sig: move to_spend_sig,
+        sequence: 0u32,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let chal_vec = Vec.with_capacity<u8>(challenge.len)
+    for i in 0u64..challenge.len { chal_vec.push(challenge[i]) }
+    let to_spend_out = Vec.new<btc.wire.TxOut>()
+    to_spend_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: move chal_vec })
+    let tx_to_spend = btc.wire.Tx {
+        version: 0i32,
+        inputs: to_spend_in,
+        outputs: to_spend_out,
+        lock_time: 0u32,
+    }
+
+    let spending_in = Vec.new<btc.wire.TxIn>()
+    spending_in.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: tx_to_spend.txid(), vout: 0u32 },
+        script_sig: move spend_script_sig,
+        sequence: 0u32,
+        witness: move spend_witness,
+    })
+    let op_ret = Vec.new<u8>()
+    op_ret.push(0x6au8) // OP_RETURN
+    let spending_out = Vec.new<btc.wire.TxOut>()
+    spending_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: move op_ret })
+    let tx_spending = btc.wire.Tx {
+        version: 0i32,
+        inputs: spending_in,
+        outputs: spending_out,
+        lock_time: 0u32,
+    }
+
+    .Some((move tx_to_spend, move tx_spending))
+}
+
+/// Verifies a BIP325 Signet block's signature against `challenge` (using P2SH | WITNESS | DERSIG | NULLDUMMY).
+pub fn verify_signet_block_solution(
+    block: btc.wire.Block,
+    challenge: [u8],
+) -> bool needs { Sigs } {
+    let .Some((tx_to_spend, tx_spending)) = build_signet_txs(block, challenge) else {
+        return false
+    }
+    let spent_coins = Vec.new<SpentCoin>()
+    spent_coins.push(SpentCoin {
+        value: 0i64,
+        height: 0u32,
+        is_coinbase: false,
+        script_pubkey: tx_to_spend.outputs[0u64].script_pubkey.clone(),
+    })
+    let flags = ScriptFlags {
+        p2sh: true,
+        dersig: true,
+        low_s: false,
+        nulldummy: true,
+        cltv: false,
+        csv: false,
+        witness: true,
+        minimaldata: false,
+        minimalif: false,
+        nullfail: false,
+        taproot: false,
+    }
+    let cache = PrecomputedTxData.empty()
+    match try verify_script_cached(tx_spending, 0u64, spent_coins.view_of(), flags, mut cache) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Returns `true` if `tx`'s stripped (non-witness) serialized size is exactly 64 bytes
+/// (vulnerable to Merkle leaf/inner-node confusion without the 64-byte ban).
+pub fn is_malleable_64byte_tx(tx: btc.wire.Tx) -> bool {
+    let buf = std.bytes.Bytes.new()
+    tx.encode_legacy(mut buf)
+    buf.len() == 64u64
+}
