@@ -37,12 +37,35 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
     let gen_hex = btc.wire.hash_to_display_hex(params.genesis.block_hash())
     std.sys.Stdio.write_out("bloodmoney chain=$chain_name genesis=$gen_hex\n")?
 
+    let datadir = std.sys.Env.var("BLOODMONEY_DATADIR") ?? "bloodmoney_data"
+    let headers_path = "$datadir/headers.bin"
+    let peers_path = "$datadir/peers.txt"
+    let utxo_dir = "$datadir/utxo"
+    let _ = try {
+        std.sys.Fs.create_dir(datadir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
     let addrs = Vec.new<std.sys.SocketAddr>()
     if std.sys.Env.var("BLOODMONEY_PEERS") is .Some(raw_peers) {
         parse_peer_list(raw_peers, mut addrs)
     }
     if std.sys.Env.var("BLOODMONEY_PEER") is .Some(raw_peer) {
         parse_peer_list(raw_peer, mut addrs)
+    }
+    let cached_peers = btc.veins.load_cached_peers(peers_path)
+    if !cached_peers.is_empty() {
+        std.sys.Stdio.write_out("Loaded ${cached_peers.len()} cached peer(s) from $peers_path.\n")?
+        for cp in cached_peers {
+            let dup = for a in addrs {
+                if a == cp { break true }
+            } else {
+                false
+            }
+            if !dup { addrs.push(cp) }
+        }
     }
     let use_dns_seeds = match std.sys.Env.var("BLOODMONEY_DNS_SEEDS") {
         .Some(v) => v == "1" || v == "true",
@@ -52,7 +75,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
         let seed_addrs = btc.veins.resolve_seed_peers(chain_id, params.default_port, 64u64)
         std.sys.Stdio.write_out("Resolved ${seed_addrs.len()} DNS seed peer(s) for $chain_name.\n")?
         for sa in seed_addrs {
-            addrs.push(sa)
+            let dup = for a in addrs {
+                if a == sa { break true }
+            } else {
+                false
+            }
+            if !dup { addrs.push(sa) }
         }
     }
 
@@ -72,16 +100,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
     }
     let addr = addrs[0u64]
     {
-            let datadir = std.sys.Env.var("BLOODMONEY_DATADIR") ?? "bloodmoney_data"
-            let headers_path = "$datadir/headers.bin"
-            let utxo_dir = "$datadir/utxo"
-            let _ = try {
-                std.sys.Fs.create_dir(datadir)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-
             let header_chain = try {
                 btc.bloodline.HeaderChain.load_from_file(params.clone(), headers_path)?
             } catch {
@@ -168,6 +186,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 progress_every,
                 now_unix: 0u32,
                 headers_path: headers_path.clone(),
+                peers_path: peers_path.clone(),
                 max_reconnects,
             }
 
