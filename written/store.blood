@@ -455,6 +455,57 @@ priv fn sort_keyed_entries(mut items: Vec<KeyedEntry>) {
     }
 }
 
+priv const STREAM_BUF_BYTES: u64 = 1_047_200u64 // 23,800 * 44B (~1 MiB, exact multiple of INDEX_REC_LEN)
+
+priv fn flush_stream_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !buf.is_empty() {
+        std.sys.Fs.write_all(fd, buf.view_of())?
+        buf.clear()
+    }
+}
+
+priv fn stream_copy_file(src_path: str, dst_fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move src_fd)
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+    let pos = 0u64
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(src_fd, pos, STREAM_BUF_BYTES, mut chunk)?
+        if n == 0u64 { break }
+        std.sys.Fs.write_all(dst_fd, chunk.view_of())?
+        pos = pos + n
+    }
+}
+
+priv fn stream_copy_index_adjusted(
+    src_path: str,
+    dst_fd: std.os.Fd,
+    delta: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move src_fd)
+    let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+    let out = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+    let pos = 0u64
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(src_fd, pos, STREAM_BUF_BYTES, mut chunk)?
+        if n == 0u64 { break }
+        let ib = chunk.view_of()
+        let recs = n / INDEX_REC_LEN
+        out.clear()
+        for r in 0u64..recs {
+            let base = r * INDEX_REC_LEN
+            out.push_bytes(ib[base..base + 36u64])
+            let old_off = read_u64_at(ib, base + 36u64)
+            out.push_u64_le(old_off - delta)
+        }
+        std.sys.Fs.write_all(dst_fd, out.view_of())?
+        pos = pos + n
+    }
+}
+
 priv fn write_cold_segment(
     dir: str,
     id: u64,
@@ -464,29 +515,53 @@ priv fn write_cold_segment(
     let count = items.len()
     let data_base = SEG_HEADER_LEN + count * INDEX_REC_LEN
 
-    let payload = std.bytes.Bytes.new()
-    let offsets = Vec.with_capacity<u64>(count)
-    for item in items {
-        offsets.push(data_base + payload.len())
-        btc.wire.write_i64_le(mut payload, item.entry.value)
-        let hc = (item.entry.height << 1u32) | (if item.entry.is_coinbase { 1u32 } else { 0u32 })
-        payload.push_u32_le(hc)
-        item.entry.script_pubkey.write_var_bytes(mut payload)
+    let bin_tmp = "$dir/seg_$id.bin.tmp"
+    let pay_tmp = "$dir/seg_$id.pay.tmp"
+    defer remove_file_quiet(pay_tmp)
+
+    {
+        let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move bin_fd)
+        let pay_fd = std.sys.Fs.open(pay_tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move pay_fd)
+
+        let idx_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+        let pay_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+        let mag: [u8] = SEG_MAGIC
+        idx_buf.push_bytes(mag)
+        idx_buf.push_u64_le(count)
+
+        let pay_written = 0u64
+        for item in items {
+            let off = data_base + pay_written + pay_buf.len()
+            let tx_b = item.key.txid.to_le_bytes()
+            btc.wire.write_hash32(mut idx_buf, tx_b)
+            idx_buf.push_u32_le(item.key.vout)
+            idx_buf.push_u64_le(off)
+            if idx_buf.len() >= STREAM_BUF_BYTES {
+                flush_stream_buf(bin_fd, mut idx_buf)?
+            }
+
+            btc.wire.write_i64_le(mut pay_buf, item.entry.value)
+            let hc = (item.entry.height << 1u32) | (if item.entry.is_coinbase { 1u32 } else { 0u32 })
+            pay_buf.push_u32_le(hc)
+            item.entry.script_pubkey.write_var_bytes(mut pay_buf)
+            if pay_buf.len() >= STREAM_BUF_BYTES {
+                pay_written = pay_written + pay_buf.len()
+                flush_stream_buf(pay_fd, mut pay_buf)?
+            }
+        }
+        flush_stream_buf(bin_fd, mut idx_buf)?
+        flush_stream_buf(pay_fd, mut pay_buf)?
     }
 
-    let file_buf = std.bytes.Bytes.with_capacity(data_base + payload.len())
-    let mag: [u8] = SEG_MAGIC
-    file_buf.push_bytes(mag)
-    file_buf.push_u64_le(count)
-    for i in 0u64..count {
-        let tx_b = items[i].key.txid.to_le_bytes()
-        btc.wire.write_hash32(mut file_buf, tx_b)
-        file_buf.push_u32_le(items[i].key.vout)
-        file_buf.push_u64_le(offsets[i])
+    // Append payload temp file onto `bin_tmp` in 1 MiB chunks, then atomically rename into place.
+    {
+        let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move bin_fd)
+        stream_copy_file(pay_tmp, bin_fd)?
     }
-    file_buf.push_bytes(payload.view_of())
-
-    std.sys.Fs.write_atomic(seg_bin_path(dir, id), file_buf.view_of())?
+    std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, id))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(count))
     std.sys.Fs.write_atomic(seg_bits_path(dir, id), zeros.view_of())?
     ColdSegment.open(dir, id)?
@@ -840,86 +915,108 @@ priv fn merge_cold_segments_to_disk(
     }
 
     let data_base = SEG_HEADER_LEN + live_total * INDEX_REC_LEN
-    let index_buf = std.bytes.Bytes.with_capacity(live_total * INDEX_REC_LEN)
-    let payload_buf = std.bytes.Bytes.new()
-    let written_count = 0u64
+    let idx_tmp = "$dir/seg_$new_id.idx.tmp"
+    let pay_tmp = "$dir/seg_$new_id.pay.tmp"
+    let bin_tmp = "$dir/seg_$new_id.bin.tmp"
+    defer remove_file_quiet(idx_tmp)
+    defer remove_file_quiet(pay_tmp)
 
-    loop {
-        // Pick the smallest current key across all k already-sorted segments.
-        // If two segments have the same key, prefer the newer segment (higher index) and skip the older.
-        let best_j: Option<u64> = .None
-        let best_key = OutPointKey { txid: uint.U256.ZERO, vout: 0u32 }
-        for j in 0u64..k {
-            let seg_i = start_seg + j
-            let pos = cursors[j]
-            if pos >= segments[seg_i].count { continue }
-            let cur_key = index_key_at(segments[seg_i].map.view_of(), pos)
-            match best_j {
-                .None => {
-                    best_j = .Some(j)
-                    best_key = cur_key
-                },
-                .Some(_) => {
-                    let ord = std.Ord.cmp(cur_key, best_key)
-                    if (ord is .Less) || (ord is .Equal) {
+    let written_count = 0u64
+    {
+        let idx_fd = std.sys.Fs.open(idx_tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move idx_fd)
+        let pay_fd = std.sys.Fs.open(pay_tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move pay_fd)
+
+        let index_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+        let payload_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+        let pay_written = 0u64
+
+        loop {
+            // Pick the smallest current key across all k already-sorted segments.
+            // If two segments have the same key, prefer the newer segment (higher index) and skip the older.
+            let best_j: Option<u64> = .None
+            let best_key = OutPointKey { txid: uint.U256.ZERO, vout: 0u32 }
+            for j in 0u64..k {
+                let seg_i = start_seg + j
+                let pos = cursors[j]
+                if pos >= segments[seg_i].count { continue }
+                let cur_key = index_key_at(segments[seg_i].map.view_of(), pos)
+                match best_j {
+                    .None => {
                         best_j = .Some(j)
                         best_key = cur_key
-                    }
-                },
+                    },
+                    .Some(_) => {
+                        let ord = std.Ord.cmp(cur_key, best_key)
+                        if (ord is .Less) || (ord is .Equal) {
+                            best_j = .Some(j)
+                            best_key = cur_key
+                        }
+                    },
+                }
             }
-        }
-        let .Some(win_j) = best_j else { break }
+            let .Some(win_j) = best_j else { break }
 
-        let win_seg_i = start_seg + win_j
-        let win_pos = cursors[win_j]
-        let (p_start, p_end) = segments[win_seg_i].raw_payload_range_at(win_pos)?
+            let win_seg_i = start_seg + win_j
+            let win_pos = cursors[win_j]
+            let (p_start, p_end) = segments[win_seg_i].raw_payload_range_at(win_pos)?
 
-        let tx_b = best_key.txid.to_le_bytes()
-        btc.wire.write_hash32(mut index_buf, tx_b)
-        index_buf.push_u32_le(best_key.vout)
-        index_buf.push_u64_le(data_base + payload_buf.len())
+            let tx_b = best_key.txid.to_le_bytes()
+            btc.wire.write_hash32(mut index_buf, tx_b)
+            index_buf.push_u32_le(best_key.vout)
+            index_buf.push_u64_le(data_base + pay_written + payload_buf.len())
+            if index_buf.len() >= STREAM_BUF_BYTES {
+                flush_stream_buf(idx_fd, mut index_buf)?
+            }
 
-        payload_buf.push_bytes(segments[win_seg_i].map.view_of()[p_start..p_end])
-        written_count = written_count + 1u64
+            payload_buf.push_bytes(segments[win_seg_i].map.view_of()[p_start..p_end])
+            if payload_buf.len() >= STREAM_BUF_BYTES {
+                pay_written = pay_written + payload_buf.len()
+                flush_stream_buf(pay_fd, mut payload_buf)?
+            }
+            written_count = written_count + 1u64
 
-        // Advance every segment cursor currently pointing at `best_key` to its next unspent slot.
-        for j in 0u64..k {
-            let seg_i = start_seg + j
-            let pos = cursors[j]
-            if pos < segments[seg_i].count {
-                let cur_key = index_key_at(segments[seg_i].map.view_of(), pos)
-                if cur_key == best_key {
-                    pos = pos + 1u64
-                    while pos < segments[seg_i].count && bit_is_set(segments[seg_i].spent_bits.view_of(), pos) {
+            // Advance every segment cursor currently pointing at `best_key` to its next unspent slot.
+            for j in 0u64..k {
+                let seg_i = start_seg + j
+                let pos = cursors[j]
+                if pos < segments[seg_i].count {
+                    let cur_key = index_key_at(segments[seg_i].map.view_of(), pos)
+                    if cur_key == best_key {
                         pos = pos + 1u64
+                        while pos < segments[seg_i].count && bit_is_set(segments[seg_i].spent_bits.view_of(), pos) {
+                            pos = pos + 1u64
+                        }
+                        cursors[j] = pos
                     }
-                    cursors[j] = pos
                 }
             }
         }
+        flush_stream_buf(idx_fd, mut index_buf)?
+        flush_stream_buf(pay_fd, mut payload_buf)?
     }
 
-    // If duplicate keys reduced written_count < live_total, adjust offsets by delta.
-    let actual_data_base = SEG_HEADER_LEN + written_count * INDEX_REC_LEN
-    let file_buf = std.bytes.Bytes.with_capacity(actual_data_base + payload_buf.len())
-    let mag: [u8] = SEG_MAGIC
-    file_buf.push_bytes(mag)
-    file_buf.push_u64_le(written_count)
-    if written_count == live_total {
-        file_buf.push_bytes(index_buf.view_of())
-    } else {
-        let delta = data_base - actual_data_base
-        let ib = index_buf.view_of()
-        for r in 0u64..written_count {
-            let base = r * INDEX_REC_LEN
-            file_buf.push_bytes(ib[base..base + 36u64])
-            let old_off = read_u64_at(ib, base + 36u64)
-            file_buf.push_u64_le(old_off - delta)
+    // Stream-assemble header + index + payload into `bin_tmp` (~2 MiB constant RAM), then rename.
+    {
+        let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move bin_fd)
+        let hdr = std.bytes.Bytes.with_capacity(SEG_HEADER_LEN)
+        let mag: [u8] = SEG_MAGIC
+        hdr.push_bytes(mag)
+        hdr.push_u64_le(written_count)
+        std.sys.Fs.write_all(bin_fd, hdr.view_of())?
+
+        let actual_data_base = SEG_HEADER_LEN + written_count * INDEX_REC_LEN
+        if written_count == live_total {
+            stream_copy_file(idx_tmp, bin_fd)?
+        } else {
+            stream_copy_index_adjusted(idx_tmp, bin_fd, data_base - actual_data_base)?
         }
+        stream_copy_file(pay_tmp, bin_fd)?
     }
-    file_buf.push_bytes(payload_buf.view_of())
 
-    std.sys.Fs.write_atomic(seg_bin_path(dir, new_id), file_buf.view_of())?
+    std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, new_id))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(written_count))
     std.sys.Fs.write_atomic(seg_bits_path(dir, new_id), zeros.view_of())?
     true
