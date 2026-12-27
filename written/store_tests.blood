@@ -164,7 +164,7 @@ test "GenUtxoStore tracks hot_bytes and enforces hot_bytes_limit via should_flus
     provide { std.sys.MemFs } {
         let store = GenUtxoStore.open("utxo_hot_bytes", 1000u64)?
         defer store.close()
-        store.hot_bytes_limit = 400u64
+        store.hot_bytes_limit = 800u64
         assert !store.should_flush()
         assert store.hot_bytes == 0u64
 

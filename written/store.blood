@@ -946,16 +946,17 @@ priv fn vec_contains_u64(v: [u64], x: u64) -> bool {
 }
 
 priv fn hot_delta_approx_bytes(d: HotDelta) -> u64 {
+    // Includes ~2x factor for `std.Map` open-addressed bucket table (~50% load factor).
     match d {
         HotDelta.Put(e) => match e.script_pubkey {
-            ScriptBuf.Inline { .. } => 144u64,
-            ScriptBuf.Heap(v) => 144u64 + v.len() + 32u64,
+            ScriptBuf.Inline { .. } => 288u64,
+            ScriptBuf.Heap(v) => 288u64 + v.len() + 32u64,
         },
         HotDelta.Restore(e) => match e.script_pubkey {
-            ScriptBuf.Inline { .. } => 144u64,
-            ScriptBuf.Heap(v) => 144u64 + v.len() + 32u64,
+            ScriptBuf.Inline { .. } => 288u64,
+            ScriptBuf.Heap(v) => 288u64 + v.len() + 32u64,
         },
-        HotDelta.Spent { .. } => 112u64,
+        HotDelta.Spent { .. } => 224u64,
     }
 }
 

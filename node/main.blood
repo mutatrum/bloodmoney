@@ -11,6 +11,67 @@ priv layer CappedPoolTasks(max_w: u64): std.tasks.Tasks needs { std.tasks.Tasks 
     ..
 }
 
+/// Reads `MemAvailable` (in MiB) from Linux `/proc/meminfo` to auto-size `BLOODMONEY_MEM_MB`
+/// without FFI; returns `.None` on non-Linux or unreadable `/proc`.
+priv fn read_mem_available_mb() -> Option<u64> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/meminfo")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let bytes = std.bytes.of_str(raw)
+    let start = 0u64
+    let i = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 0x0au8 {
+            if i > start + 13u64 {
+                let line = raw[start..i]
+                if line[0u64..13u64] == "MemAvailable:" {
+                    // Skip spaces after "MemAvailable:" and parse decimal kB value.
+                    let j = 13u64
+                    let lb = std.bytes.of_str(line)
+                    while j < lb.len() && (lb[j] == 0x20u8 || lb[j] == 0x09u8) {
+                        j = j + 1u64
+                    }
+                    let num_start = j
+                    while j < lb.len() && lb[j] >= 0x30u8 && lb[j] <= 0x39u8 {
+                        j = j + 1u64
+                    }
+                    if j > num_start {
+                        let kb = std.num.parse_u64(line[num_start..j]) ?? 0u64
+                        if kb > 0u64 {
+                            return .Some(kb / 1024u64)
+                        }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Auto-sizes memory budget to 10% of Linux `MemAvailable` (clamped to 128..2048 MiB),
+/// leaving 90% of available RAM for OS `mmap` page cache and desktop apps to avoid swap thrashing.
+priv fn auto_mem_mb() -> u64 needs { std.sys.Fs } {
+    match read_mem_available_mb() {
+        .Some(avail_mb) => {
+            let target = avail_mb / 10u64
+            if target < 128u64 {
+                128u64
+            } else if target > 2048u64 {
+                2048u64
+            } else {
+                target
+            }
+        },
+        .None => 512u64,
+    }
+}
+
 priv fn auto_worker_threads(avail: u64) -> u64 {
     if avail >= 6u64 {
         avail - 2u64
@@ -131,13 +192,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
 
-            // Unified memory budget (`BLOODMONEY_MEM_MB`, default 1024 MiB):
+            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 10% of Linux MemAvailable, 128..2048 MiB):
             //   80% -> byte-tracked `utxo.hot` (`hot_bytes_limit`)
             //   20% -> byte-budgeted `raw_reorder` (clamped to 32..256 MiB)
             // Explicit `BLOODMONEY_HOT_LIMIT` or `BLOODMONEY_BATCH_WINDOW` overrides remain supported.
             let mem_mb = match std.sys.Env.var("BLOODMONEY_MEM_MB") {
-                .Some(s) => std.num.parse_u64(s) ?? 1024u64,
-                .None => 1024u64,
+                .Some(s) => std.num.parse_u64(s) ?? auto_mem_mb(),
+                .None => auto_mem_mb(),
             }
             let eff_mem_mb = if mem_mb < 64u64 { 64u64 } else { mem_mb }
             let hot_limit_override = std.sys.Env.var("BLOODMONEY_HOT_LIMIT")
@@ -264,9 +325,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
 
             if cs.tip_height > 0u32 {
                 let resume_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
-                std.sys.Stdio.write_out("Resuming IBD from height=${cs.tip_height} ($resume_hex) via $raw_addr (threads=$worker_threads/$avail_threads, verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
+                std.sys.Stdio.write_out("Resuming IBD from height=${cs.tip_height} ($resume_hex) via $raw_addr (threads=$worker_threads/$avail_threads, mem_mb=$eff_mem_mb, verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
             } else {
-                std.sys.Stdio.write_out("Starting IBD from $raw_addr (threads=$worker_threads/$avail_threads, verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
+                std.sys.Stdio.write_out("Starting IBD from $raw_addr (threads=$worker_threads/$avail_threads, mem_mb=$eff_mem_mb, verify_scripts=$verify_scripts, max_blocks=$max_blocks)...\n")?
             }
             provide { btc.bloodtest.SecpNative } {
                 let ctx = match try btc.bloodtest.SecpContext.open() {
