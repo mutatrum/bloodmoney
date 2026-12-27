@@ -503,9 +503,16 @@ priv fn parse_flag_list_or_skip(flags_str: str) -> Option<ScriptFlags> {
     .Some(flags)
 }
 
-priv fn run_script_tests_file(path: str, min_expected: u64) -> str needs { std.sys.Fs, Sigs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
+priv fn run_script_tests_file(path: str, min_expected: u64, ctx_raw: u64) -> str needs { std.sys.Fs, SecpNative, Sigs } fails { std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
     let root = std.json.Value.parse(text)?
+    // Standard generator G x-only pubkey used as internal key for #CONTROLBLOCK# / #TAPROOTOUTPUT#.
+    let internal_pk32: [u8; 32] = [
+        0x79u8, 0xbeu8, 0x66u8, 0x7eu8, 0xf9u8, 0xdcu8, 0xbbu8, 0xacu8,
+        0x55u8, 0xa0u8, 0x62u8, 0x95u8, 0xceu8, 0x87u8, 0x0bu8, 0x07u8,
+        0x02u8, 0x9bu8, 0xfcu8, 0xdbu8, 0x2du8, 0xceu8, 0x28u8, 0xd9u8,
+        0x59u8, 0xf2u8, 0x81u8, 0x5bu8, 0x16u8, 0xf8u8, 0x17u8, 0x98u8,
+    ]
     let checked = 0u64
     for i in 0u64..root.len() {
         let .Some(raw_entry) = root.at_view(i) else { continue }
@@ -522,6 +529,7 @@ priv fn run_script_tests_file(path: str, min_expected: u64) -> str needs { std.s
         let col = 0u64
         let witness = Vec.new<Vec<u8>>()
         let amount = 0i64
+        let taproot_out_pk: Option<[u8; 32]> = .None
 
         let first = row.at(0u64)?
         let skip_row = false
@@ -534,6 +542,29 @@ priv fn run_script_tests_file(path: str, min_expected: u64) -> str needs { std.s
                     match try parse_core_script(ws[9u64..ws.len]) {
                         .Ok(b) => witness.push(move b),
                         .Err(_) => { skip_row = true; break },
+                    }
+                } else if ws == "#CONTROLBLOCK#" {
+                    if witness.is_empty() { skip_row = true; break }
+                    let tap_script = witness[witness.len() - 1u64].view_of()
+                    let leaf_pre = std.bytes.Bytes.new()
+                    leaf_pre.push_byte(TAPROOT_LEAF_TAPSCRIPT)
+                    btc.wire.write_var_bytes(mut leaf_pre, tap_script)
+                    let leaf_hash = tagged_hash("TapLeaf", leaf_pre.view_of())
+                    let tweak_pre: [u8; 64] = [0u8; 64]
+                    for k in 0u64..32u64 {
+                        tweak_pre[k] = internal_pk32[k]
+                        tweak_pre[32u64 + k] = leaf_hash[k]
+                    }
+                    let tweak = tagged_hash("TapTweak", tweak_pre)
+                    match taproot_tweak_pubkey_raw(ctx_raw, internal_pk32, tweak) {
+                        .Some((out_pk32, parity)) => {
+                            let ctrl = Vec.with_capacity<u8>(33u64)
+                            ctrl.push(TAPROOT_LEAF_TAPSCRIPT | parity)
+                            for k in 0u64..32u64 { ctrl.push(internal_pk32[k]) }
+                            witness.push(move ctrl)
+                            taproot_out_pk = .Some(out_pk32)
+                        },
+                        .None => { skip_row = true; break },
                     }
                 } else {
                     match try std.enc.hex_decode_vec(ws) {
@@ -561,9 +592,24 @@ priv fn run_script_tests_file(path: str, min_expected: u64) -> str needs { std.s
         let .Some(flags) = parse_flag_list_or_skip(flags_str) else { continue }
 
         let sig_res = try parse_core_script(sig_asm)
-        let spk_res = try parse_core_script(spk_asm)
         let .Ok(sig_bytes) = sig_res else { continue }
-        let .Ok(spk_bytes) = spk_res else { continue }
+        let spk_bytes = if spk_asm == "0x51 0x20 #TAPROOTOUTPUT#" {
+            match taproot_out_pk {
+                .Some(out_pk32) => {
+                    let s = Vec.with_capacity<u8>(34u64)
+                    s.push(0x51u8)
+                    s.push(0x20u8)
+                    for k in 0u64..32u64 { s.push(out_pk32[k]) }
+                    s
+                },
+                .None => continue,
+            }
+        } else {
+            match try parse_core_script(spk_asm) {
+                .Ok(b) => b,
+                .Err(_) => continue,
+            }
+        }
 
         let credit = build_crediting_tx(spk_bytes.view_of(), amount)
         let spend = build_spending_tx(credit, move sig_bytes, move witness, amount)
@@ -620,7 +666,7 @@ test "Bitcoin Core script_tests.json (consensus-flagged vectors)" {
         let ctx = SecpContext.open()?
         defer ctx.close()
         provide { Sigs.Secp(ctx.handle()) } {
-            let status = run_script_tests_file("${CORE_DATA_DIR}/script_tests.json", 400u64)?
+            let status = run_script_tests_file("${CORE_DATA_DIR}/script_tests.json", 400u64, ctx.handle())?
             assert status == "ok"
         }
     }
@@ -631,7 +677,7 @@ test "rbitcoin script_corpus script_tests.json (consensus-flagged vectors)" {
         let ctx = SecpContext.open()?
         defer ctx.close()
         provide { Sigs.Secp(ctx.handle()) } {
-            let status = run_script_tests_file("${RBITCOIN_DATA_DIR}/script_tests.json", 100u64)?
+            let status = run_script_tests_file("${RBITCOIN_DATA_DIR}/script_tests.json", 200u64, ctx.handle())?
             assert status == "ok"
         }
     }

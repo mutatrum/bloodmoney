@@ -55,6 +55,7 @@ pub enum ScriptError {
     TaprootControlBlockInvalid,
     TaprootCommitmentInvalid,
     TapscriptCheckMultisig,
+    TapscriptValidationWeight,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -456,6 +457,27 @@ pub fn eval_script(
     )?
 }
 
+priv fn compact_size_len(n: u64) -> u64 {
+    if n < 0xfdu64 {
+        1u64
+    } else if n <= 0xffffu64 {
+        3u64
+    } else if n <= 0xffff_ffffu64 {
+        5u64
+    } else {
+        9u64
+    }
+}
+
+priv fn witness_serialize_size(witness: [Vec<u8>]) -> u64 {
+    let total = compact_size_len(witness.len)
+    for item in witness {
+        let n = item.len()
+        total = total + compact_size_len(n) + n
+    }
+    total
+}
+
 priv fn eval_script_cached(
     mut stack: Vec<Vec<u8>>,
     script: [u8],
@@ -482,6 +504,11 @@ priv fn eval_script_cached(
     let codesep_pos = 0xffff_ffffu32
     let opcode_idx = 0u32
     let pc = 0u64
+    let validation_weight_left = if sig_ver is SigVersion.Tapscript {
+        witness_serialize_size(tx.inputs[input_idx].witness.view_of()).to_i64() + 50i64
+    } else {
+        0i64
+    }
 
     while pc < script.len {
         let exec = for b in vf_exec {
@@ -874,6 +901,10 @@ priv fn eval_script_cached(
             let pk = pop_stack(mut stack)?
             let sig = pop_stack(mut stack)?
             let ok = if sig_ver is SigVersion.Tapscript {
+                if !sig.is_empty() {
+                    validation_weight_left = validation_weight_left - 50i64
+                    if validation_weight_left < 0i64 { fail ScriptError.TapscriptValidationWeight }
+                }
                 if pk.is_empty() { fail ScriptError.PubkeyCount }
                 if sig.is_empty() {
                     false
@@ -1005,6 +1036,10 @@ priv fn eval_script_cached(
             let n_raw = pop_stack(mut stack)?
             let sig = pop_stack(mut stack)?
             let n = decode_script_num(n_raw.view_of(), true, 4u64)?
+            if !sig.is_empty() {
+                validation_weight_left = validation_weight_left - 50i64
+                if validation_weight_left < 0i64 { fail ScriptError.TapscriptValidationWeight }
+            }
             if pk.is_empty() { fail ScriptError.PubkeyCount }
             let inc = if sig.is_empty() {
                 0i64

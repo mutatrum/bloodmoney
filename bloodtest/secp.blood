@@ -63,6 +63,26 @@ pub shareable extern service SecpNative {
         @ptr tweak32: [u8],
     ) -> i32 = "secp256k1_xonly_pubkey_tweak_add_check";
 
+    priv fn xonly_pubkey_tweak_add(
+        ctx: u64,
+        @ptr mut output_pubkey: [u8],
+        @ptr internal_pubkey: [u8],
+        @ptr tweak32: [u8],
+    ) -> i32 = "secp256k1_xonly_pubkey_tweak_add";
+
+    priv fn xonly_pubkey_from_pubkey(
+        ctx: u64,
+        @ptr mut xonly_pubkey: [u8],
+        @ptr mut pk_parity: [i32],
+        @ptr pubkey: [u8],
+    ) -> i32 = "secp256k1_xonly_pubkey_from_pubkey";
+
+    priv fn xonly_pubkey_serialize(
+        ctx: u64,
+        @ptr mut output32: [u8],
+        @ptr pubkey: [u8],
+    ) -> i32 = "secp256k1_xonly_pubkey_serialize";
+
     priv fn schnorrsig_verify(
         ctx: u64,
         @ptr sig64: [u8],
@@ -279,4 +299,30 @@ pub fn verify_taproot_tweak_raw(
         return false
     }
     SecpNative.xonly_pubkey_tweak_add_check(ctx, tweaked_pk32, tweaked_parity, ipk, tweak32) == 1i32
+}
+
+/// Computes `(tweaked_xonly_pk32, parity)` for `internal_pk32 + tweak32 * G`.
+pub fn taproot_tweak_pubkey_raw(
+    ctx: u64,
+    internal_pk32: [u8; 32],
+    tweak32: [u8; 32],
+) -> Option<([u8; 32], u8)> needs { SecpNative } {
+    let ipk: [u8; 64] = [0u8; 64]
+    if SecpNative.xonly_pubkey_parse(ctx, mut ipk, internal_pk32) != 1i32 {
+        return .None
+    }
+    let out_full: [u8; 64] = [0u8; 64]
+    if SecpNative.xonly_pubkey_tweak_add(ctx, mut out_full, ipk, tweak32) != 1i32 {
+        return .None
+    }
+    let out_xonly: [u8; 64] = [0u8; 64]
+    let parity: [i32; 1] = [0i32; 1]
+    if SecpNative.xonly_pubkey_from_pubkey(ctx, mut out_xonly, mut parity, out_full) != 1i32 {
+        return .None
+    }
+    let out32: [u8; 32] = [0u8; 32]
+    if SecpNative.xonly_pubkey_serialize(ctx, mut out32, out_xonly) != 1i32 {
+        return .None
+    }
+    .Some((out32, (parity[0u64] & 1i32).to_u8()))
 }

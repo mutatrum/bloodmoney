@@ -18,6 +18,9 @@ Package {
             "secp256k1_ecdsa_verify",
             "secp256k1_xonly_pubkey_parse",
             "secp256k1_xonly_pubkey_tweak_add_check",
+            "secp256k1_xonly_pubkey_tweak_add",
+            "secp256k1_xonly_pubkey_from_pubkey",
+            "secp256k1_xonly_pubkey_serialize",
             "secp256k1_schnorrsig_verify",
         ]
         linux: Link {
