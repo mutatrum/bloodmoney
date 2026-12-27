@@ -221,6 +221,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             let reorder_budget_bytes = reorder_mb * 1_048_576u64
 
+            let open_t0 = std.sys.Clock.now()
             let cs = try {
                 btc.badblood.ChainState.open(utxo_dir, hot_limit, btc.badblood.DEFAULT_MAX_UNDO_DEPTH)?
             } catch {
@@ -230,6 +231,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
             defer cs.close()
+            let open_ms = (std.sys.Clock.now() - open_t0) / 1_000_000u64
+            if !cs.utxo.segments.is_empty() {
+                let b_kb = cs.utxo.bloom_bytes() / 1024u64
+                let n_segs = cs.utxo.segments.len()
+                std.sys.Stdio.write_out("Opened UTXO store ($n_segs cold segs, bloom=${b_kb} KiB) in ${open_ms}ms.\n")?
+            }
             cs.utxo.hot_bytes_limit = hot_bytes_limit
 
             let verify_scripts = match std.sys.Env.var("BLOODMONEY_ASSUMEVALID") {

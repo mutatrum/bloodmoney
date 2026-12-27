@@ -260,3 +260,60 @@ test "WSEG0002 round-trips all 5 Core-style compressed scripts plus raw >34B scr
         assert reloaded.get(make_outpoint(6u32, 5u32))? == .Some(e5)
     }
 }
+
+test "Non-base cold segments build Bloom filters on flush and reload while skipping base segment" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_bloom", 10_000u64)?
+        defer store.close()
+
+        // Flush segment 0 (base segment): must NOT allocate a Bloom filter.
+        for i in 0u32..50u32 {
+            store.put(make_outpoint(1000u32 + i, 0u32), make_entry(1000i64, 1u32))
+        }
+        store.flush([1u8; 32], 1u32)?
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].bloom.is_empty()
+        assert store.bloom_bytes() == 0u64
+
+        // Flush segment 1 (newer segment): MUST build a Bloom filter inline.
+        for i in 0u32..100u32 {
+            store.put(make_outpoint(2000u32 + i, 0u32), make_entry(2000i64, 2u32))
+        }
+        store.flush([2u8; 32], 2u32)?
+        assert store.segments.len() == 2u64
+        assert store.segments[0u64].bloom.is_empty()
+        assert !store.segments[1u64].bloom.is_empty()
+        assert store.bloom_bytes() == store.segments[1u64].bloom.len()
+
+        // Verify all keys in both segments hit and missing keys return None.
+        for i in 0u32..50u32 {
+            assert store.get(make_outpoint(1000u32 + i, 0u32))? is .Some(_)
+        }
+        for i in 0u32..100u32 {
+            assert store.get(make_outpoint(2000u32 + i, 0u32))? is .Some(_)
+        }
+        let fps = 0u64
+        for i in 0u32..500u32 {
+            let k = OutPointKey.from_outpoint(make_outpoint(9000u32 + i, 0u32))
+            if bloom_may_contain(store.segments[1u64].bloom.view_of(), store.segments[1u64].bloom_mask, hash_outpoint_v2(k)) {
+                fps = fps + 1u64
+            }
+            assert store.get(make_outpoint(9000u32 + i, 0u32))? is .None
+        }
+        // At 10+ bits/key, expected FPR <= 1%; 500 probes should have << 25 false positives.
+        assert fps < 25u64
+
+        // Reopen from MemFs: segment 0 stays bloom-free, segment 1 rebuilds its Bloom filter.
+        let reloaded = GenUtxoStore.open("utxo_bloom", 10_000u64)?
+        defer reloaded.close()
+        assert reloaded.segments.len() == 2u64
+        assert reloaded.segments[0u64].bloom.is_empty()
+        assert reloaded.segments[1u64].bloom.len() == store.segments[1u64].bloom.len()
+        for i in 0u32..50u32 {
+            assert reloaded.get(make_outpoint(1000u32 + i, 0u32))? is .Some(_)
+        }
+        for i in 0u32..100u32 {
+            assert reloaded.get(make_outpoint(2000u32 + i, 0u32))? is .Some(_)
+        }
+    }
+}

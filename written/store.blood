@@ -137,6 +137,8 @@ pub linear struct ColdSegment {
     pub spent_count: u64,
     pub spent_bits: Vec<u8>,
     pub sparse_keys: Vec<OutPointKey>,
+    pub bloom: Vec<u8>,
+    pub bloom_mask: u64,
     pub num_buckets: u64,
     pub num_parts: u64,
     pub buckets_offset: u64,
@@ -175,7 +177,7 @@ priv fn create_dir_if_missing(dir: str) needs { std.sys.Fs } {
 
 pub fn ColdSegment.close_quiet(move seg: ColdSegment) {
     let ColdSegment {
-        id, version, count, spent_count, spent_bits, sparse_keys,
+        id, version, count, spent_count, spent_bits, sparse_keys, bloom, bloom_mask,
         num_buckets, num_parts, buckets_offset, map,
     } = seg
     let _ = id
@@ -184,6 +186,8 @@ pub fn ColdSegment.close_quiet(move seg: ColdSegment) {
     let _ = spent_count
     let _ = spent_bits
     let _ = sparse_keys
+    let _ = bloom
+    let _ = bloom_mask
     let _ = num_buckets
     let _ = num_parts
     let _ = buckets_offset
@@ -263,20 +267,90 @@ priv fn index_offset_at(buf: [u8], idx: u64) -> u64 {
 
 // --- WSEG0002 hashing, LEB128 varints, and Core-style script compression ---
 
-priv fn hash_outpoint_v2(key: OutPointKey) -> u64 {
-    let b = key.txid.to_le_bytes()
-    let w0 = read_u64_at(b, 0u64)
-    let w1 = read_u64_at(b, 8u64)
-    let w2 = read_u64_at(b, 16u64)
-    let w3 = read_u64_at(b, 24u64)
+priv fn hash_outpoint_v2_slice(buf: [u8], off: u64, vout: u64) -> u64 {
+    let w0 = read_u64_at(buf, off)
+    let w1 = read_u64_at(buf, off + 8u64)
+    let w2 = read_u64_at(buf, off + 16u64)
+    let w3 = read_u64_at(buf, off + 24u64)
     let x = w0 ^ w1.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
         ^ w2.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
         ^ w3.wrapping_mul(0x94d0_49bb_1331_11ebu64)
-        ^ key.vout.to_u64().wrapping_mul(0x517c_c1b7_2722_0a95u64)
+        ^ vout.wrapping_mul(0x517c_c1b7_2722_0a95u64)
     let z = x.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
     let z1 = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
     let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
     z2 ^ (z2 >> 31u64)
+}
+
+priv fn hash_outpoint_v2(key: OutPointKey) -> u64 {
+    let b = key.txid.to_le_bytes()
+    hash_outpoint_v2_slice(b, 0u64, key.vout.to_u64())
+}
+
+// --- In-RAM non-base-segment Bloom filter (10+ bits/key, 7 Kirsch-Mitzenmacher probes) ---
+
+priv fn bloom_alloc(count: u64) -> (Vec<u8>, u64) {
+    if count == 0u64 {
+        return (Vec.new<u8>(), 0u64)
+    }
+    let min_bits = count * 10u64
+    let bits = 512u64
+    while bits < min_bits {
+        bits = bits * 2u64
+    }
+    let nbytes = bits / 8u64
+    let v = Vec.with_capacity<u8>(nbytes)
+    for _ in 0u64..nbytes { v.push(0u8) }
+    (v, bits - 1u64)
+}
+
+priv fn bloom_insert(mut bloom: Vec<u8>, mask: u64, h: u64) {
+    if bloom.is_empty() { return }
+    let h1 = h
+    let h2 = (h >> 32u64) | 1u64
+    let cur = h1
+    for _ in 0u64..7u64 {
+        let bit = cur & mask
+        let byte_idx = bit >> 3u64
+        let bit_mask = (1u64 << (bit & 7u64)).to_u8()
+        bloom[byte_idx] = bloom[byte_idx] | bit_mask
+        cur = cur.wrapping_add(h2)
+    }
+}
+
+priv fn bloom_may_contain(bloom: [u8], mask: u64, h: u64) -> bool {
+    if bloom.len == 0u64 { return true }
+    let h1 = h
+    let h2 = (h >> 32u64) | 1u64
+    let cur = h1
+    for _ in 0u64..7u64 {
+        let bit = cur & mask
+        let byte_idx = bit >> 3u64
+        let bit_mask = (1u64 << (bit & 7u64)).to_u8()
+        if (bloom[byte_idx] & bit_mask) == 0u8 { return false }
+        cur = cur.wrapping_add(h2)
+    }
+    true
+}
+
+priv fn build_bloom_v2(buf: [u8], buckets_offset: u64, count: u64) -> (Vec<u8>, u64) fails { StoreError } {
+    let (bloom, mask) = bloom_alloc(count)
+    if bloom.is_empty() { return (bloom, 0u64) }
+    let cur = btc.wire.Cursor.at(SEG_V2_HEADER_LEN)
+    for _ in 0u64..count {
+        if cur.offset + 32u64 > buckets_offset { fail StoreError.CorruptSegment }
+        let tx_off = cur.offset
+        cur.offset = cur.offset + 32u64
+        let vout = read_uvarint(buf, mut cur)?
+        if cur.offset + 4u64 > buckets_offset { fail StoreError.CorruptSegment }
+        cur.offset = cur.offset + 4u64 // slot_u32
+        let _ = read_uvarint(buf, mut cur)? // value
+        let _ = read_uvarint(buf, mut cur)? // height|coinbase
+        skip_compressed_script(buf, mut cur)?
+        let h = hash_outpoint_v2_slice(buf, tx_off, vout)
+        bloom_insert(mut bloom, mask, h)
+    }
+    (bloom, mask)
 }
 
 priv fn write_uvarint(mut out: std.bytes.Bytes, v: u64) {
@@ -449,8 +523,11 @@ priv fn decode_v2_payload_at(buf: [u8], payload_off: u64) -> UtxoEntry fails { S
 /// Returns `.Some((slot_idx, payload_offset))` in 1 bucket probe + 1 record page read.
 priv fn ColdSegment.lookup_v2(seg: ColdSegment, key: OutPointKey) -> Option<(u64, u64)> {
     if seg.count == 0u64 || seg.num_buckets == 0u64 { return .None }
-    let buf = seg.map.view_of()
     let h = hash_outpoint_v2(key)
+    if !bloom_may_contain(seg.bloom.view_of(), seg.bloom_mask, h) {
+        return .None
+    }
+    let buf = seg.map.view_of()
     let part_size = seg.num_buckets / seg.num_parts
     let part = if seg.num_parts == 1u64 { 0u64 } else { (h >> 60u64) & (seg.num_parts - 1u64) }
     let part_base = part * part_size
@@ -570,7 +647,13 @@ priv fn ColdSegment.decode_entry_v1_at(seg: ColdSegment, slot: u64) -> UtxoEntry
     }
 }
 
-priv fn ColdSegment.open(dir: str, id: u64) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+priv fn ColdSegment.open_internal(
+    dir: str,
+    id: u64,
+    build_bloom: bool,
+    move prebuilt_bloom: Vec<u8>,
+    prebuilt_mask: u64,
+) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let fd = std.sys.Fs.open(seg_bin_path(dir, id), std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let map = std.sys.Fs.mmap_ro_fd(fd)?
@@ -646,10 +729,27 @@ priv fn ColdSegment.open(dir: str, id: u64) -> ColdSegment needs { std.sys.Fs } 
     } else {
         Vec.new<OutPointKey>()
     }
+    let (bloom, bloom_mask) = if !prebuilt_bloom.is_empty() {
+        (prebuilt_bloom, prebuilt_mask)
+    } else if build_bloom && version == 2u8 && count > 0u64 {
+        match try build_bloom_v2(map.view_of(), buckets_offset, count) {
+            .Ok(bm) => bm,
+            .Err(e) => {
+                close_map_quiet(move map)
+                fail e
+            },
+        }
+    } else {
+        (Vec.new<u8>(), 0u64)
+    }
     ColdSegment {
-        id, version, count, spent_count, spent_bits, sparse_keys,
+        id, version, count, spent_count, spent_bits, sparse_keys, bloom, bloom_mask,
         num_buckets, num_parts, buckets_offset, map,
     }
+}
+
+priv fn ColdSegment.open(dir: str, id: u64, build_bloom: bool) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    ColdSegment.open_internal(dir, id, build_bloom, Vec.new<u8>(), 0u64)?
 }
 
 /// Pair used for sorting entries before writing an immutable segment.
@@ -802,9 +902,15 @@ priv fn write_cold_segment(
     dir: str,
     id: u64,
     mut items: Vec<KeyedEntry>,
+    build_bloom: bool,
 ) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let count = items.len()
     let (num_buckets, num_parts) = choose_hash_params(count)
+    let (bloom, bloom_mask) = if build_bloom && count > 0u64 {
+        bloom_alloc(count)
+    } else {
+        (Vec.new<u8>(), 0u64)
+    }
     let bin_tmp = "$dir/seg_$id.bin.tmp"
 
     {
@@ -833,6 +939,7 @@ priv fn write_cold_segment(
                     flush_stream_buf(bin_fd, mut bin_buf)?
                 }
                 let h = hash_outpoint_v2(item.key)
+                if build_bloom { bloom_insert(mut bloom, bloom_mask, h) }
                 insert_bucket_entry(mut buckets, num_buckets, h, rec_off)
             }
             bin_written = bin_written + bin_buf.len()
@@ -863,6 +970,7 @@ priv fn write_cold_segment(
                     flush_stream_buf(bin_fd, mut bin_buf)?
                 }
                 let h = hash_outpoint_v2(item.key)
+                if build_bloom { bloom_insert(mut bloom, bloom_mask, h) }
                 let p = (h >> 60u64) & (num_parts - 1u64)
                 part_bufs[p].push_u64_le(h)
                 part_bufs[p].push_u64_le(rec_off)
@@ -914,7 +1022,7 @@ priv fn write_cold_segment(
     std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, id))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(count))
     std.sys.Fs.write_atomic(seg_bits_path(dir, id), zeros.view_of())?
-    ColdSegment.open(dir, id)?
+    ColdSegment.open_internal(dir, id, false, move bloom, bloom_mask)?
 }
 
 /// Self-contained specification for a background cold-segment compaction job.
@@ -1003,6 +1111,15 @@ pub fn GenUtxoStore.should_flush(store: GenUtxoStore) -> bool {
     }
 }
 
+/// Total RAM bytes used by in-RAM non-base-segment Bloom filters.
+pub fn GenUtxoStore.bloom_bytes(store: GenUtxoStore) -> u64 {
+    let total = 0u64
+    for s in store.segments {
+        total = total + s.bloom.len()
+    }
+    total
+}
+
 priv fn write_manifest(
     dir: str,
     tip_hash: [u8; 32],
@@ -1078,12 +1195,13 @@ pub fn GenUtxoStore.open(
     errdefer {
         segments.drain_with { move s => s.close_quiet() }
     }
-    for _ in 0u64..seg_count {
+    for seg_i in 0u64..seg_count {
         let id = match try btc.wire.read_u64_le(buf, mut cur) {
             .Ok(v) => v,
             .Err(_) => fail StoreError.CorruptManifest,
         }
-        let seg = ColdSegment.open(dir, id)?
+        // Skip Bloom filter on the oldest base segment (seg_i == 0); build for newer segments only.
+        let seg = ColdSegment.open(dir, id, seg_i > 0u64)?
         segments.push_linear(move seg)
     }
 
@@ -1486,7 +1604,7 @@ priv fn merge_cold_segments(
     if !merge_cold_segments_to_disk(dir, new_id, segments, start_seg)? {
         return .None
     }
-    .Some(ColdSegment.open(dir, new_id)?)
+    .Some(ColdSegment.open(dir, new_id, start_seg > 0u64)?)
 }
 
 /// Executes a `CompactionJob` by opening its own read-only `ColdSegment` handles for
@@ -1499,7 +1617,7 @@ pub fn run_compaction_job(
         segs.drain_with { move s => s.close_quiet() }
     }
     for sid in job.source_ids {
-        let seg = ColdSegment.open(job.dir, sid)?
+        let seg = ColdSegment.open(job.dir, sid, false)?
         segs.push_linear(move seg)
     }
     let has_output = merge_cold_segments_to_disk(job.dir, job.new_id, segs.view_of(), 0u64)?
@@ -1613,8 +1731,10 @@ pub fn GenUtxoStore.apply_compaction(
     mut store: GenUtxoStore,
     res: CompactionResult,
 ) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let is_base_compact = !store.segments.is_empty()
+        && vec_contains_u64(res.source_ids.view_of(), store.segments[0u64].id)
     let new_seg_opt: Option<ColdSegment> = if res.has_output {
-        let seg = ColdSegment.open(store.dir, res.new_id)?
+        let seg = ColdSegment.open(store.dir, res.new_id, !is_base_compact)?
         let dirty = false
         for (key, is_spent) in store.compaction_delta_log {
             if seg.find_slot(key) is .Some(slot) {
@@ -1772,7 +1892,8 @@ pub fn GenUtxoStore.flush_defer_compact(
     if !new_puts.is_empty() {
         let seg_id = store.next_seg_id
         store.next_seg_id = store.next_seg_id + 1u64
-        let seg = write_cold_segment(store.dir, seg_id, mut new_puts)?
+        let build_bloom = !store.segments.is_empty()
+        let seg = write_cold_segment(store.dir, seg_id, mut new_puts, build_bloom)?
         store.segments.push_linear(move seg)
     }
 
