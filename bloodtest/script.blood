@@ -303,32 +303,32 @@ priv fn encode_push_for_find_and_delete(data: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn scan_tapscript_op_success(script: [u8]) -> bool {
+priv fn scan_tapscript_op_success(script: [u8]) -> bool fails { ScriptError } {
     let i = 0u64
     while i < script.len {
         let op = script[i]
         if is_op_success(op) { return true }
         if op >= 1u8 && op <= 0x4bu8 {
             let n = op.to_u64()
-            if i + 1u64 + n > script.len { return false }
+            if i + 1u64 + n > script.len { fail ScriptError.BadOpcode }
             i = i + 1u64 + n
         } else if op == 0x4cu8 {
-            if i + 2u64 > script.len { return false }
+            if i + 2u64 > script.len { fail ScriptError.BadOpcode }
             let n = script[i + 1u64].to_u64()
-            if i + 2u64 + n > script.len { return false }
+            if i + 2u64 + n > script.len { fail ScriptError.BadOpcode }
             i = i + 2u64 + n
         } else if op == 0x4du8 {
-            if i + 3u64 > script.len { return false }
+            if i + 3u64 > script.len { fail ScriptError.BadOpcode }
             let n = script[i + 1u64].to_u64() | (script[i + 2u64].to_u64() << 8u64)
-            if i + 3u64 + n > script.len { return false }
+            if i + 3u64 + n > script.len { fail ScriptError.BadOpcode }
             i = i + 3u64 + n
         } else if op == 0x4eu8 {
-            if i + 5u64 > script.len { return false }
+            if i + 5u64 > script.len { fail ScriptError.BadOpcode }
             let n = script[i + 1u64].to_u64()
                 | (script[i + 2u64].to_u64() << 8u64)
                 | (script[i + 3u64].to_u64() << 16u64)
                 | (script[i + 4u64].to_u64() << 24u64)
-            if i + 5u64 + n > script.len { return false }
+            if i + 5u64 + n > script.len { fail ScriptError.BadOpcode }
             i = i + 5u64 + n
         } else {
             i = i + 1u64
@@ -471,7 +471,7 @@ priv fn eval_script_cached(
     if !(sig_ver is SigVersion.Tapscript) && script.len > MAX_SCRIPT_SIZE {
         fail ScriptError.ScriptSize
     }
-    if sig_ver is SigVersion.Tapscript && scan_tapscript_op_success(script) {
+    if sig_ver is SigVersion.Tapscript && scan_tapscript_op_success(script)? {
         return
     }
 
@@ -1193,8 +1193,15 @@ priv fn verify_taproot_v1(
     }
 
     if leaf_ver == TAPROOT_LEAF_TAPSCRIPT {
-        let stack = Vec.with_capacity<Vec<u8>>(stack_len - 2u64)
-        for i in 0u64..(stack_len - 2u64) {
+        // BIP342: OP_SUCCESSx overrides everything, including initial stack size,
+        // stack element size limits, script evaluation, and CleanStack/EvalFalse.
+        if scan_tapscript_op_success(tap_script)? {
+            return
+        }
+        let init_stack_len = stack_len - 2u64
+        if init_stack_len > MAX_STACK_SIZE { fail ScriptError.StackSize }
+        let stack = Vec.with_capacity<Vec<u8>>(init_stack_len)
+        for i in 0u64..init_stack_len {
             if witness[i].len() > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
             stack.push(witness[i].clone())
         }

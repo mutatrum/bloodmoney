@@ -421,9 +421,57 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             std.sys.Stdio.write_out("IBD header error: BadDifficultyBits expected=$expected got=$got\n")?
                             1u8
                         },
+                        btc.veins.P2pError.BadChecksum => {
+                            std.sys.Stdio.write_out("IBD P2P error at tip=${cs.tip_height}: BadChecksum\n")?
+                            1u8
+                        },
+                        btc.veins.P2pError.MalformedPayload => {
+                            std.sys.Stdio.write_out("IBD P2P error at tip=${cs.tip_height}: MalformedPayload\n")?
+                            1u8
+                        },
+                        btc.veins.P2pError.PayloadTooLarge { len } => {
+                            std.sys.Stdio.write_out("IBD P2P error at tip=${cs.tip_height}: PayloadTooLarge len=$len\n")?
+                            1u8
+                        },
+                        btc.veins.P2pError.ProtocolViolation => {
+                            std.sys.Stdio.write_out("IBD P2P error at tip=${cs.tip_height}: ProtocolViolation\n")?
+                            1u8
+                        },
+                        btc.badblood.ConnectError.BadPrevBlock => {
+                            std.sys.Stdio.write_out("IBD connect error at tip=${cs.tip_height}: BadPrevBlock\n")?
+                            1u8
+                        },
+                        btc.badblood.ConnectError.BlockRule(re) => {
+                            std.sys.Stdio.write_out("IBD consensus BlockRule error at tip=${cs.tip_height}: $re\n")?
+                            1u8
+                        },
+                        btc.badblood.ConnectError.Script(se) => {
+                            std.sys.Stdio.write_out("IBD consensus Script error at tip=${cs.tip_height}: $se\n")?
+                            1u8
+                        },
+                        btc.badblood.ConnectError.Store(st) => {
+                            std.sys.Stdio.write_out("IBD store error during connect at tip=${cs.tip_height}: $st\n")?
+                            1u8
+                        },
+                        btc.written.StoreError.CorruptManifest => {
+                            std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CorruptManifest\n")?
+                            1u8
+                        },
+                        btc.written.StoreError.CorruptSegment => {
+                            std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CorruptSegment\n")?
+                            1u8
+                        },
+                        btc.written.StoreError.CorruptBitset => {
+                            std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CorruptBitset\n")?
+                            1u8
+                        },
+                        btc.written.StoreError.CompactionIo => {
+                            std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CompactionIo\n")?
+                            1u8
+                        },
                         e => {
                             let _ = e
-                            std.sys.Stdio.write_out("IBD failed (other P2P, consensus, or store error)\n")?
+                            std.sys.Stdio.write_out("IBD failed at tip=${cs.tip_height} (other error)\n")?
                             1u8
                         },
                     }

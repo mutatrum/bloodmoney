@@ -305,3 +305,56 @@ test "BIP68 relative locktimes (height and 512s MTP)" {
     assert rt12 is .Err(BlockRuleError.SequenceLockNotSatisfied)
     check_sequence_locks(tx_t, 13u32, coins.view_of(), times.view_of(), true)?
 }
+
+test "BIP342 Tapscript OP_SUCCESSx bypasses CleanStack and PushSize" {
+    let flags = ScriptFlags.consensus_all()
+    let p2tr_spk = std.enc.hex_decode_vec("5120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3")?
+    let ctrl = Vec.with_capacity<u8>(33u64)
+    ctrl.push(0xc0u8) // TAPROOT_LEAF_TAPSCRIPT, parity 0
+    for _ in 0u64..32u64 { ctrl.push(0x22u8) }
+
+    // 1. OP_SUCCESS80 (0x50) with 0 initial witness stack items: must succeed (no CleanStack).
+    let wit1 = Vec.new<Vec<u8>>()
+    let ts1 = Vec.new<u8>()
+    ts1.push(0x50u8)
+    wit1.push(move ts1)
+    wit1.push(ctrl.clone())
+    let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit1)
+    let coins1 = Vec.new<SpentCoin>()
+    coins1.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: p2tr_spk.clone() })
+    provide { Sigs.Fake } {
+        verify_script(tx1, 0u64, coins1.view_of(), flags)?
+    }
+
+    // 2. OP_SUCCESS187 (0xbb) with 2 witness items including a >520-byte item: must succeed.
+    let wit2 = Vec.new<Vec<u8>>()
+    let big = Vec.with_capacity<u8>(600u64)
+    for _ in 0u64..600u64 { big.push(0x42u8) }
+    wit2.push(move big)
+    wit2.push(Vec.new<u8>())
+    let ts2 = Vec.new<u8>()
+    ts2.push(0x6au8) // OP_RETURN before OP_SUCCESS187: still succeeds because scan precedes eval
+    ts2.push(0xbbu8)
+    wit2.push(move ts2)
+    wit2.push(ctrl.clone())
+    let tx2 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit2)
+    let coins2 = Vec.new<SpentCoin>()
+    coins2.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: p2tr_spk.clone() })
+    provide { Sigs.Fake } {
+        verify_script(tx2, 0u64, coins2.view_of(), flags)?
+    }
+
+    // 3. Normal Tapscript (OP_NOP) with 0 stack items still fails CleanStack.
+    let wit3 = Vec.new<Vec<u8>>()
+    let ts3 = Vec.new<u8>()
+    ts3.push(0x61u8) // OP_NOP
+    wit3.push(move ts3)
+    wit3.push(move ctrl)
+    let tx3 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit3)
+    let coins3 = Vec.new<SpentCoin>()
+    coins3.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: move p2tr_spk })
+    provide { Sigs.Fake } {
+        let r3 = try verify_script(tx3, 0u64, coins3.view_of(), flags)
+        assert r3 is .Err(ScriptError.CleanStack)
+    }
+}
