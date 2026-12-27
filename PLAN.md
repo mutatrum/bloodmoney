@@ -73,9 +73,10 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - **Core-compatible archival block store (`written/archive.blood`, `BLOODMONEY_ARCHIVE=1`):** writes Core-format 128 MiB `blocks/blkNNNNN.dat` (`[magic][len][raw_block]`) + 48-byte append-only `block_index.bin` with O(1) `pread` lookups, offline `reindex_from_blk_files` from an existing Core `blocks/` directory, and serves `getdata(MSG_BLOCK / MSG_WITNESS_BLOCK)` + `getheaders` to peers.
 - **Gate:** Deterministic `BlockArchive` rollover/reindex test and `SimNet` live tip-following + automatic fork reorg + archival `getdata` serving test passing (`50/50` workspace tests). (Passing)
 
-### Phase 2: Mempool & Tx Relay (`newblood`)
-- **In-RAM mempool (`newblood`):** validate unconfirmed transactions against `ChainState.utxo` + in-mempool parents, track ancestor/descendant package fee-rates (CPFP), support BIP125 RBF, evict lowest descendant fee-rate packages at RAM cap, subscribe to `BlockConnected` / `BlockDisconnected`, and persist/reload `mempool.dat` atomically across clean restarts.
-- **P2P tx relay (`veins`):** handle `inv` / `getdata` / `tx` messages with peers.
+### Phase 2: Mempool & Tx Relay (`newblood`, `veins`, `node`) (Done)
+- **In-RAM mempool (`newblood/mempool.blood`):** validates unconfirmed transactions against `ChainState.utxo` + in-mempool parents, tracks CPFP ancestor/descendant package fee-rates, enforces BIP125 RBF, evicts lowest descendant fee-rate packages at RAM cap (raising `mempool_min_feerate`), handles `on_block_connected` / `on_block_disconnected`, provides `top_by_ancestor_feerate` for template assembly, and atomically persists/reloads `mempool.dat` in parent-before-child topological order.
+- **P2P tx relay (`veins/p2p.blood`, `veins/live.blood`, `node/main.blood`):** handles `MSG_TX` / `MSG_WITNESS_TX`, `P2pMessage.Tx`, `inv`/`getdata` relay, confirmation eviction, and `$datadir/mempool.dat` load/save across restarts.
+- **Gate:** Deterministic `newblood` CPFP/RBF/eviction/`mempool.dat` test and `SimNet` live P2P tx admission + `getdata` serving test passing (`51/51` workspace tests). (Passing)
 
 ### Phase 3: Mining Backend (`stone`)
 - **Block template builder (`stone`):** pack highest ancestor-feerate packages within the 4M weight and 80k sigops limits (BIP34 + BIP141 witness commitment), rebuilding immediately on every `TipChanged` event.

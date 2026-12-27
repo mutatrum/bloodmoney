@@ -17,7 +17,7 @@ MVP complete (`48/48` workspace tests passing on `blood 0.0.25`), live-tested on
 | `badblood/` | Transactional `ChainState.connect_block`, `disconnect_tip`, `reorg_to_branch`, rolling `BlockUndo` log, 8-core `verify_script_batch`, typed `ChainEvent`s | Done |
 | `veins/` | P2P v1 framing, Linux `epoll` multi-peer IBD, IPv4 DNS seed discovery, `$datadir/peers.txt` good-peer caching, 3s head-of-line hedging, 8-block parallel decode/precheck, cross-block script verification pipeline | Done |
 | `node/` | CLI entry point (`btc.node.main`) with unified `BLOODMONEY_MEM_MB` budget and automatic `cores - 2` worker thread capping | Done |
-| `newblood/` | Mempool + tx relay (post-IBD) | Future |
+| `newblood/` | In-RAM mempool (CPFP ancestor/descendant fee-rates, BIP125 RBF, bounded-RAM eviction, atomic `mempool.dat` persistence) | Done |
 | `stone/` | Fee estimation + Stratum local IPC / SV2 template provider (post-IBD) | Future |
 
 ## Build and test

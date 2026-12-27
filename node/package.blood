@@ -9,6 +9,7 @@ Package {
         Dep { name: "bloodtest", allow_ffi: true }
         Dep { name: "written", caps: [.Fs, .Scheduler], allow_ffi: true }
         Dep { name: "badblood", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "newblood", caps: [.Fs, .Scheduler], allow_ffi: true }
         Dep { name: "veins", caps: [.Net, .Clock, .Fs, .Stdio, .Scheduler], allow_ffi: true }
     ]
 }

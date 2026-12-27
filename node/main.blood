@@ -360,7 +360,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
                         std.sys.Stdio.write_out("IBD complete: headers=${stats.headers_synced} blocks=${stats.blocks_connected} txs=${stats.total_txs} tip=${stats.tip_height} ($tip_hex)\n")?
                         if follow_tip {
-                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive)...\n")?
+                            let mempool_path = "$datadir/mempool.dat"
+                            let mp = btc.newblood.Mempool.new(0u64, 0u64)
+                            let mp_flags = btc.veins.block_flags_for_height(chain_id, cs.tip_height + 1u32).script
+                            let loaded_txs = try {
+                                mp.load_from_file(mempool_path, cs, mp_flags)?
+                            } catch {
+                                _ => 0u64,
+                            }
+                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, mempool_loaded=$loaded_txs)...\n")?
                             let live_arch: Option<btc.written.BlockArchive> = if enable_archive {
                                 try {
                                     .Some(btc.written.BlockArchive.open(archive_dir, params.magic, 0u64)?)
@@ -378,6 +386,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 now_unix: 0u32,
                                 headers_path: headers_path.clone(),
                                 peers_path: peers_path.clone(),
+                                mempool_path: mempool_path.clone(),
                                 max_tip_updates: 0u64,
                             }
                             let _ = btc.veins.follow_tip_multi_addrs(
@@ -385,6 +394,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 max_peers,
                                 mut header_chain,
                                 mut cs,
+                                mut mp,
                                 mut live_arch,
                                 live_cfg,
                             )?

@@ -50,6 +50,20 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
         let fds = Vec.new<std.os.Fd>()
         fds.push_linear(move c)
 
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        // Seed a spendable non-coinbase UTXO so we can also test live P2P tx admission & serving!
+        let seed_op = btc.wire.OutPoint { txid: [0x55u8; 32], vout: 0u32 }
+        let seed_spk = Vec.new<u8>()
+        seed_spk.push(0x51u8)
+        cs.utxo.put(seed_op, btc.written.UtxoEntry {
+            value: 50_000i64,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: btc.written.ScriptBuf.from_slice(seed_spk.view_of()),
+        })
+        let live_tx = make_spend_tx(seed_op, 0x51u8, 45_000i64) // 5,000 sat fee
+        let live_txid = live_tx.txid()
+
         let setup_res = try {
             send_msg(s, magic, P2pMessage.Version(VersionPayload {
                 version: PROTOCOL_VERSION,
@@ -62,9 +76,11 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
             }))?
             send_msg(s, magic, P2pMessage.Verack)?
 
-            // 1. Peer asks for archived blk1 via GetData -> node must serve it!
+            // 1. Peer sends a live unconfirmed tx, then asks for it + archived blk1 via GetData!
+            send_msg(s, magic, P2pMessage.Tx(live_tx))?
             let ask = Vec.new<InvVector>()
             ask.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: blk1.header.block_hash() })
+            ask.push(InvVector { kind: MSG_WITNESS_TX, hash: live_txid })
             send_msg(s, magic, P2pMessage.GetData(move ask))?
 
             // 2. Peer announces competing heavier Branch B (blk2b + blk3b) -> automatic reorg to height 3!
@@ -86,12 +102,16 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
             now_unix: 0u32,
             headers_path: "live_headers.bin",
             peers_path: "",
+            mempool_path: "live_mempool.dat",
             max_tip_updates: 1u64, // reorg to blk2b + blk3b
         }
-        let st = follow_tip_on_fds(move fds, mut hc, mut cs, mut archive_opt, cfg)?
+        let st = follow_tip_on_fds(move fds, mut hc, mut cs, mut mp, mut archive_opt, cfg)?
         assert st.tip_height == 3u32
         assert st.reorgs == 1u64
         assert st.blocks_served == 1u64
+        assert st.txs_accepted == 1u64
+        assert st.txs_served == 1u64
+        assert mp.contains(live_txid)
         assert cs.tip_hash == tip3b_hash
         if archive_opt is .Some(a) {
             assert a.contains(tip3b_hash)

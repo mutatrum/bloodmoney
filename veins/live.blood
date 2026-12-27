@@ -9,6 +9,7 @@ pub struct LiveConfig {
     pub now_unix: u32,
     pub headers_path: str,
     pub peers_path: str = "",
+    pub mempool_path: str = "",
     pub max_tip_updates: u64 = 0u64, // 0 = run indefinitely; > 0 = stop after N tip updates (tests)
 }
 
@@ -18,6 +19,8 @@ pub struct LiveStats {
     pub reorgs: u64,
     pub blocks_served: u64,
     pub headers_served: u64,
+    pub txs_accepted: u64,
+    pub txs_served: u64,
     pub tip_height: u32,
 }
 
@@ -117,17 +120,21 @@ priv fn serve_getheaders(
     n
 }
 
-/// Serves a peer's `getdata` request using `archive_opt` (raw `block` frames) and `notfound` for misses.
+/// Serves a peer's `getdata` request using `archive_opt` (raw `block` frames), `mempool`
+/// (`tx` messages), and `notfound` for misses. Returns `(blocks_served, txs_served)`.
 priv fn serve_getdata(
     fd: std.os.Fd,
     magic: [u8; 4],
     archive_opt: Option<btc.written.BlockArchive>,
+    mempool: btc.newblood.Mempool,
     invs: [InvVector],
-) -> u64 needs { std.sys.Net, std.sys.Fs } {
-    let served = 0u64
+) -> (u64, u64) needs { std.sys.Net, std.sys.Fs } {
+    let served_blk = 0u64
+    let served_tx = 0u64
     let missing = Vec.new<InvVector>()
     for inv in invs {
         let is_blk = inv.kind == MSG_BLOCK || inv.kind == MSG_WITNESS_BLOCK
+        let is_tx = inv.kind == MSG_TX || inv.kind == MSG_WITNESS_TX
         if is_blk {
             let raw_opt: Option<Vec<u8>> = match archive_opt {
                 .Some(arch) => try {
@@ -146,7 +153,19 @@ priv fn serve_getdata(
                 } catch {
                     std.sys.IoError { .. } => false,
                 }
-                if ok { served = served + 1u64 }
+                if ok { served_blk = served_blk + 1u64 }
+            } else {
+                missing.push(inv)
+            }
+        } else if is_tx {
+            if mempool.get_tx(inv.hash) is .Some(tx) {
+                let ok = try {
+                    send_msg(fd, magic, P2pMessage.Tx(move tx))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok { served_tx = served_tx + 1u64 }
             } else {
                 missing.push(inv)
             }
@@ -162,16 +181,17 @@ priv fn serve_getdata(
             std.sys.IoError { .. } => false,
         }
     }
-    served
+    (served_blk, served_tx)
 }
 
 /// Stays connected to peers after IBD to follow live tip blocks, execute automatic fork-choice
-/// reorgs via `ChainState.reorg_to_branch`, archive new blocks into `BlockArchive`, and serve
-/// `getdata` / `getheaders` to peers.
+/// reorgs via `ChainState.reorg_to_branch`, maintain the `newblood` mempool (with P2P tx relay),
+/// archive new blocks into `BlockArchive`, and serve `getdata` / `getheaders` to peers.
 pub fn follow_tip_on_fds(
     move fds: Vec<std.os.Fd>,
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.badblood.ChainState,
+    mut mempool: btc.newblood.Mempool,
     mut archive_opt: Option<btc.written.BlockArchive>,
     cfg: LiveConfig,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
@@ -274,6 +294,8 @@ pub fn follow_tip_on_fds(
     let reorgs = 0u64
     let blocks_served = 0u64
     let headers_served = 0u64
+    let txs_accepted = 0u64
+    let txs_served = 0u64
     let tip_updates = 0u64
 
     loop {
@@ -307,6 +329,7 @@ pub fn follow_tip_on_fds(
                                 block_flags_for_height(chain_id, h_u32),
                                 cfg.verify_scripts,
                             )?
+                            mempool.on_block_connected(entry.block)
                             archive_put_if_some(mut archive_opt, bh, entry.raw.view_of())?
                             chainstate.flush()?
                             blocks_connected = blocks_connected + 1u64
@@ -346,6 +369,9 @@ pub fn follow_tip_on_fds(
                             cfg.verify_scripts,
                         )?
                         let _ = disc
+                        for rb in branch {
+                            mempool.on_block_connected(rb)
+                        }
                         for (bh, raw_b) in raws {
                             archive_put_if_some(mut archive_opt, bh, raw_b.view_of())?
                         }
@@ -460,10 +486,12 @@ pub fn follow_tip_on_fds(
                     },
                     P2pMessage.Inv(invs) => {
                         let need_hdrs = false
+                        let want_txs = Vec.new<InvVector>()
                         for inv in invs {
                             if (inv.kind == MSG_BLOCK || inv.kind == MSG_WITNESS_BLOCK) && !header_chain.contains(inv.hash) {
                                 need_hdrs = true
-                                break
+                            } else if (inv.kind == MSG_TX || inv.kind == MSG_WITNESS_TX) && !mempool.contains(inv.hash) {
+                                want_txs.push(InvVector { kind: MSG_WITNESS_TX, hash: inv.hash })
                             }
                         }
                         if need_hdrs {
@@ -477,6 +505,38 @@ pub fn follow_tip_on_fds(
                                 true
                             } catch {
                                 std.sys.IoError { .. } => false,
+                            }
+                        }
+                        if !want_txs.is_empty() {
+                            let _ = try {
+                                send_msg(peers[pi].fd, magic, P2pMessage.GetData(move want_txs))?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        }
+                    },
+                    P2pMessage.Tx(tx) => {
+                        let next_h = chainstate.tip_height + 1u32
+                        let sflags = block_flags_for_height(chain_id, next_h).script
+                        let accepted_opt: Option<[u8; 32]> = try {
+                            .Some(mempool.accept_tx(tx, chainstate, sflags, cfg.now_unix.to_u64())?)
+                        } catch {
+                            _ => .None,
+                        }
+                        if accepted_opt is .Some(txid) {
+                            txs_accepted = txs_accepted + 1u64
+                            // Relay newly admitted txid to all other alive peers.
+                            for oi in 0u64..peers.len() {
+                                if oi == pi || !peers[oi].alive { continue }
+                                let ann = Vec.with_capacity<InvVector>(1u64)
+                                ann.push(InvVector { kind: MSG_TX, hash: txid })
+                                let _ = try {
+                                    send_msg(peers[oi].fd, magic, P2pMessage.Inv(move ann))?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
                             }
                         }
                     },
@@ -500,8 +560,9 @@ pub fn follow_tip_on_fds(
                         }
                     },
                     P2pMessage.GetData(invs) => {
-                        let n = serve_getdata(peers[pi].fd, magic, archive_opt, invs.view_of())
-                        blocks_served = blocks_served + n
+                        let (nb, nt) = serve_getdata(peers[pi].fd, magic, archive_opt, mempool, invs.view_of())
+                        blocks_served = blocks_served + nb
+                        txs_served = txs_served + nt
                     },
                     P2pMessage.GetHeaders(req) => {
                         let n = serve_getheaders(peers[pi].fd, magic, mut header_chain, req)
@@ -517,11 +578,22 @@ pub fn follow_tip_on_fds(
         }
     }
 
+    if cfg.mempool_path != "" {
+        let _ = try {
+            mempool.save_to_file(cfg.mempool_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
     LiveStats {
         blocks_connected,
         reorgs,
         blocks_served,
         headers_served,
+        txs_accepted,
+        txs_served,
         tip_height: chainstate.tip_height,
     }
 }
@@ -533,6 +605,7 @@ pub fn follow_tip_multi_addrs(
     max_peers: u64,
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.badblood.ChainState,
+    mut mempool: btc.newblood.Mempool,
     mut archive_opt: Option<btc.written.BlockArchive>,
     cfg: LiveConfig,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
@@ -549,6 +622,8 @@ pub fn follow_tip_multi_addrs(
     let total_reorgs = 0u64
     let total_served = 0u64
     let total_hdrs = 0u64
+    let total_txs_acc = 0u64
+    let total_txs_srv = 0u64
 
     loop {
         let fds = Vec.new<std.os.Fd>()
@@ -572,11 +647,13 @@ pub fn follow_tip_multi_addrs(
             break
         }
 
-        let st = follow_tip_on_fds(move fds, mut header_chain, mut chainstate, mut archive_opt, cfg.clone())?
+        let st = follow_tip_on_fds(move fds, mut header_chain, mut chainstate, mut mempool, mut archive_opt, cfg.clone())?
         total_blocks = total_blocks + st.blocks_connected
         total_reorgs = total_reorgs + st.reorgs
         total_served = total_served + st.blocks_served
         total_hdrs = total_hdrs + st.headers_served
+        total_txs_acc = total_txs_acc + st.txs_accepted
+        total_txs_srv = total_txs_srv + st.txs_served
         if cfg.max_tip_updates > 0u64 {
             break
         }
@@ -587,6 +664,8 @@ pub fn follow_tip_multi_addrs(
         reorgs: total_reorgs,
         blocks_served: total_served,
         headers_served: total_hdrs,
+        txs_accepted: total_txs_acc,
+        txs_served: total_txs_srv,
         tip_height: chainstate.tip_height,
     }
 }

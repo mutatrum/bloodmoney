@@ -1,0 +1,144 @@
+namespace btc.newblood;
+
+priv fn make_test_tx(
+    prev_txid: [u8; 32],
+    prev_vout: u32,
+    out_value: i64,
+    sequence: u32,
+) -> btc.wire.Tx {
+    let ss = Vec.new<u8>()
+    ss.push(0x51u8) // OP_1
+    let ins = Vec.new<btc.wire.TxIn>()
+    ins.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: prev_txid, vout: prev_vout },
+        script_sig: move ss,
+        sequence,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8) // OP_1
+    let outs = Vec.new<btc.wire.TxOut>()
+    outs.push(btc.wire.TxOut { value: out_value, script_pubkey: move spk })
+    btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time: 0u32 }
+}
+
+priv fn seed_utxo(mut cs: btc.badblood.ChainState, txid_byte: u8, value: i64) -> btc.wire.OutPoint {
+    let op = btc.wire.OutPoint { txid: [txid_byte; 32], vout: 0u32 }
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8)
+    cs.utxo.put(
+        op,
+        btc.written.UtxoEntry {
+            value,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: btc.written.ScriptBuf.from_slice(spk.view_of()),
+        },
+    )
+    op
+}
+
+test "Mempool CPFP ancestor/descendant fees, BIP125 RBF, eviction, block confirm, and mempool.dat reload" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = btc.badblood.ChainState.open("mp_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_height = 10u32
+        cs.has_genesis = true
+        let flags = btc.bloodtest.ScriptFlags.genesis()
+
+        let op_a = seed_utxo(mut cs, 0x11u8, 100_000i64)
+        let op_b = seed_utxo(mut cs, 0x22u8, 100_000i64)
+
+        let mp = Mempool.new(10_000_000u64, 1_000u64)
+
+        // 1. Low-fee parent A1 (fee=500 sat) + high-fee CPFP child A2 (fee=10,000 sat).
+        let tx_a1 = make_test_tx(op_a.txid, 0u32, 99_500i64, 0xffff_fffdu32) // signals RBF
+        let id_a1 = mp.accept_tx(tx_a1.clone(), cs, flags, 1_700_000_000u64)?
+        let tx_a2 = make_test_tx(id_a1, 0u32, 89_500i64, 0xffff_ffffu32)
+        let id_a2 = mp.accept_tx(tx_a2.clone(), cs, flags, 1_700_000_010u64)?
+        assert mp.len() == 2u64
+
+        // Verify ancestor/descendant fees updated across CPFP pair.
+        let e_a1 = mp.entries.get_view(uint.U256.from_le_bytes(id_a1))
+        let e_a2 = mp.entries.get_view(uint.U256.from_le_bytes(id_a2))
+        if e_a1 is .Some(ea1) {
+            assert ea1.fee == 500i64
+            assert ea1.descendant_fee == 10_500i64
+        } else { assert false }
+        if e_a2 is .Some(ea2) {
+            assert ea2.fee == 10_000i64
+            assert ea2.ancestor_fee == 10_500i64
+        } else { assert false }
+
+        // 2. Medium-fee standalone tx B1 (fee=2,000 sat) -> top_by_ancestor_feerate ranks A2 first!
+        let tx_b1 = make_test_tx(op_b.txid, 0u32, 98_000i64, 0xffff_fffdu32)
+        let id_b1 = mp.accept_tx(tx_b1.clone(), cs, flags, 1_700_000_020u64)?
+        let ranked = mp.top_by_ancestor_feerate()
+        assert ranked.len() == 3u64
+        assert ranked[0u64].txid == id_a2
+
+        // 3. BIP125 RBF: replace B1 (fee=2,000) with B1_rbf (fee=5,000).
+        let tx_b1_rbf = make_test_tx(op_b.txid, 0u32, 95_000i64, 0xffff_ffffu32)
+        let id_b1_rbf = mp.accept_tx(tx_b1_rbf.clone(), cs, flags, 1_700_000_030u64)?
+        assert !mp.contains(id_b1)
+        assert mp.contains(id_b1_rbf)
+        assert mp.len() == 3u64
+
+        // Non-RBF-signaling B1_rbf cannot be replaced!
+        let tx_b1_bad = make_test_tx(op_b.txid, 0u32, 80_000i64, 0xffff_ffffu32)
+        let bad_rbf = try {
+            let _ = mp.accept_tx(tx_b1_bad, cs, flags, 1_700_000_040u64)?
+            false
+        } catch {
+            MempoolError.RbfNotSignaled => true,
+            _ => false,
+        }
+        assert bad_rbf
+
+        // 4. Persist mempool.dat and reload into a fresh Mempool (topological CPFP order preserved!).
+        mp.save_to_file("mempool.dat")?
+        let mp2 = Mempool.new(10_000_000u64, 1_000u64)
+        let loaded = mp2.load_from_file("mempool.dat", cs, flags)?
+        assert loaded == 3u64
+        assert mp2.contains(id_a1)
+        assert mp2.contains(id_a2)
+        assert mp2.contains(id_b1_rbf)
+
+        // 5. Block confirmation of A1 keeps CPFP child A2 alive with updated ancestor_fee!
+        let blk_txs = Vec.new<btc.wire.Tx>()
+        let cb_in = Vec.new<btc.wire.TxIn>()
+        cb_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        blk_txs.push(btc.wire.Tx { version: 2i32, inputs: cb_in, outputs: Vec.new<btc.wire.TxOut>(), lock_time: 0u32 })
+        blk_txs.push(tx_a1)
+        let blk = btc.wire.Block {
+            header: btc.wire.Header {
+                version: 1i32, prev_block: [0u8; 32], merkle_root: [0u8; 32], time: 0u32, bits: 0u32, nonce: 0u32,
+            },
+            txs: blk_txs,
+        }
+        mp2.on_block_connected(blk)
+        assert !mp2.contains(id_a1)
+        assert mp2.contains(id_a2)
+        if mp2.entries.get_view(uint.U256.from_le_bytes(id_a2)) is .Some(ea2_after) {
+            assert ea2_after.parents.is_empty()
+            assert ea2_after.ancestor_fee == 10_000i64
+        } else { assert false }
+
+        // 6. Bounded-RAM eviction drops lowest descendant-feerate entry and raises mempool_min_feerate.
+        let mp_small = Mempool.new(1000u64, 1_000u64) // fits ~2 txs
+        let op_c = seed_utxo(mut cs, 0x33u8, 100_000i64)
+        let op_d = seed_utxo(mut cs, 0x44u8, 100_000i64)
+        let id_low = mp_small.accept_tx(make_test_tx(op_a.txid, 0u32, 99_500i64, 0xffff_ffffu32), cs, flags, 1u64)?
+        let id_mid = mp_small.accept_tx(make_test_tx(op_c.txid, 0u32, 95_000i64, 0xffff_ffffu32), cs, flags, 2u64)?
+        let id_hi  = mp_small.accept_tx(make_test_tx(op_d.txid, 0u32, 80_000i64, 0xffff_ffffu32), cs, flags, 3u64)?
+        assert !mp_small.contains(id_low)
+        assert mp_small.contains(id_mid)
+        assert mp_small.contains(id_hi)
+        assert mp_small.mempool_min_feerate > 1_000u64
+    }
+}

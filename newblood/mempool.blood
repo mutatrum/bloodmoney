@@ -1,0 +1,770 @@
+/// In-RAM Bitcoin mempool with CPFP ancestor/descendant fee-rate tracking,
+/// BIP125 Replace-By-Fee, bounded-RAM eviction, reorg re-insertion, and atomic `mempool.dat`.
+namespace btc.newblood;
+
+pub const DEFAULT_MAX_MEMPOOL_BYTES: u64 = 300_000_000u64 // 300 MiB
+pub const DEFAULT_MIN_RELAY_FEERATE: u64 = 1_000u64       // 1,000 sat/kvB (1 sat/vB)
+pub const MAX_ANCESTOR_COUNT: u64 = 25u64
+pub const MAX_DESCENDANT_COUNT: u64 = 25u64
+priv const MEMPOOL_MAGIC: [u8; 8] = [0x42u8, 0x4du8, 0x4du8, 0x50u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "BMMP0001"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MempoolError {
+    AlreadyInMempool,
+    CoinbaseNotAllowed,
+    MissingInputs,
+    RbfNotSignaled,
+    RbfInsufficientFee,
+    FeeBelowMin { fee: i64, min_fee: i64 },
+    TooManyAncestors,
+    TooManyDescendants,
+    TxRule(btc.bloodtest.BlockRuleError),
+    Script(btc.bloodtest.ScriptError),
+    Store(btc.written.StoreError),
+    CorruptSnapshot,
+}
+
+@derive(std.Eq)
+pub struct MempoolEntry {
+    pub tx: btc.wire.Tx,
+    pub txid: [u8; 32],
+    pub wtxid: [u8; 32],
+    pub fee: i64,
+    pub vsize: u64,
+    pub weight: u64,
+    pub sigop_cost: u64,
+    pub added_height: u32,
+    pub added_time: u64,
+    pub bip125_replaceable: bool,
+    pub parents: Vec<[u8; 32]>,
+    pub children: Vec<[u8; 32]>,
+    pub ancestor_fee: i64,
+    pub ancestor_vsize: u64,
+    pub descendant_fee: i64,
+    pub descendant_vsize: u64,
+    pub approx_bytes: u64,
+}
+
+pub struct Mempool {
+    pub entries: Map<uint.U256, MempoolEntry>,
+    pub spent_outpoints: Map<btc.written.OutPointKey, uint.U256>,
+    pub total_bytes: u64,
+    pub max_bytes: u64,
+    pub min_relay_feerate: u64,
+    pub mempool_min_feerate: u64,
+}
+
+pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_MEMPOOL_BYTES } else { max_bytes }
+    let min_r = if min_relay_feerate == 0u64 { DEFAULT_MIN_RELAY_FEERATE } else { min_relay_feerate }
+    Mempool {
+        entries: Map.new<uint.U256, MempoolEntry>(),
+        spent_outpoints: Map.new<btc.written.OutPointKey, uint.U256>(),
+        total_bytes: 0u64,
+        max_bytes: cap,
+        min_relay_feerate: min_r,
+        mempool_min_feerate: min_r,
+    }
+}
+
+pub fn Mempool.len(mp: Mempool) -> u64 {
+    mp.entries.len()
+}
+
+pub fn Mempool.contains(mp: Mempool, txid: [u8; 32]) -> bool {
+    mp.entries.get_view(uint.U256.from_le_bytes(txid)) is .Some(_)
+}
+
+pub fn Mempool.get_tx(mp: Mempool, txid: [u8; 32]) -> Option<btc.wire.Tx> {
+    match mp.entries.get_view(uint.U256.from_le_bytes(txid)) {
+        .Some(e) => .Some(e.tx.clone()),
+        .None => .None,
+    }
+}
+
+priv fn min_fee_for_vsize(vsize: u64, feerate_sat_per_kvb: u64) -> i64 {
+    let num = vsize * feerate_sat_per_kvb
+    ((num + 999u64) / 1000u64).to_i64()
+}
+
+priv fn approx_entry_bytes(tx: btc.wire.Tx, weight: u64) -> u64 {
+    // Serialized size + Rust/Blood struct & map overhead (~320B base + 64B/input + 48B/output).
+    (weight / 4u64) + 320u64 + tx.inputs.len() * 64u64 + tx.outputs.len() * 48u64
+}
+
+priv fn signals_bip125(tx: btc.wire.Tx) -> bool {
+    for inp in tx.inputs {
+        if inp.sequence < 0xffff_fffeu32 { return true }
+    }
+    false
+}
+
+/// Collects all unique ancestor txids (including `start_txid`) via BFS up `parents`.
+priv fn collect_ancestors(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
+    let seen = Map.new<uint.U256, bool>()
+    let order = Vec.new<uint.U256>()
+    let _ = seen.insert(start_key, true)
+    order.push(start_key)
+    let qi = 0u64
+    while qi < order.len() {
+        let cur = order[qi]
+        qi = qi + 1u64
+        if mp.entries.get_view(cur) is .Some(e) {
+            for p in e.parents {
+                let pk = uint.U256.from_le_bytes(p)
+                if seen.get_view(pk) is .None {
+                    let _ = seen.insert(pk, true)
+                    order.push(pk)
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Collects all unique descendant txids (including `start_key`) via BFS down `children`.
+priv fn collect_descendants(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
+    let seen = Map.new<uint.U256, bool>()
+    let order = Vec.new<uint.U256>()
+    let _ = seen.insert(start_key, true)
+    order.push(start_key)
+    let qi = 0u64
+    while qi < order.len() {
+        let cur = order[qi]
+        qi = qi + 1u64
+        if mp.entries.get_view(cur) is .Some(e) {
+            for c in e.children {
+                let ck = uint.U256.from_le_bytes(c)
+                if seen.get_view(ck) is .None {
+                    let _ = seen.insert(ck, true)
+                    order.push(ck)
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Recomputes `ancestor_fee`/`ancestor_vsize` and `descendant_fee`/`descendant_vsize` for `key`.
+priv fn recompute_entry_stats(mut mp: Mempool, key: uint.U256) {
+    if mp.entries.get_view(key) is .None { return }
+    let ancs = collect_ancestors(mp, key)
+    let anc_fee = 0i64
+    let anc_vsize = 0u64
+    for ak in ancs {
+        if mp.entries.get_view(ak) is .Some(ae) {
+            anc_fee = anc_fee + ae.fee
+            anc_vsize = anc_vsize + ae.vsize
+        }
+    }
+    let descs = collect_descendants(mp, key)
+    let desc_fee = 0i64
+    let desc_vsize = 0u64
+    for dk in descs {
+        if mp.entries.get_view(dk) is .Some(de) {
+            desc_fee = desc_fee + de.fee
+            desc_vsize = desc_vsize + de.vsize
+        }
+    }
+    if mp.entries.remove(key) is .Some(e) {
+        let updated = MempoolEntry {
+            tx: move e.tx,
+            txid: e.txid,
+            wtxid: e.wtxid,
+            fee: e.fee,
+            vsize: e.vsize,
+            weight: e.weight,
+            sigop_cost: e.sigop_cost,
+            added_height: e.added_height,
+            added_time: e.added_time,
+            bip125_replaceable: e.bip125_replaceable,
+            parents: move e.parents,
+            children: move e.children,
+            ancestor_fee: anc_fee,
+            ancestor_vsize: anc_vsize,
+            descendant_fee: desc_fee,
+            descendant_vsize: desc_vsize,
+            approx_bytes: e.approx_bytes,
+        }
+        let _ = mp.entries.insert(key, move updated)
+    }
+}
+
+priv fn remove_txid_from_vec(mut v: Vec<[u8; 32]>, target: [u8; 32]) {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == target {
+            let last = v.len() - 1u64
+            v[i] = v[last]
+            let _ = match try v.pop() {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+/// Removes a single entry (unlinking from parents/children and freeing `spent_outpoints`).
+priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
+    let affected = Vec.new<uint.U256>()
+    let .Some(e) = mp.entries.remove(key) else { return affected }
+    mp.total_bytes = mp.total_bytes.saturating_sub(e.approx_bytes)
+
+    for inp in e.tx.inputs {
+        let opk = btc.written.OutPointKey.from_outpoint(inp.prevout)
+        if mp.spent_outpoints.get_view(opk) is .Some(spender) {
+            if spender.to_owned() == key {
+                let _ = mp.spent_outpoints.remove(opk)
+            }
+        }
+    }
+
+    for p in e.parents {
+        let pk = uint.U256.from_le_bytes(p)
+        if mp.entries.remove(pk) is .Some(pe) {
+            let mut_children = move pe.children
+            remove_txid_from_vec(mut mut_children, e.txid)
+            let updated = MempoolEntry {
+                tx: move pe.tx,
+                txid: pe.txid,
+                wtxid: pe.wtxid,
+                fee: pe.fee,
+                vsize: pe.vsize,
+                weight: pe.weight,
+                sigop_cost: pe.sigop_cost,
+                added_height: pe.added_height,
+                added_time: pe.added_time,
+                bip125_replaceable: pe.bip125_replaceable,
+                parents: move pe.parents,
+                children: move mut_children,
+                ancestor_fee: pe.ancestor_fee,
+                ancestor_vsize: pe.ancestor_vsize,
+                descendant_fee: pe.descendant_fee,
+                descendant_vsize: pe.descendant_vsize,
+                approx_bytes: pe.approx_bytes,
+            }
+            let _ = mp.entries.insert(pk, move updated)
+            affected.push(pk)
+        }
+    }
+
+    for c in e.children {
+        let ck = uint.U256.from_le_bytes(c)
+        if mp.entries.remove(ck) is .Some(ce) {
+            let mut_parents = move ce.parents
+            remove_txid_from_vec(mut mut_parents, e.txid)
+            let updated = MempoolEntry {
+                tx: move ce.tx,
+                txid: ce.txid,
+                wtxid: ce.wtxid,
+                fee: ce.fee,
+                vsize: ce.vsize,
+                weight: ce.weight,
+                sigop_cost: ce.sigop_cost,
+                added_height: ce.added_height,
+                added_time: ce.added_time,
+                bip125_replaceable: ce.bip125_replaceable,
+                parents: move mut_parents,
+                children: move ce.children,
+                ancestor_fee: ce.ancestor_fee,
+                ancestor_vsize: ce.ancestor_vsize,
+                descendant_fee: ce.descendant_fee,
+                descendant_vsize: ce.descendant_vsize,
+                approx_bytes: ce.approx_bytes,
+            }
+            let _ = mp.entries.insert(ck, move updated)
+            affected.push(ck)
+        }
+    }
+    affected
+}
+
+/// Removes `root_key` and all of its in-mempool descendants, recomputing stats on surviving ancestors.
+priv fn remove_with_descendants(mut mp: Mempool, root_key: uint.U256) {
+    let descs = collect_descendants(mp, root_key)
+    let to_recompute = Vec.new<uint.U256>()
+    // Remove in reverse BFS order (children before parents).
+    let i = descs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let aff = remove_single_entry(mut mp, descs[i])
+        for ak in aff {
+            to_recompute.push(ak)
+        }
+    }
+    for ak in to_recompute {
+        let ancs = collect_ancestors(mp, ak)
+        for a2 in ancs {
+            recompute_entry_stats(mut mp, a2)
+        }
+    }
+}
+
+/// Evicts the lowest descendant-feerate packages until `mp.total_bytes <= mp.max_bytes`,
+/// raising `mempool_min_feerate` above the evicted package fee-rate.
+priv fn evict_to_limit(mut mp: Mempool) {
+    while mp.total_bytes > mp.max_bytes && !mp.entries.is_empty() {
+        let worst_key: Option<uint.U256> = .None
+        let worst_fee = 0i64
+        let worst_vsize = 1u64
+        for (k, e) in mp.entries.entries() {
+            match worst_key {
+                .None => {
+                    worst_key = .Some(k)
+                    worst_fee = e.descendant_fee
+                    worst_vsize = if e.descendant_vsize == 0u64 { 1u64 } else { e.descendant_vsize }
+                },
+                .Some(_) => {
+                    let ev = if e.descendant_vsize == 0u64 { 1u64 } else { e.descendant_vsize }
+                    // Compare e.descendant_fee / ev < worst_fee / worst_vsize via cross-multiply.
+                    if (e.descendant_fee * worst_vsize.to_i64()) < (worst_fee * ev.to_i64()) {
+                        worst_key = .Some(k)
+                        worst_fee = e.descendant_fee
+                        worst_vsize = ev
+                    }
+                },
+            }
+        }
+        let .Some(wk) = worst_key else { break }
+        let evicted_rate = if worst_fee > 0i64 {
+            ((worst_fee.to_u64() * 1000u64) / worst_vsize) + 1_000u64
+        } else {
+            mp.min_relay_feerate + 1_000u64
+        }
+        if evicted_rate > mp.mempool_min_feerate {
+            mp.mempool_min_feerate = evicted_rate
+        }
+        remove_with_descendants(mut mp, wk)
+    }
+}
+
+/// Validates and admits `tx` into `mp` against `chainstate.utxo` and existing in-mempool parents.
+/// Supports CPFP chains, BIP125 RBF, full script verification, and bounded-RAM eviction.
+pub fn Mempool.accept_tx(
+    mut mp: Mempool,
+    tx: btc.wire.Tx,
+    chainstate: btc.badblood.ChainState,
+    flags: btc.bloodtest.ScriptFlags,
+    now_unix: u64,
+) -> [u8; 32] needs { btc.bloodtest.Sigs } fails { MempoolError } {
+    if tx.is_coinbase() {
+        fail MempoolError.CoinbaseNotAllowed
+    }
+    let pre = match try btc.bloodtest.precheck_tx(tx) {
+        .Ok(p) => p,
+        .Err(e) => fail MempoolError.TxRule(e),
+    }
+    let txid = pre.txid
+    let key = uint.U256.from_le_bytes(txid)
+    if mp.entries.get_view(key) is .Some(_) {
+        fail MempoolError.AlreadyInMempool
+    }
+
+    let next_height = chainstate.tip_height + 1u32
+    let lock_time_cutoff = if flags.csv && !chainstate.block_times.is_empty() {
+        btc.bloodtest.mtp_at_height(chainstate.block_times.view_of(), chainstate.tip_height)
+    } else {
+        now_unix.to_u32()
+    }
+    if !btc.bloodtest.is_final_tx(tx, next_height, lock_time_cutoff) {
+        fail MempoolError.TxRule(btc.bloodtest.BlockRuleError.NonFinalTx)
+    }
+
+    // Detect any conflicting in-mempool transactions (BIP125 RBF candidates).
+    let conflicts = Vec.new<uint.U256>()
+    for inp in tx.inputs {
+        let opk = btc.written.OutPointKey.from_outpoint(inp.prevout)
+        if mp.spent_outpoints.get_view(opk) is .Some(ck_v) {
+            let ck = ck_v.to_owned()
+            let dup = for existing in conflicts {
+                if existing == ck { break true }
+            } else {
+                false
+            }
+            if !dup { conflicts.push(ck) }
+        }
+    }
+
+    // Collect full replaced set (conflicts + their descendants) and verify BIP125 signaling.
+    let replaced_keys = Vec.new<uint.U256>()
+    let replaced_set = Map.new<uint.U256, bool>()
+    let replaced_fee = 0i64
+    if !conflicts.is_empty() {
+        for ck in conflicts {
+            let descs = collect_descendants(mp, ck)
+            for dk in descs {
+                if replaced_set.get_view(dk) is .None {
+                    let _ = replaced_set.insert(dk, true)
+                    replaced_keys.push(dk)
+                    if mp.entries.get_view(dk) is .Some(de) {
+                        if !de.bip125_replaceable {
+                            fail MempoolError.RbfNotSignaled
+                        }
+                        replaced_fee = replaced_fee + de.fee
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve all inputs from in-mempool parents (not being replaced) or `chainstate.utxo`.
+    let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
+    let parents = Vec.new<[u8; 32]>()
+    for inp in tx.inputs {
+        let ptx_key = uint.U256.from_le_bytes(inp.prevout.txid)
+        if replaced_set.get_view(ptx_key) is .Some(_) {
+            // Cannot spend an output of a transaction we are replacing!
+            fail MempoolError.MissingInputs
+        }
+        let coin_opt: Option<btc.bloodtest.SpentCoin> = if mp.entries.get_view(ptx_key) is .Some(pe) {
+            let vout_u64 = inp.prevout.vout.to_u64()
+            if vout_u64 < pe.tx.outputs.len() {
+                let dup_p = for ep in parents {
+                    if ep == pe.txid { break true }
+                } else {
+                    false
+                }
+                if !dup_p { parents.push(pe.txid) }
+                let outp = pe.tx.outputs[vout_u64]
+                .Some(btc.bloodtest.SpentCoin {
+                    value: outp.value,
+                    height: next_height,
+                    is_coinbase: false,
+                    script_pubkey: outp.script_pubkey.clone(),
+                })
+            } else {
+                .None
+            }
+        } else {
+            let u = match try chainstate.utxo.get(inp.prevout) {
+                .Ok(v) => v,
+                .Err(e) => fail MempoolError.Store(e),
+            }
+            match move u {
+                .Some(entry) => .Some(entry.to_spent_coin()),
+                .None => .None,
+            }
+        }
+        let .Some(coin) = move coin_opt else {
+            fail MempoolError.MissingInputs
+        }
+        spent_coins.push(move coin)
+    }
+
+    // Enforce consensus input value/maturity, BIP68 relative locktimes, sigops, and scripts.
+    let fee = match try btc.bloodtest.check_tx_inputs(tx, next_height, spent_coins.view_of()) {
+        .Ok(f) => f,
+        .Err(e) => fail MempoolError.TxRule(e),
+    }
+    match try btc.bloodtest.check_sequence_locks(
+        tx,
+        next_height,
+        spent_coins.view_of(),
+        chainstate.block_times.view_of(),
+        flags.csv,
+    ) {
+        .Ok(_) => {},
+        .Err(e) => fail MempoolError.TxRule(e),
+    }
+    let sigop_cost = btc.bloodtest.tx_sigop_cost_with_legacy(tx, pre.legacy_sigops, spent_coins.view_of(), flags)
+    if sigop_cost > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+        fail MempoolError.TxRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+    }
+
+    let weight = tx.weight()
+    let vsize = (weight + 3u64) / 4u64
+    let eff_min_rate = if mp.mempool_min_feerate > mp.min_relay_feerate {
+        mp.mempool_min_feerate
+    } else {
+        mp.min_relay_feerate
+    }
+    let min_fee = min_fee_for_vsize(vsize, eff_min_rate)
+    if fee < min_fee {
+        fail MempoolError.FeeBelowMin { fee, min_fee }
+    }
+    if !replaced_keys.is_empty() {
+        let min_rbf_fee = replaced_fee + min_fee_for_vsize(vsize, mp.min_relay_feerate)
+        if fee < min_rbf_fee {
+            fail MempoolError.RbfInsufficientFee
+        }
+    }
+
+    // Check ancestor/descendant limits before mutating mempool.
+    let anc_seen = Map.new<uint.U256, bool>()
+    let anc_list = Vec.new<uint.U256>()
+    for p in parents {
+        let pk = uint.U256.from_le_bytes(p)
+        for ak in collect_ancestors(mp, pk) {
+            if anc_seen.get_view(ak) is .None {
+                let _ = anc_seen.insert(ak, true)
+                anc_list.push(ak)
+            }
+        }
+    }
+    if anc_list.len() + 1u64 > MAX_ANCESTOR_COUNT {
+        fail MempoolError.TooManyAncestors
+    }
+    for ak in anc_list {
+        let d_count = collect_descendants(mp, ak).len()
+        if d_count + 1u64 > MAX_DESCENDANT_COUNT {
+            fail MempoolError.TooManyDescendants
+        }
+    }
+
+    // Full script verification for every input.
+    let cache = btc.bloodtest.PrecomputedTxData.empty()
+    for i in 0u64..tx.inputs.len() {
+        match try btc.bloodtest.verify_script_cached(tx, i, spent_coins.view_of(), flags, mut cache) {
+            .Ok(_) => {},
+            .Err(e) => fail MempoolError.Script(e),
+        }
+    }
+
+    // Evict RBF-replaced conflicts (if any).
+    for ck in conflicts {
+        remove_with_descendants(mut mp, ck)
+    }
+
+    // Insert the new mempool entry, register spent outpoints, and link parent -> child edges.
+    let approx_b = approx_entry_bytes(tx, weight)
+    let entry = MempoolEntry {
+        tx: tx.clone(),
+        txid,
+        wtxid: pre.wtxid,
+        fee,
+        vsize,
+        weight,
+        sigop_cost,
+        added_height: chainstate.tip_height,
+        added_time: now_unix,
+        bip125_replaceable: signals_bip125(tx),
+        parents: parents.clone(),
+        children: Vec.new<[u8; 32]>(),
+        ancestor_fee: fee,
+        ancestor_vsize: vsize,
+        descendant_fee: fee,
+        descendant_vsize: vsize,
+        approx_bytes: approx_b,
+    }
+    let _ = mp.entries.insert(key, move entry)
+    mp.total_bytes = mp.total_bytes + approx_b
+    for inp in tx.inputs {
+        let _ = mp.spent_outpoints.insert(btc.written.OutPointKey.from_outpoint(inp.prevout), key)
+    }
+    for p in parents {
+        let pk = uint.U256.from_le_bytes(p)
+        if mp.entries.remove(pk) is .Some(pe) {
+            let mut_children = move pe.children
+            mut_children.push(txid)
+            let updated = MempoolEntry {
+                tx: move pe.tx,
+                txid: pe.txid,
+                wtxid: pe.wtxid,
+                fee: pe.fee,
+                vsize: pe.vsize,
+                weight: pe.weight,
+                sigop_cost: pe.sigop_cost,
+                added_height: pe.added_height,
+                added_time: pe.added_time,
+                bip125_replaceable: pe.bip125_replaceable,
+                parents: move pe.parents,
+                children: move mut_children,
+                ancestor_fee: pe.ancestor_fee,
+                ancestor_vsize: pe.ancestor_vsize,
+                descendant_fee: pe.descendant_fee,
+                descendant_vsize: pe.descendant_vsize,
+                approx_bytes: pe.approx_bytes,
+            }
+            let _ = mp.entries.insert(pk, move updated)
+        }
+    }
+
+    // Recompute ancestor/descendant stats for the new tx and all its ancestors.
+    recompute_entry_stats(mut mp, key)
+    for ak in anc_list {
+        recompute_entry_stats(mut mp, ak)
+    }
+
+    // Enforce bounded RAM cap via lowest descendant-feerate eviction.
+    evict_to_limit(mut mp)
+    txid
+}
+
+/// Evicts confirmed transactions and any conflicting double-spends (plus their descendants)
+/// when `block` is connected to the active chain.
+pub fn Mempool.on_block_connected(mut mp: Mempool, block: btc.wire.Block) {
+    let to_recompute = Vec.new<uint.U256>()
+    let ti = 1u64
+    while ti < block.txs.len() {
+        let tx = block.txs[ti]
+        let txid = tx.txid()
+        let key = uint.U256.from_le_bytes(txid)
+        if mp.entries.get_view(key) is .Some(_) {
+            // Confirmed tx: remove ONLY this entry (its children stay valid with confirmed parent!).
+            let aff = remove_single_entry(mut mp, key)
+            for ak in aff { to_recompute.push(ak) }
+        } else {
+            // Not in mempool, but may conflict with an unconfirmed tx spending the same outpoint.
+            for inp in tx.inputs {
+                let opk = btc.written.OutPointKey.from_outpoint(inp.prevout)
+                if mp.spent_outpoints.get_view(opk) is .Some(ck_v) {
+                    remove_with_descendants(mut mp, ck_v.to_owned())
+                }
+            }
+        }
+        ti = ti + 1u64
+    }
+    for ak in to_recompute {
+        for dk in collect_descendants(mp, ak) {
+            recompute_entry_stats(mut mp, dk)
+        }
+    }
+}
+
+/// Re-inserts non-coinbase transactions from a disconnected block back into the mempool on reorg.
+pub fn Mempool.on_block_disconnected(
+    mut mp: Mempool,
+    block: btc.wire.Block,
+    chainstate: btc.badblood.ChainState,
+    flags: btc.bloodtest.ScriptFlags,
+    now_unix: u64,
+) needs { btc.bloodtest.Sigs } {
+    let ti = 1u64
+    while ti < block.txs.len() {
+        let _ = try {
+            let _ = mp.accept_tx(block.txs[ti], chainstate, flags, now_unix)?
+            true
+        } catch {
+            _ => false,
+        }
+        ti = ti + 1u64
+    }
+}
+
+/// Returns all mempool entries sorted by descending ancestor fee-rate (`ancestor_fee / ancestor_vsize`),
+/// ready for greedy package selection in a block template builder (`stone`).
+pub fn Mempool.top_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolEntry> {
+    let out = Vec.with_capacity<MempoolEntry>(mp.entries.len())
+    for (_, e) in mp.entries.entries() {
+        out.push(e.clone())
+    }
+    // Insertion/selection sort descending by ancestor_fee / ancestor_vsize.
+    let i = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let cur_v = if cur.ancestor_vsize == 0u64 { 1u64 } else { cur.ancestor_vsize }
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            let prev_v = if prev.ancestor_vsize == 0u64 { 1u64 } else { prev.ancestor_vsize }
+            if (cur.ancestor_fee * prev_v.to_i64()) > (prev.ancestor_fee * cur_v.to_i64()) {
+                out[j] = out[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        out[j] = move cur
+        i = i + 1u64
+    }
+    out
+}
+
+/// Atomically persists the in-RAM mempool to `path` (`mempool.dat`) in parent-before-child
+/// topological order so restarts reload high-feerate CPFP packages cleanly.
+pub fn Mempool.save_to_file(mp: Mempool, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Topological sort (Kahn's algorithm): parents before children.
+    let in_deg = Map.new<uint.U256, u64>()
+    let queue = Vec.new<uint.U256>()
+    for (k, e) in mp.entries.entries() {
+        let deg = e.parents.len()
+        let _ = in_deg.insert(k, deg)
+        if deg == 0u64 { queue.push(k) }
+    }
+    let ordered = Vec.with_capacity<uint.U256>(mp.entries.len())
+    let qi = 0u64
+    while qi < queue.len() {
+        let cur = queue[qi]
+        qi = qi + 1u64
+        ordered.push(cur)
+        if mp.entries.get_view(cur) is .Some(e) {
+            for c in e.children {
+                let ck = uint.U256.from_le_bytes(c)
+                if in_deg.get_view(ck) is .Some(d_v) {
+                    let d = d_v.to_owned()
+                    let nd = if d > 0u64 { d - 1u64 } else { 0u64 }
+                    let _ = in_deg.insert(ck, nd)
+                    if nd == 0u64 { queue.push(ck) }
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let mag: [u8] = MEMPOOL_MAGIC
+    out.push_bytes(mag)
+    out.push_u64_le(ordered.len())
+    for k in ordered {
+        if mp.entries.get_view(k) is .Some(e) {
+            out.push_u64_le(e.added_time)
+            out.push_u32_le(e.added_height)
+            let raw = std.bytes.Bytes.new()
+            e.tx.encode(mut raw)
+            btc.wire.write_var_bytes(mut out, raw.view_of())
+        }
+    }
+    std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+/// Loads transactions from a persisted `mempool.dat` snapshot, re-validating every transaction
+/// against `chainstate` (silently skipping transactions that became stale/confirmed while offline).
+/// Returns the number of transactions loaded.
+pub fn Mempool.load_from_file(
+    mut mp: Mempool,
+    path: str,
+    chainstate: btc.badblood.ChainState,
+    flags: btc.bloodtest.ScriptFlags,
+) -> u64 needs { std.sys.Fs, btc.bloodtest.Sigs } fails { std.sys.IoError, MempoolError } {
+    let raw = std.bytes.Bytes.new()
+    let read_res = try std.sys.Fs.read_into(path, mut raw)
+    if read_res is .Err(_) {
+        return 0u64
+    }
+    let buf = raw.view_of()
+    if buf.len < 16u64 { fail MempoolError.CorruptSnapshot }
+    for i in 0u64..8u64 {
+        if buf[i] != MEMPOOL_MAGIC[i] { fail MempoolError.CorruptSnapshot }
+    }
+    let cur = btc.wire.Cursor.at(8u64)
+    let count = match try btc.wire.read_u64_le(buf, mut cur) {
+        .Ok(v) => v,
+        .Err(_) => fail MempoolError.CorruptSnapshot,
+    }
+    let loaded = 0u64
+    for _ in 0u64..count {
+        let added_time = match try btc.wire.read_u64_le(buf, mut cur) {
+            .Ok(v) => v,
+            .Err(_) => fail MempoolError.CorruptSnapshot,
+        }
+        let _added_height = match try btc.wire.read_u32_le(buf, mut cur) {
+            .Ok(v) => v,
+            .Err(_) => fail MempoolError.CorruptSnapshot,
+        }
+        let tx_bytes = match try btc.wire.read_var_bytes(buf, mut cur, btc.wire.MAX_BLOCK_SERIALIZED_SIZE) {
+            .Ok(v) => v,
+            .Err(_) => fail MempoolError.CorruptSnapshot,
+        }
+        if (try btc.wire.Tx.decode_exact(tx_bytes.view_of())) is .Ok(tx) {
+            let ok = try {
+                let _ = mp.accept_tx(tx, chainstate, flags, added_time)?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok { loaded = loaded + 1u64 }
+        }
+    }
+    loaded
+}

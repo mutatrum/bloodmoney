@@ -1,0 +1,14 @@
+/// In-RAM Bitcoin transaction mempool (`newblood`):
+/// CPFP ancestor/descendant fee-rate tracking, BIP125 RBF, fee-rate eviction,
+/// block-connect/disconnect hooks, and atomic `mempool.dat` shutdown persistence.
+Package {
+    name: "newblood"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "bloodtest", allow_ffi: true }
+        Dep { name: "written", caps: [.Fs, .Scheduler] }
+        Dep { name: "badblood", caps: [.Fs, .Scheduler] }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

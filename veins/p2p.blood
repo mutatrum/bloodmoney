@@ -6,7 +6,9 @@ pub const PROTOCOL_VERSION: i32 = 70016i32
 pub const HEADER_ENVELOPE_LEN: u64 = 24u64
 pub const MAX_P2P_PAYLOAD_LEN: u64 = 4_000_000u64
 pub const MAX_HEADERS_PER_MSG: u64 = 2000u64
+pub const MSG_TX: u32 = 1u32
 pub const MSG_BLOCK: u32 = 2u32
+pub const MSG_WITNESS_TX: u32 = 0x4000_0001u32
 pub const MSG_WITNESS_BLOCK: u32 = 0x4000_0002u32
 
 @derive(Copy, std.Eq, std.Show)
@@ -55,6 +57,7 @@ pub enum P2pMessage {
     Inv(Vec<InvVector>),
     GetData(Vec<InvVector>),
     NotFound(Vec<InvVector>),
+    Tx(btc.wire.Tx),
     Block(btc.wire.Block),
     Unknown { command: str, payload: Vec<u8> },
 }
@@ -77,6 +80,7 @@ priv fn command_name(msg: P2pMessage) -> str {
         P2pMessage.Inv(_) => "inv",
         P2pMessage.GetData(_) => "getdata",
         P2pMessage.NotFound(_) => "notfound",
+        P2pMessage.Tx(_) => "tx",
         P2pMessage.Block(_) => "block",
         P2pMessage.Unknown { command, .. } => command.clone(),
     }
@@ -132,6 +136,9 @@ priv fn encode_payload(msg: P2pMessage, mut out: std.bytes.Bytes) {
                 out.push_u32_le(inv.kind)
                 btc.wire.write_hash32(mut out, inv.hash)
             }
+        },
+        P2pMessage.Tx(tx) => {
+            tx.encode(mut out)
         },
         P2pMessage.Block(blk) => {
             blk.encode(mut out)
@@ -319,6 +326,12 @@ pub fn decode_payload(command: str, payload: [u8]) -> P2pMessage fails { P2pErro
             } else {
                 P2pMessage.NotFound(move v)
             },
+            .Err(_) => fail P2pError.MalformedPayload,
+        }
+    }
+    if command == "tx" {
+        return match try btc.wire.Tx.decode_exact(payload) {
+            .Ok(t) => P2pMessage.Tx(move t),
             .Err(_) => fail P2pError.MalformedPayload,
         }
     }
