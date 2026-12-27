@@ -519,12 +519,22 @@ priv fn ibd_sync_multi_core(
 
     let script_work_ch = std.sync.Channel.new<ScriptBatchPayload>(1u64)
     defer std.sync.Channel.release<ScriptBatchPayload>(move script_work_ch)
+    let compact_work_ch = std.sync.Channel.new<btc.written.CompactionJob>(1u64)
+    defer std.sync.Channel.release<btc.written.CompactionJob>(move compact_work_ch)
+    let compact_done = std.sync.Atomic.new<u64>(0u64)
 
     scope {
         let pending_scripts = Vec.new<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>()
         defer drain_pending_scripts(move pending_scripts)
+        let pending_compact = Vec.new<std.tasks.Task<Option<Result<btc.written.CompactionResult, btc.written.CompactionError>>, std.tasks.NoError>>()
+        defer drain_pending_compact(move pending_compact)
 
         while target_connect < target_end {
+            // Non-blocking check: if a background compaction finished, install it atomically now.
+            if !pending_compact.is_empty() && compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+                await_and_apply_compact(mut pending_compact, mut chainstate)?
+                compact_done.store(0u64, std.sync.Ordering.Release)
+            }
         let now_ns = std.sys.Clock.now()
 
         // 1. Check for stalled peers and count alive peers.
@@ -650,6 +660,8 @@ priv fn ibd_sync_multi_core(
 
         if alive_count == 0u64 {
             await_pending_scripts(mut pending_scripts)?
+            await_and_apply_compact(mut pending_compact, mut chainstate)?
+            compact_done.store(0u64, std.sync.Ordering.Release)
             if blocks_connected > 0u64 {
                 chainstate.flush()?
             }
@@ -793,7 +805,23 @@ priv fn ibd_sync_multi_core(
 
             if chainstate.utxo.hot.len() >= chainstate.utxo.hot_limit {
                 await_pending_scripts(mut pending_scripts)?
-                chainstate.flush()?
+                if !pending_compact.is_empty() && compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+                    await_and_apply_compact(mut pending_compact, mut chainstate)?
+                    compact_done.store(0u64, std.sync.Ordering.Release)
+                }
+                if chainstate.flush_defer_compact()? is .Some(job) {
+                    compact_done.store(0u64, std.sync.Ordering.Release)
+                    let _ = compact_work_ch.send(move job)
+                    let ctask = fork {
+                        let r: Option<Result<btc.written.CompactionResult, btc.written.CompactionError>> = match try compact_work_ch.recv() {
+                            .Ok(cj) => .Some(btc.written.run_compaction_job_bg(cj)),
+                            .Err(_) => .None,
+                        }
+                        compact_done.store(1u64, std.sync.Ordering.Release)
+                        r
+                    }
+                    pending_compact.push_linear(move ctask)
+                }
             }
 
             let after_batch_ns = std.sys.Clock.now()
@@ -977,6 +1005,8 @@ priv fn ibd_sync_multi_core(
         }
 
         await_pending_scripts(mut pending_scripts)?
+        await_and_apply_compact(mut pending_compact, mut chainstate)?
+        compact_done.store(0u64, std.sync.Ordering.Release)
     }
 
     if blocks_connected > 0u64 {
@@ -1021,6 +1051,34 @@ priv fn await_pending_scripts(
     }
     if first_err is .Some(e) {
         fail e
+    }
+}
+
+priv fn drain_pending_compact(
+    move pending: Vec<std.tasks.Task<Option<Result<btc.written.CompactionResult, btc.written.CompactionError>>, std.tasks.NoError>>,
+) needs { std.tasks.Tasks } {
+    for t in move pending {
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+}
+
+priv fn await_and_apply_compact(
+    mut pending: Vec<std.tasks.Task<Option<Result<btc.written.CompactionResult, btc.written.CompactionError>>, std.tasks.NoError>>,
+    mut chainstate: btc.badblood.ChainState,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, btc.written.StoreError } {
+    while !pending.is_empty() {
+        match try pending.pop_linear() {
+            .Ok(t) => {
+                if std.tasks.Task.join_ok(move t) is .Some(res) {
+                    match move res {
+                        .Ok(cr) => chainstate.apply_compaction(cr)?,
+                        .Err(btc.written.CompactionError.IoFailed) => fail btc.written.StoreError.CompactionIo,
+                        .Err(btc.written.CompactionError.Store(e)) => fail e,
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
     }
 }
 

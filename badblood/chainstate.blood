@@ -82,6 +82,19 @@ pub fn ChainState.flush(mut cs: ChainState) needs { std.sys.Fs } fails { std.sys
     cs.utxo.flush(cs.tip_hash, cs.tip_height)?
 }
 
+pub fn ChainState.flush_defer_compact(
+    mut cs: ChainState,
+) -> Option<btc.written.CompactionJob> needs { std.sys.Fs } fails { std.sys.IoError, btc.written.StoreError } {
+    cs.utxo.flush_defer_compact(cs.tip_hash, cs.tip_height)?
+}
+
+pub fn ChainState.apply_compaction(
+    mut cs: ChainState,
+    res: btc.written.CompactionResult,
+) needs { std.sys.Fs } fails { std.sys.IoError, btc.written.StoreError } {
+    cs.utxo.apply_compaction(res)?
+}
+
 priv fn is_unspendable_op_return(spk: [u8]) -> bool {
     spk.len > 0u64 && spk[0u64] == 0x6au8
 }
@@ -739,6 +752,7 @@ pub fn ChainState.connect_block(
             btc.written.StoreError.CorruptManifest => fail ConnectError.Store(btc.written.StoreError.CorruptManifest),
             btc.written.StoreError.CorruptSegment => fail ConnectError.Store(btc.written.StoreError.CorruptSegment),
             btc.written.StoreError.CorruptBitset => fail ConnectError.Store(btc.written.StoreError.CorruptBitset),
+            btc.written.StoreError.CompactionIo => fail ConnectError.Store(btc.written.StoreError.CompactionIo),
             _ => ?,
         }
     }

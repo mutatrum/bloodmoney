@@ -15,6 +15,7 @@ pub enum StoreError {
     CorruptManifest,
     CorruptSegment,
     CorruptBitset,
+    CompactionIo,
 }
 
 /// Comparable, hashable key for a transaction outpoint (`txid` as `U256` + `vout`).
@@ -478,6 +479,34 @@ priv fn write_cold_segment(
     ColdSegment.open(dir, id)?
 }
 
+/// Self-contained specification for a background cold-segment compaction job.
+/// Runs on a worker thread by opening its own read-only `ColdSegment`s from `source_ids`.
+pub struct CompactionJob {
+    pub dir: str,
+    pub new_id: u64,
+    pub source_ids: Vec<u64>,
+}
+
+/// Completed background compaction output ready to be installed into `GenUtxoStore`.
+pub struct CompactionResult {
+    pub new_id: u64,
+    pub source_ids: Vec<u64>,
+    pub has_output: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CompactionError {
+    IoFailed,
+    Store(StoreError),
+}
+
+priv fn vec_contains_u64(v: [u64], x: u64) -> bool {
+    for item in v {
+        if item == x { return true }
+    }
+    false
+}
+
 /// Pruned two-tier generational UTXO store (linear because it owns `std.ReadMap` handles).
 pub linear struct GenUtxoStore {
     pub dir: str,
@@ -487,16 +516,23 @@ pub linear struct GenUtxoStore {
     pub hot_limit: u64,
     pub hot: Map<OutPointKey, HotDelta>,
     pub segments: Vec<ColdSegment>,
+    pub compacting_ids: Vec<u64>,
+    pub compaction_delta_log: Vec<(OutPointKey, bool)>,
 }
 
 pub fn GenUtxoStore.close(move store: GenUtxoStore) {
-    let GenUtxoStore { dir, tip_hash, tip_height, next_seg_id, hot_limit, hot, segments } = store
+    let GenUtxoStore {
+        dir, tip_hash, tip_height, next_seg_id, hot_limit, hot, segments,
+        compacting_ids, compaction_delta_log,
+    } = store
     let _ = dir
     let _ = tip_hash
     let _ = tip_height
     let _ = next_seg_id
     let _ = hot_limit
     let _ = hot
+    let _ = compacting_ids
+    let _ = compaction_delta_log
     segments.drain_with { move seg => seg.close_quiet() }
 }
 
@@ -538,6 +574,8 @@ pub fn GenUtxoStore.open(
                 hot_limit,
                 hot: Map.new<OutPointKey, HotDelta>(),
                 segments: Vec.new_linear<ColdSegment>(),
+                compacting_ids: Vec.new<u64>(),
+                compaction_delta_log: Vec.new<(OutPointKey, bool)>(),
             }
         },
         .Ok(_) => {},
@@ -588,6 +626,8 @@ pub fn GenUtxoStore.open(
         hot_limit,
         hot: Map.new<OutPointKey, HotDelta>(),
         segments,
+        compacting_ids: Vec.new<u64>(),
+        compaction_delta_log: Vec.new<(OutPointKey, bool)>(),
     }
 }
 
@@ -698,20 +738,20 @@ pub fn GenUtxoStore.spend(
 }
 
 /// Zero-sort k-way streaming merge of `segments[start_seg..segments.len]` into one new
-/// immutable cold segment, skipping spent coins and unlinking superseded segment files.
-priv fn merge_cold_segments(
+/// immutable cold segment on disk, returning `true` if any live entries were written.
+priv fn merge_cold_segments_to_disk(
     dir: str,
     new_id: u64,
     segments: [ColdSegment],
     start_seg: u64,
-) -> Option<ColdSegment> needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let k = segments.len - start_seg
     let live_total = 0u64
     for s in start_seg..segments.len {
         live_total = live_total + (segments[s].count - segments[s].spent_count)
     }
     if live_total == 0u64 {
-        return .None
+        return false
     }
 
     let cursors = Vec.with_capacity<u64>(k)
@@ -810,7 +850,91 @@ priv fn merge_cold_segments(
     std.sys.Fs.write_atomic(seg_bin_path(dir, new_id), file_buf.view_of())?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(written_count))
     std.sys.Fs.write_atomic(seg_bits_path(dir, new_id), zeros.view_of())?
+    true
+}
+
+priv fn merge_cold_segments(
+    dir: str,
+    new_id: u64,
+    segments: [ColdSegment],
+    start_seg: u64,
+) -> Option<ColdSegment> needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    if !merge_cold_segments_to_disk(dir, new_id, segments, start_seg)? {
+        return .None
+    }
     .Some(ColdSegment.open(dir, new_id)?)
+}
+
+/// Executes a `CompactionJob` by opening its own read-only `ColdSegment` handles for
+/// `job.source_ids`, streaming-merging them into `seg_{new_id}.bin`, and closing all handles.
+pub fn run_compaction_job(
+    job: CompactionJob,
+) -> CompactionResult needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let segs = Vec.new_linear<ColdSegment>()
+    defer {
+        segs.drain_with { move s => s.close_quiet() }
+    }
+    for sid in job.source_ids {
+        let seg = ColdSegment.open(job.dir, sid)?
+        segs.push_linear(move seg)
+    }
+    let has_output = merge_cold_segments_to_disk(job.dir, job.new_id, segs.view_of(), 0u64)?
+    CompactionResult {
+        new_id: job.new_id,
+        source_ids: job.source_ids.clone(),
+        has_output,
+    }
+}
+
+/// Infallible wrapper around `run_compaction_job` for background `fork` tasks.
+pub fn run_compaction_job_bg(
+    job: CompactionJob,
+) -> Result<CompactionResult, CompactionError> needs { std.sys.Fs } {
+    try {
+        .Ok(run_compaction_job(job)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(CompactionError.IoFailed),
+        StoreError.CorruptManifest => .Err(CompactionError.Store(StoreError.CorruptManifest)),
+        StoreError.CorruptSegment => .Err(CompactionError.Store(StoreError.CorruptSegment)),
+        StoreError.CorruptBitset => .Err(CompactionError.Store(StoreError.CorruptBitset)),
+        StoreError.CompactionIo => .Err(CompactionError.Store(StoreError.CompactionIo)),
+    }
+}
+
+priv fn choose_compaction_start(segments: [ColdSegment]) -> u64 {
+    let total_live = 0u64
+    for s in 0u64..segments.len {
+        total_live = total_live + (segments[s].count - segments[s].spent_count)
+    }
+    let start_seg = 0u64
+    let remaining_live = total_live
+    if segments.len >= 3u64 {
+        let i = 0u64
+        while i + 2u64 <= segments.len {
+            let seg_live = segments[i].count - segments[i].spent_count
+            let tail_live = remaining_live - seg_live
+            let seg_dead_ok = segments[i].spent_count * 10u64 < segments[i].count * 4u64
+            if seg_dead_ok && seg_live >= tail_live * 2u64 {
+                start_seg = i + 1u64
+                remaining_live = tail_live
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+    }
+    start_seg
+}
+
+priv fn store_needs_compaction(segments: [ColdSegment]) -> bool {
+    let total_coins = 0u64
+    let total_spent = 0u64
+    for s in 0u64..segments.len {
+        total_coins = total_coins + segments[s].count
+        total_spent = total_spent + segments[s].spent_count
+    }
+    segments.len > MAX_COLD_SEGMENTS
+        || (total_coins > 0u64 && total_spent * 10u64 >= total_coins * 4u64)
 }
 
 /// Multi-level size-tiered k-way streaming compaction:
@@ -822,28 +946,7 @@ priv fn merge_cold_segments(
 pub fn GenUtxoStore.compact(mut store: GenUtxoStore) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     if store.segments.is_empty() { return }
 
-    let total_live = 0u64
-    for s in 0u64..store.segments.len() {
-        total_live = total_live + (store.segments[s].count - store.segments[s].spent_count)
-    }
-
-    let start_seg = 0u64
-    let remaining_live = total_live
-    if store.segments.len() >= 3u64 {
-        let i = 0u64
-        while i + 2u64 <= store.segments.len() {
-            let seg_live = store.segments[i].count - store.segments[i].spent_count
-            let tail_live = remaining_live - seg_live
-            let seg_dead_ok = store.segments[i].spent_count * 10u64 < store.segments[i].count * 4u64
-            if seg_dead_ok && seg_live >= tail_live * 2u64 {
-                start_seg = i + 1u64
-                remaining_live = tail_live
-                i = i + 1u64
-            } else {
-                break
-            }
-        }
-    }
+    let start_seg = choose_compaction_start(store.segments.view_of())
 
     let new_id = store.next_seg_id
     store.next_seg_id = store.next_seg_id + 1u64
@@ -878,17 +981,92 @@ pub fn GenUtxoStore.compact(mut store: GenUtxoStore) needs { std.sys.Fs } fails 
     }
 }
 
-/// Flushes the hot tier into a new immutable cold segment, updates cold spent bitsets,
-/// triggers compaction if segments exceed `MAX_COLD_SEGMENTS` or dead bits exceed 40%,
-/// and atomically commits `MANIFEST` with `(tip_hash, tip_height)`.
-pub fn GenUtxoStore.flush(
+/// Applies a completed background `CompactionResult`: replays any spent/restored bit flips
+/// recorded while compaction ran, atomically splices the new segment into `store.segments`
+/// (preserving any newer segments flushed in the meantime), commits `MANIFEST`, and unlinks
+/// the superseded segment files.
+pub fn GenUtxoStore.apply_compaction(
+    mut store: GenUtxoStore,
+    res: CompactionResult,
+) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let new_seg_opt: Option<ColdSegment> = if res.has_output {
+        let seg = ColdSegment.open(store.dir, res.new_id)?
+        let dirty = false
+        for (key, is_spent) in store.compaction_delta_log {
+            if seg.find_slot(key) is .Some(slot) {
+                if is_spent {
+                    if set_bit(mut seg.spent_bits, slot) {
+                        seg.spent_count = seg.spent_count + 1u64
+                        dirty = true
+                    }
+                } else {
+                    if clear_bit(mut seg.spent_bits, slot) {
+                        seg.spent_count = seg.spent_count - 1u64
+                        dirty = true
+                    }
+                }
+            }
+        }
+        if dirty {
+            let bits_path = seg_bits_path(store.dir, seg.id)
+            let w_res = try std.sys.Fs.write_atomic(bits_path, seg.spent_bits.view_of())
+            if w_res is .Err(e) {
+                seg.close_quiet()
+                fail e
+            }
+        }
+        .Some(move seg)
+    } else {
+        .None
+    }
+
+    let old_segs = std.mem.replace(mut store.segments, Vec.new_linear<ColdSegment>())
+    let kept = Vec.new_linear<ColdSegment>()
+    let inserted = false
+    old_segs.drain_with { move seg =>
+        if vec_contains_u64(res.source_ids.view_of(), seg.id) {
+            if !inserted {
+                inserted = true
+                let taken = std.mem.replace(mut new_seg_opt, .None)
+                if move taken is .Some(ns) {
+                    kept.push_linear(move ns)
+                }
+            }
+            seg.close_quiet()
+        } else {
+            kept.push_linear(move seg)
+        }
+    }
+    if move new_seg_opt is .Some(leftover) {
+        kept.push_linear(move leftover)
+    }
+    let empty_old = std.mem.replace(mut store.segments, move kept)
+    empty_old.drain_with { move seg => seg.close_quiet() }
+
+    store.compacting_ids.clear()
+    store.compaction_delta_log.clear()
+
+    write_manifest(store.dir, store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())?
+
+    for oid in res.source_ids {
+        remove_file_quiet(seg_bin_path(store.dir, oid))
+        remove_file_quiet(seg_bits_path(store.dir, oid))
+    }
+}
+
+/// Flushes the hot tier into a new immutable cold segment, updates cold spent bitsets
+/// (recording deltas for any in-flight background compaction), and atomically commits `MANIFEST`.
+/// If compaction is needed and none is currently in flight, returns a `CompactionJob` so the
+/// caller can execute it on a background thread without stalling IBD.
+pub fn GenUtxoStore.flush_defer_compact(
     mut store: GenUtxoStore,
     tip_hash: [u8; 32],
     tip_height: u32,
-) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+) -> Option<CompactionJob> needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let dirty_seg = Vec.with_capacity<bool>(store.segments.len())
     for _ in 0u64..store.segments.len() { dirty_seg.push(false) }
 
+    let has_bg = !store.compacting_ids.is_empty()
     let new_puts = Vec.new<KeyedEntry>()
     let old_hot = std.mem.replace(mut store.hot, Map.new<OutPointKey, HotDelta>())
     for (key, delta) in move old_hot.into_entries() {
@@ -901,14 +1079,15 @@ pub fn GenUtxoStore.flush(
                         if set_bit(mut store.segments[i].spent_bits, slot) {
                             store.segments[i].spent_count = store.segments[i].spent_count + 1u64
                             dirty_seg[i] = true
+                            if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
+                                store.compaction_delta_log.push((key, true))
+                            }
                         }
                         break
                     }
                 }
             },
             HotDelta.Put(entry) => {
-                // If this key was previously marked spent in an older cold segment (e.g. reorg restore),
-                // un-flip the old spent bit if it matches, or mark old spent and write fresh in new segment.
                 let restored_in_place = false
                 let i = store.segments.len()
                 while i > 0u64 {
@@ -917,6 +1096,9 @@ pub fn GenUtxoStore.flush(
                         if clear_bit(mut store.segments[i].spent_bits, slot) {
                             store.segments[i].spent_count = store.segments[i].spent_count - 1u64
                             dirty_seg[i] = true
+                            if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
+                                store.compaction_delta_log.push((key, false))
+                            }
                         }
                         restored_in_place = true
                         break
@@ -948,19 +1130,40 @@ pub fn GenUtxoStore.flush(
     store.tip_hash = tip_hash
     store.tip_height = tip_height
 
-    // Check if compaction is needed (> MAX_COLD_SEGMENTS or > 40% dead bits).
-    let total_coins = 0u64
-    let total_spent = 0u64
-    for s in 0u64..store.segments.len() {
-        total_coins = total_coins + store.segments[s].count
-        total_spent = total_spent + store.segments[s].spent_count
-    }
-    let need_compact = store.segments.len() > MAX_COLD_SEGMENTS
-        || (total_coins > 0u64 && total_spent * 10u64 >= total_coins * 4u64)
-
-    if need_compact {
-        store.compact()?
-    } else {
+    if !has_bg && store_needs_compaction(store.segments.view_of()) {
+        let start_seg = choose_compaction_start(store.segments.view_of())
+        let source_ids = Vec.with_capacity<u64>(store.segments.len() - start_seg)
+        for s in start_seg..store.segments.len() {
+            source_ids.push(store.segments[s].id)
+        }
+        let new_id = store.next_seg_id
+        store.next_seg_id = store.next_seg_id + 1u64
+        store.compacting_ids = source_ids.clone()
+        store.compaction_delta_log.clear()
+        // Commit MANIFEST with the newly flushed segment + reserved next_seg_id BEFORE background merge opens files.
         write_manifest(store.dir, store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())?
+        return .Some(CompactionJob {
+            dir: store.dir.clone(),
+            new_id,
+            source_ids,
+        })
+    }
+
+    write_manifest(store.dir, store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())?
+    .None
+}
+
+/// Flushes the hot tier into a new immutable cold segment, updates cold spent bitsets,
+/// triggers compaction if segments exceed `MAX_COLD_SEGMENTS` or dead bits exceed 40%,
+/// and atomically commits `MANIFEST` with `(tip_hash, tip_height)`.
+pub fn GenUtxoStore.flush(
+    mut store: GenUtxoStore,
+    tip_hash: [u8; 32],
+    tip_height: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let job_opt = store.flush_defer_compact(tip_hash, tip_height)?
+    if job_opt is .Some(job) {
+        let res = run_compaction_job(job)?
+        store.apply_compaction(res)?
     }
 }

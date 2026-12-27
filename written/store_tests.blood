@@ -113,3 +113,47 @@ test "Sparse cold-segment index hits exact stride boundaries and misses cleanly 
         }
     }
 }
+
+test "GenUtxoStore background compaction replays concurrent spends and preserves newer segments" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_bg_compact", 10u64)?
+        defer store.close()
+
+        // Create 9 segments (> MAX_COLD_SEGMENTS = 8) to trigger a deferred CompactionJob.
+        let job_opt: Option<CompactionJob> = .None
+        for seg_i in 1u32..=9u32 {
+            let base = seg_i * 10u32
+            store.put(make_outpoint(base + 1u32, 0u32), make_entry(1000i64, seg_i))
+            store.put(make_outpoint(base + 2u32, 0u32), make_entry(2000i64, seg_i))
+            let j = store.flush_defer_compact([seg_i.to_u8(); 32], seg_i)?
+            if j is .Some(cj) {
+                job_opt = .Some(move cj)
+            }
+        }
+        let .Some(job) = move job_opt else { assert false; return }
+        assert !store.compacting_ids.is_empty()
+
+        // While compaction is "in flight", spend a coin from seg 1 and flush a brand-new seg 10!
+        let spent_during = store.spend(make_outpoint(11u32, 0u32))?
+        assert spent_during is .Some(_)
+        store.put(make_outpoint(999u32, 0u32), make_entry(9999i64, 10u32))
+        let no_second_job = store.flush_defer_compact([10u8; 32], 10u32)?
+        assert no_second_job is .None
+
+        // Run the background compaction job and apply its result.
+        let res = run_compaction_job(job)?
+        store.apply_compaction(res)?
+        assert store.compacting_ids.is_empty()
+        // Compaction replaced the 9 old segments with 1 merged segment, while keeping seg 10!
+        assert store.segments.len() == 2u64
+
+        // Reopen from disk and verify: spent-during-compaction coin is GONE, others + new seg 10 PRESENT!
+        let reloaded = GenUtxoStore.open("utxo_bg_compact", 10u64)?
+        defer reloaded.close()
+        assert reloaded.tip_height == 10u32
+        assert reloaded.get(make_outpoint(11u32, 0u32))? is .None
+        assert reloaded.get(make_outpoint(12u32, 0u32))? is .Some(_)
+        assert reloaded.get(make_outpoint(92u32, 0u32))? is .Some(_)
+        assert reloaded.get(make_outpoint(999u32, 0u32))? is .Some(_)
+    }
+}
