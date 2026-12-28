@@ -461,6 +461,7 @@ pub linear struct StratumServer {
     pub tcp_listener: Option<std.os.Fd>,
     pub unix_listener: Option<std.os.Fd>,
     pub unix_path: str,
+    pub unix_file_id: Option<std.sys.FileId>,
     pub clients: Vec<StratumClient>,
     pub jobs: Vec<StratumJobRecord>,
     pub next_job_id: u32,
@@ -478,6 +479,7 @@ pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
         tcp_listener: .None,
         unix_listener: .None,
         unix_path: "",
+        unix_file_id: .None,
         clients: Vec.new_linear<StratumClient>(),
         jobs: Vec.new<StratumJobRecord>(),
         next_job_id: 1u32,
@@ -492,7 +494,7 @@ pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
 
 pub fn StratumServer.close(move srv: StratumServer) needs { std.sys.Net, std.sys.Fs } {
     let StratumServer {
-        cfg, tcp_listener, unix_listener, unix_path, clients, jobs,
+        cfg, tcp_listener, unix_listener, unix_path, unix_file_id, clients, jobs,
         next_job_id, next_slot_id, released_slots, dup_filter, proposal_cache, seen_tip_hash, last_broadcast_ns,
     } = srv
     let _ = cfg; let _ = jobs; let _ = next_job_id; let _ = next_slot_id
@@ -504,7 +506,17 @@ pub fn StratumServer.close(move srv: StratumServer) needs { std.sys.Net, std.sys
         std.sys.Net.close_quiet(move u)
     }
     if unix_path.len > 0u64 {
-        let _ = try std.sys.Fs.remove(unix_path)
+        // Verify (st_dev, st_ino) ownership before unlinking so we never delete a replacement socket.
+        let same_owner = match unix_file_id {
+            .Some(want_id) => match try std.sys.Fs.stat(unix_path) {
+                .Ok(st) => st.file_id() == .Some(want_id),
+                .Err(_) => false,
+            },
+            .None => true,
+        }
+        if same_owner {
+            let _ = try std.sys.Fs.remove(unix_path)
+        }
     }
     clients.drain_with { move c => c.close_quiet() }
 }
@@ -580,15 +592,39 @@ pub fn StratumServer.bind_tcp(
 }
 
 /// Binds a non-blocking Unix Domain Socket IPC listener (`stratum-local+unix://`).
+/// Refuses to unlink non-socket paths or active listeners (probes with connect first),
+/// and records `(st_dev, st_ino)` for safe ownership-checked cleanup on `close`.
 pub fn StratumServer.bind_unix(
     mut srv: StratumServer,
     path: str,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
-    let _ = try std.sys.Fs.remove(path)
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            // Only unlink if existing path is a POSIX socket (`S_IFSOCK = 0xc000`).
+            let is_sock = (st.kind is std.sys.FileKind.Other)
+                && (st.mode == 0u16 || (st.mode & 0xf000u16) == 0xc000u16)
+            if !is_sock {
+                fail std.sys.io(std.sys.IoKind.Exists, path)
+            }
+            // Probe for a live listener before removing a stale socket.
+            if (try std.sys.Unix.connect(path)) is .Ok(probe_fd) {
+                std.sys.Net.close_quiet(move probe_fd)
+                fail std.sys.io(std.sys.IoKind.Exists, path)
+            }
+            let _ = try std.sys.Fs.remove(path)
+        },
+        .Err(e) => {
+            if !(e.kind is std.sys.IoKind.NotFound) { fail e }
+        },
+    }
     let u = std.sys.Unix.listen(path, 64i32)?
     errdefer std.sys.Net.close_quiet(move u)
     std.sys.Net.set_nonblocking(u, true)?
     srv.unix_path = path.clone()
+    srv.unix_file_id = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.file_id(),
+        .Err(_) => .None,
+    }
     let old = std.mem.replace(mut srv.unix_listener, .Some(move u))
     if move old is .Some(prev) {
         std.sys.Net.close_quiet(move prev)
