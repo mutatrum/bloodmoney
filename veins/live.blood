@@ -103,7 +103,7 @@ priv fn extract_spent_scripts_from_undo(
 
 /// Archives a raw block (if `archive_opt` is enabled) and indexes its transactions and
 /// scripthashes into `shindex_opt` (if enabled). Returns the list of touched scripthashes.
-priv fn archive_and_index_block(
+pub fn archive_and_index_block(
     mut archive_opt: Option<btc.bloodbank.BlockArchive>,
     mut shindex_opt: Option<btc.bloodbank.ShIndex>,
     chainstate: btc.pulse.ChainState,
@@ -138,7 +138,7 @@ priv fn notify_electrum_if_some(
     mempool: btc.newblood.Mempool,
     shindex_opt: Option<btc.bloodbank.ShIndex>,
     touched: [[u8; 32]],
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Fs } {
     if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
         esrv.notify_tip_and_scripthashes(header_chain, chainstate, mempool, shindex_opt, touched)
         let prev = std.mem.replace(mut electrum_opt, .Some(move esrv))
@@ -526,6 +526,10 @@ pub fn follow_tip_on_fds_full(
     defer std.sync.Channel.release<btc.stone.ProposalJob>(move prop_req_ch)
     let prop_res_ch = std.sync.Channel.new<btc.stone.ProposalResult>(8u64)
     defer std.sync.Channel.release<btc.stone.ProposalResult>(move prop_res_ch)
+    let el_req_ch = std.sync.Channel.new<ElectrumDiskJob>(32u64)
+    defer std.sync.Channel.release<ElectrumDiskJob>(move el_req_ch)
+    let el_res_ch = std.sync.Channel.new<ElectrumDiskResult>(32u64)
+    defer std.sync.Channel.release<ElectrumDiskResult>(move el_res_ch)
 
     scope {
     let prop_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
@@ -540,6 +544,10 @@ pub fn follow_tip_on_fds_full(
                 true
             } catch {
                 _ => false,
+            }
+            if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                let _ = try { si.flush()?; true } catch { std.sys.IoError { .. } => false }
+                shindex_opt = .Some(move si)
             }
             if cfg.headers_path != "" {
                 let _ = try {
@@ -880,6 +888,13 @@ pub fn follow_tip_on_fds_full(
         let esrv_cur = std.mem.replace(mut electrum_opt, .None)
         if move esrv_cur is .Some(esrv) {
             electrum_active = true
+            esrv.async_disk_io = true
+            loop {
+                match el_res_ch.try_recv() {
+                    .Ok(eres) => esrv.apply_disk_result(eres),
+                    .Err(_) => break,
+                }
+            }
             let el_sflags = block_flags_for_height(chain_id, chainstate.tip_height + 1u32).script
             let el_now = if cfg.now_unix > 0u32 {
                 cfg.now_unix.to_u64()
@@ -895,6 +910,17 @@ pub fn follow_tip_on_fds_full(
                 el_sflags,
                 el_now,
             )
+            for ejob in move esrv.take_pending_disk_jobs() {
+                if el_req_ch.try_send(move ejob) is .Ok(_) {
+                    let et = fork {
+                        if (try el_req_ch.recv()) is .Ok(job) {
+                            let res = run_electrum_disk_job(job)
+                            let _ = el_res_ch.try_send(res)
+                        }
+                    }
+                    prop_tasks.push_linear(move et)
+                }
+            }
             for btxid in bcast_txids {
                 txs_accepted = txs_accepted + 1u64
                 for pi in 0u64..peers.len() {

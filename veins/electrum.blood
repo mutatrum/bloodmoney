@@ -11,8 +11,92 @@ priv const ELECTRUM_MAX_TX_BUF_BYTES: u64 = 4_194_304u64 // 4 MiB outbound cap p
 priv const ELECTRUM_MAX_LINES_PER_TICK: u64 = 32u64
 pub const ELECTRUM_DEFAULT_LOOKUP_LIMIT: u64 = 5000u64
 
+@derive(Copy, std.Eq, std.Show)
+pub enum ElectrumDiskJobKind {
+    GetTx,
+    GetMerkle,
+}
+
+/// Disk-bound Electrum query (`transaction.get` / `transaction.get_merkle`) offloaded
+/// to background worker threads so HDD `blocks/` reads never stall live tip/Stratum latency.
+pub struct ElectrumDiskJob {
+    pub client_id: u64,
+    pub id_json: str,
+    pub kind: ElectrumDiskJobKind,
+    pub txid: [u8; 32],
+    pub shindex: btc.bloodbank.ShIndex,
+    pub archive: btc.bloodbank.BlockArchive,
+}
+
+pub struct ElectrumDiskResult {
+    pub client_id: u64,
+    pub response_line: str,
+}
+
+/// Executes an offloaded Electrum disk query on a background worker thread.
+pub fn run_electrum_disk_job(job: ElectrumDiskJob) -> ElectrumDiskResult needs { std.sys.Fs } {
+    match job.kind {
+        ElectrumDiskJobKind.GetTx => {
+            let raw_opt: Option<Vec<u8>> = match try job.shindex.get_raw_tx(job.archive, job.txid) {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            }
+            match raw_opt {
+                .Some(raw_tx) => {
+                    let hex_out = bytes_to_hex(raw_tx.view_of())
+                    ElectrumDiskResult {
+                        client_id: job.client_id,
+                        response_line: json_ok(job.id_json, "\"$hex_out\""),
+                    }
+                },
+                .None => ElectrumDiskResult {
+                    client_id: job.client_id,
+                    response_line: json_err(job.id_json, 1i32, "transaction not found"),
+                },
+            }
+        },
+        ElectrumDiskJobKind.GetMerkle => {
+            if job.shindex.get_tx_loc(job.txid) is .Some(loc) {
+                let raw_blk_opt: Option<Vec<u8>> = try {
+                    job.archive.get_raw_block(loc.block_hash)?
+                } catch {
+                    _ => .None,
+                }
+                if raw_blk_opt is .Some(raw_blk) {
+                    if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
+                        let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
+                        for t in blk.txs { txids.push(t.txid()) }
+                        let branch = compute_tx_merkle_branch(txids.view_of(), loc.tx_pos.to_u64())
+                        let marr = std.bytes.Bytes.new()
+                        marr.push_byte(0x5bu8)
+                        for i in 0u64..branch.len() {
+                            if i > 0u64 { marr.push_byte(0x2cu8) }
+                            let item = "\"${branch[i]}\""
+                            marr.push_bytes(std.bytes.of_str(item).view_of())
+                        }
+                        marr.push_byte(0x5du8)
+                        let marr_s = match try std.text.from_utf8(marr.into_vec()) {
+                            .Ok(s) => s,
+                            .Err(_) => "[]",
+                        }
+                        return ElectrumDiskResult {
+                            client_id: job.client_id,
+                            response_line: json_ok(job.id_json, "{\"block_height\":${loc.height},\"merkle\":$marr_s,\"pos\":${loc.tx_pos}}"),
+                        }
+                    }
+                }
+            }
+            ElectrumDiskResult {
+                client_id: job.client_id,
+                response_line: json_err(job.id_json, 1i32, "merkle proof unavailable"),
+            }
+        },
+    }
+}
+
 /// Single connected Electrum JSON-RPC TCP client.
 pub linear struct ElectrumClient {
+    pub id: u64,
     pub fd: std.os.Fd,
     pub rx_buf: Vec<u8>,
     pub rx_off: u64,
@@ -25,6 +109,7 @@ pub linear struct ElectrumClient {
 
 pub fn ElectrumClient.new(move fd: std.os.Fd) -> ElectrumClient {
     ElectrumClient {
+        id: 0u64,
         fd,
         rx_buf: Vec.new<u8>(),
         rx_off: 0u64,
@@ -38,9 +123,9 @@ pub fn ElectrumClient.new(move fd: std.os.Fd) -> ElectrumClient {
 
 priv fn ElectrumClient.close_quiet(move c: ElectrumClient) needs { std.sys.Net } {
     let ElectrumClient {
-        fd, rx_buf, rx_off, tx_buf, tx_off, headers_subscribed, scripthash_subs, dead,
+        id, fd, rx_buf, rx_off, tx_buf, tx_off, headers_subscribed, scripthash_subs, dead,
     } = c
-    let _ = rx_buf; let _ = rx_off; let _ = tx_buf; let _ = tx_off
+    let _ = id; let _ = rx_buf; let _ = rx_off; let _ = tx_buf; let _ = tx_off
     let _ = headers_subscribed; let _ = scripthash_subs; let _ = dead
     std.sys.Net.close_quiet(move fd)
 }
@@ -113,6 +198,9 @@ pub linear struct ElectrumServer {
     pub tcp_listener: Option<std.os.Fd>,
     pub clients: Vec<ElectrumClient>,
     pub lookup_limit: u64,
+    pub next_client_id: u64,
+    pub async_disk_io: bool,
+    pub pending_disk_jobs: Vec<ElectrumDiskJob>,
 }
 
 pub fn ElectrumServer.new() -> ElectrumServer {
@@ -120,16 +208,37 @@ pub fn ElectrumServer.new() -> ElectrumServer {
         tcp_listener: .None,
         clients: Vec.new_linear<ElectrumClient>(),
         lookup_limit: ELECTRUM_DEFAULT_LOOKUP_LIMIT,
+        next_client_id: 1u64,
+        async_disk_io: false,
+        pending_disk_jobs: Vec.new<ElectrumDiskJob>(),
     }
 }
 
 pub fn ElectrumServer.close(move srv: ElectrumServer) needs { std.sys.Net } {
-    let ElectrumServer { tcp_listener, clients, lookup_limit } = srv
-    let _ = lookup_limit
+    let ElectrumServer {
+        tcp_listener, clients, lookup_limit, next_client_id, async_disk_io, pending_disk_jobs,
+    } = srv
+    let _ = lookup_limit; let _ = next_client_id; let _ = async_disk_io; let _ = pending_disk_jobs
     if move tcp_listener is .Some(l) {
         std.sys.Net.close_quiet(move l)
     }
     clients.drain_with { move c => c.close_quiet() }
+}
+
+pub fn ElectrumServer.take_pending_disk_jobs(mut srv: ElectrumServer) -> Vec<ElectrumDiskJob> {
+    std.mem.replace(mut srv.pending_disk_jobs, Vec.new<ElectrumDiskJob>())
+}
+
+pub fn ElectrumServer.apply_disk_result(mut srv: ElectrumServer, res: ElectrumDiskResult) needs { std.sys.Net } {
+    for ci in 0u64..srv.clients.len() {
+        if !srv.clients[ci].dead && srv.clients[ci].id == res.client_id {
+            srv.clients[ci].queue_line(res.response_line)
+            if !srv.clients[ci].dead {
+                srv.clients[ci].flush_tx()
+            }
+            break
+        }
+    }
 }
 
 pub fn ElectrumServer.bind_tcp(
@@ -145,7 +254,10 @@ pub fn ElectrumServer.bind_tcp(
 }
 
 pub fn ElectrumServer.add_client_fd(mut srv: ElectrumServer, move fd: std.os.Fd) {
-    srv.clients.push_linear(ElectrumClient.new(move fd))
+    let c = ElectrumClient.new(move fd)
+    c.id = srv.next_client_id
+    srv.next_client_id = srv.next_client_id + 1u64
+    srv.clients.push_linear(move c)
 }
 
 priv fn ElectrumServer.accept_pending(mut srv: ElectrumServer) needs { std.sys.Net } {
@@ -157,7 +269,10 @@ priv fn ElectrumServer.accept_pending(mut srv: ElectrumServer) needs { std.sys.N
                     if srv.clients.len() >= ELECTRUM_MAX_CLIENTS {
                         std.sys.Net.close_quiet(move cfd)
                     } else {
-                        srv.clients.push_linear(ElectrumClient.new(move cfd))
+                        let c = ElectrumClient.new(move cfd)
+                        c.id = srv.next_client_id
+                        srv.next_client_id = srv.next_client_id + 1u64
+                        srv.clients.push_linear(move c)
                     }
                 },
                 .Err(_) => break,
@@ -229,7 +344,7 @@ priv fn collect_scripthash_history(
     shindex: btc.bloodbank.ShIndex,
     mempool: btc.newblood.Mempool,
     chainstate: btc.pulse.ChainState,
-) -> Vec<(str, i64)> {
+) -> Vec<(str, i64)> needs { std.sys.Fs } {
     let hist = Vec.new<(str, i64)>()
     let seen = Map.new<uint.U256, bool>()
 
@@ -400,6 +515,8 @@ priv fn handle_electrum_line(
     script_flags: btc.bloodtest.ScriptFlags,
     now_unix: u64,
     lookup_limit: u64,
+    async_disk_io: bool,
+    mut disk_jobs: Vec<ElectrumDiskJob>,
 ) -> Option<[u8; 32]> needs { std.sys.Fs, btc.bloodtest.Sigs } {
     let req = match try std.json.Value.parse(line) {
         .Ok(v) => v,
@@ -645,6 +762,17 @@ priv fn handle_electrum_line(
         }
         if shindex_opt is .Some(si) {
             if archive_opt is .Some(arch) {
+                if async_disk_io {
+                    disk_jobs.push(ElectrumDiskJob {
+                        client_id: client.id,
+                        id_json,
+                        kind: ElectrumDiskJobKind.GetTx,
+                        txid,
+                        shindex: si.clone(),
+                        archive: arch.clone(),
+                    })
+                    return .None
+                }
                 let raw_opt: Option<Vec<u8>> = match try si.get_raw_tx(arch, txid) {
                     .Ok(v) => v,
                     .Err(_) => .None,
@@ -673,6 +801,17 @@ priv fn handle_electrum_line(
         }
         if shindex_opt is .Some(si) {
             if archive_opt is .Some(arch) {
+                if async_disk_io {
+                    disk_jobs.push(ElectrumDiskJob {
+                        client_id: client.id,
+                        id_json,
+                        kind: ElectrumDiskJobKind.GetMerkle,
+                        txid,
+                        shindex: si.clone(),
+                        archive: arch.clone(),
+                    })
+                    return .None
+                }
                 if si.get_tx_loc(txid) is .Some(loc) {
                     let raw_blk_opt: Option<Vec<u8>> = try {
                         arch.get_raw_block(loc.block_hash)?
@@ -754,7 +893,7 @@ pub fn ElectrumServer.notify_tip_and_scripthashes(
     mempool: btc.newblood.Mempool,
     shindex_opt: Option<btc.bloodbank.ShIndex>,
     touched: [[u8; 32]],
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Fs } {
     let tip_h = header_chain.tip_height()
     let tip_hex = encode_header_hex(header_chain.nodes[header_chain.best_idx].header)
     let hdr_note = "{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.headers.subscribe\",\"params\":[{\"height\":$tip_h,\"hex\":\"$tip_hex\"}]}"
@@ -843,6 +982,8 @@ pub fn ElectrumServer.poll_once(
                 script_flags,
                 now_unix,
                 srv.lookup_limit,
+                srv.async_disk_io,
+                mut srv.pending_disk_jobs,
             ) is .Some(btx) {
                 broadcast_txids.push(btx)
             }

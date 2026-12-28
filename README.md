@@ -58,6 +58,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_DNS_SEEDS` | `0` | Set `1` to resolve IPv4 DNS seed peers |
 | `BLOODMONEY_MAX_PEERS` | `4` | Target number of concurrent peers |
 | `BLOODMONEY_MEM_MB` | auto (10% `MemAvailable`, 128-2048 MiB) | Unified RAM budget (80% byte-tracked `utxo.hot`, 20% byte-budgeted `raw_reorder` clamped to 32-256 MiB) |
+| `BLOODMONEY_MEMPOOL_MB` | `min(300, BLOODMONEY_MEM_MB)` | Max RAM budget (MiB) for the in-RAM mempool in live follow mode |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
 | `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/`) |
 | `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist Core-format 128 MiB `blocks/blkNNNNN.dat` + `block_index.bin` and serve `getdata` |

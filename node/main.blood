@@ -326,6 +326,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 headers_path: headers_path.clone(),
                 peers_path: peers_path.clone(),
                 archive_dir: archive_dir.clone(),
+                shindex_dir: shindex_dir.clone(),
                 max_reconnects,
             }
 
@@ -483,7 +484,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
                         if (follow_tip || enable_stratum || enable_electrum) && (btc.veins.ShutdownSignal.requested() is .None) {
                             let mempool_path = "$datadir/mempool.dat"
-                            let mp = btc.newblood.Mempool.new(0u64, 0u64)
+                            let default_mp_mb = if eff_mem_mb < 300u64 { eff_mem_mb } else { 300u64 }
+                            let mp_mb = match std.sys.Env.var("BLOODMONEY_MEMPOOL_MB") {
+                                .Some(s) => std.num.parse_u64(s) ?? default_mp_mb,
+                                .None => default_mp_mb,
+                            }
+                            let mp = btc.newblood.Mempool.new(mp_mb * 1_048_576u64, 0u64)
                             let mp_flags = btc.veins.block_flags_for_height(chain_id, cs.tip_height + 1u32).script
                             let loaded_txs = try {
                                 mp.load_from_file(mempool_path, cs, mp_flags)?
@@ -621,7 +627,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                     let t_sh0 = std.sys.Clock.now()
                                     let cu_res = try si.catch_up_from_archive(arch_ref, active_h.view_of(), cs.tip_height)
                                     let cu_tip = si.tip_height
-                                    let cu_txs = si.tx_locs.len()
+                                    let cu_txs = si.next_tx_num
                                     shindex_opt = .Some(move si)
                                     match cu_res {
                                         .Ok(n_idx) => {

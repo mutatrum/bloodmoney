@@ -16,6 +16,7 @@ pub struct IbdConfig {
     pub headers_path: str,
     pub peers_path: str = "",
     pub archive_dir: str = "",
+    pub shindex_dir: str = "",
     pub max_reconnects: u64,
 }
 
@@ -209,6 +210,18 @@ pub fn ibd_sync_on_fd(
     } else {
         .None
     }
+    let shindex_opt: Option<btc.bloodbank.ShIndex> = if cfg.shindex_dir != "" {
+        try {
+            .Some(btc.bloodbank.ShIndex.open(cfg.shindex_dir)?)
+        } catch {
+            btc.bloodbank.ShIndexError.CorruptMeta => .None,
+            btc.bloodbank.ShIndexError.CorruptTxLocs => .None,
+            btc.bloodbank.ShIndexError.CorruptShHist => .None,
+            _ => ?,
+        }
+    } else {
+        .None
+    }
     let reorder = Map.new<uint.U256, btc.wire.Block>()
     let win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
     let refill_at = win / 2u64
@@ -247,12 +260,18 @@ pub fn ibd_sync_on_fd(
                 block_flags_for_height(chain_id, h_u32),
                 cfg.verify_scripts,
             )?
-            if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+            if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                 let raw_b = std.bytes.Bytes.new()
                 blk.encode(mut raw_b)
-                let res = try arch.put_raw_block(active_path[target_connect], raw_b.view_of())
-                archive_opt = .Some(move arch)
-                if res is .Err(e) { fail e }
+                let _ = archive_and_index_block(
+                    mut archive_opt,
+                    mut shindex_opt,
+                    chainstate,
+                    blk,
+                    active_path[target_connect],
+                    raw_b.view_of(),
+                    h_u32,
+                )?
             }
             chainstate.events.clear()
             blocks_connected = blocks_connected + 1u64
@@ -278,12 +297,18 @@ pub fn ibd_sync_on_fd(
                         block_flags_for_height(chain_id, h_u32),
                         cfg.verify_scripts,
                     )?
-                    if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+                    if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                         let raw_b = std.bytes.Bytes.new()
                         blk.encode(mut raw_b)
-                        let res = try arch.put_raw_block(active_path[target_connect], raw_b.view_of())
-                        archive_opt = .Some(move arch)
-                        if res is .Err(e) { fail e }
+                        let _ = archive_and_index_block(
+                            mut archive_opt,
+                            mut shindex_opt,
+                            chainstate,
+                            blk,
+                            active_path[target_connect],
+                            raw_b.view_of(),
+                            h_u32,
+                        )?
                     }
                     chainstate.events.clear()
                     blocks_connected = blocks_connected + 1u64
@@ -305,6 +330,11 @@ pub fn ibd_sync_on_fd(
 
     if blocks_connected > 0u64 {
         chainstate.flush()?
+        if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+            let res = try si.flush()
+            shindex_opt = .Some(move si)
+            if res is .Err(e) { fail e }
+        }
     }
 
     IbdStats {
@@ -363,6 +393,7 @@ pub fn ibd_sync_from_addr(
             headers_path: cfg.headers_path.clone(),
             peers_path: cfg.peers_path.clone(),
             archive_dir: cfg.archive_dir.clone(),
+            shindex_dir: cfg.shindex_dir.clone(),
             max_reconnects: cfg.max_reconnects,
         }
 

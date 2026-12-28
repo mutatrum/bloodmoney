@@ -58,38 +58,48 @@ test "ShIndex persists, reloads, reads raw tx in O(1), and rewinds cleanly on re
         blk2.encode(mut b2_raw)
         let loc2 = arch.put_raw_block(blk2.header.block_hash(), b2_raw.view_of())?
 
-        let si = btc.bloodbank.ShIndex.open("sh_idx")?
+        // Use hot_limit = 1 to force immutable SHSEG001 cold segment flushes on every block.
+        let si = btc.bloodbank.ShIndex.open_with_hot_limit("sh_idx", 1u64)?
         let empty_spent1 = Vec.new<Vec<Vec<u8>>>()
         empty_spent1.push(Vec.new<Vec<u8>>())
         let touched1 = si.index_block(blk1.clone(), b1_raw.view_of(), 1u32, loc1, empty_spent1.view_of())?
         assert touched1.len() == 1u64
         assert touched1[0u64] == sh1
+        assert si.cold_segs.len() == 1u64
 
         let empty_spent2 = Vec.new<Vec<Vec<u8>>>()
         empty_spent2.push(Vec.new<Vec<u8>>())
         let _ = si.index_block(blk2.clone(), b2_raw.view_of(), 2u32, loc2, empty_spent2.view_of())?
         assert si.tip_height == 2u32
+        assert si.cold_segs.len() == 2u64
         assert si.get_scripthash_txs(sh1).len() == 2u64
+        assert si.get_scripthash_tx_count(sh1) == 2u64
 
-        // Reload from MemFs and verify O(1) raw tx lookup against blkNNNNN.dat.
-        let si2 = btc.bloodbank.ShIndex.open("sh_idx")?
+        // Reload from MemFs (0 in-RAM hot entries) and verify O(1) cold-segment + blkNNNNN.dat lookup.
+        let si2 = btc.bloodbank.ShIndex.open_with_hot_limit("sh_idx", 1u64)?
         assert si2.tip_height == 2u32
+        assert si2.cold_segs.len() == 2u64
+        assert si2.hot_tx_count == 0u64
         let raw1_opt = si2.get_raw_tx(arch, tx1_id)?
         let .Some(raw1) = raw1_opt else { assert false; return }
         let dec1 = btc.wire.Tx.decode_exact(raw1.view_of())?
         assert dec1.txid() == tx1_id
 
-        // Rewind height 2 (simulating a reorg at fork_h = 1) and reload.
+        // Rewind height 2 across immutable cold segments (O(reorg-tail) via orphaned_ranges) and reload.
         si2.disconnect_from_height(2u32)?
         assert si2.tip_height == 1u32
+        assert si2.orphaned_ranges.len() == 1u64
         assert si2.get_tx_loc(tx1_id) is .Some(_)
         assert si2.get_tx_loc(tx2_id) is .None
         assert si2.get_scripthash_txs(sh1).len() == 1u64
+        assert si2.get_scripthash_tx_count(sh1) == 1u64
 
-        let si3 = btc.bloodbank.ShIndex.open("sh_idx")?
+        let si3 = btc.bloodbank.ShIndex.open_with_hot_limit("sh_idx", 1u64)?
         assert si3.tip_height == 1u32
+        assert si3.orphaned_ranges.len() == 1u64
         assert si3.get_tx_loc(tx2_id) is .None
         assert si3.get_scripthash_txs(sh1).len() == 1u64
+        assert si3.get_scripthash_tx_count(sh1) == 1u64
     }
 }
 

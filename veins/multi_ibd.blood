@@ -717,6 +717,18 @@ priv fn ibd_sync_multi_core(
     } else {
         .None
     }
+    let shindex_opt: Option<btc.bloodbank.ShIndex> = if cfg.shindex_dir != "" {
+        try {
+            .Some(btc.bloodbank.ShIndex.open(cfg.shindex_dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            btc.bloodbank.ShIndexError.CorruptMeta => .None,
+            btc.bloodbank.ShIndexError.CorruptTxLocs => .None,
+            btc.bloodbank.ShIndexError.CorruptShHist => .None,
+        }
+    } else {
+        .None
+    }
     let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
 
     let initial_alive = 0u64
@@ -1043,9 +1055,17 @@ priv fn ibd_sync_multi_core(
                     cfg.verify_scripts,
                     mut batch_jobs,
                 )?
-                if archive_opt is .Some(_) {
+                if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                     let bh = active_path[target_connect + bi]
-                    archive_put_if_some(mut archive_opt, bh, raw_batch[bi].frame.payload.view_of())?
+                    let _ = archive_and_index_block(
+                        mut archive_opt,
+                        mut shindex_opt,
+                        chainstate,
+                        prechecked_blocks[bi].block,
+                        bh,
+                        raw_batch[bi].frame.payload.view_of(),
+                        h_u32,
+                    )?
                 }
             }
 
@@ -1305,6 +1325,11 @@ priv fn ibd_sync_multi_core(
 
     if blocks_connected > 0u64 {
         chainstate.flush()?
+        if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+            let res = try si.flush()
+            shindex_opt = .Some(move si)
+            if res is .Err(e) { fail e }
+        }
         persist_good_peers(cfg.peers_path, peers.view_of())
     }
 
@@ -1461,6 +1486,7 @@ pub fn ibd_sync_multi_addrs(
             headers_path: cfg.headers_path.clone(),
             peers_path: cfg.peers_path.clone(),
             archive_dir: cfg.archive_dir.clone(),
+            shindex_dir: cfg.shindex_dir.clone(),
             max_reconnects: cfg.max_reconnects,
         }
 
