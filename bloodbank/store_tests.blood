@@ -291,7 +291,7 @@ test "Non-base cold segments build Bloom filters on flush and reload while skipp
         let fps = 0u64
         for i in 0u32..500u32 {
             let k = OutPointKey.from_outpoint(make_outpoint(9000u32 + i, 0u32))
-            if bloom_may_contain(store.segments[1u64].bloom.view_of(), store.segments[1u64].bloom_mask, hash_outpoint_v2(k)) {
+            if bloom_may_contain(store.segments[1u64].bloom.view_of(), store.segments[1u64].bloom_mask, hash_txid_v3(k.txid)) {
                 fps = fps + 1u64
             }
             assert store.get(make_outpoint(9000u32 + i, 0u32))? is .None
@@ -311,5 +311,61 @@ test "Non-base cold segments build Bloom filters on flush and reload while skipp
         for i in 0u32..100u32 {
             assert reloaded.get(make_outpoint(2000u32 + i, 0u32))? is .Some(_)
         }
+    }
+}
+
+test "WSEG0003 groups multi-output txids into single records, handles partial spends, and compacts cleanly" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_v3_grouped", 10_000u64)?
+        defer store.close()
+
+        // 20 outputs sharing a single txid (txid_id = 42, vouts 0..20) + 5 outputs on txid_id = 99.
+        for v in 0u32..20u32 {
+            store.put(make_outpoint(42u32, v), make_entry((v.to_i64() + 1i64) * 1000i64, 500_000u32))
+        }
+        for v in 0u32..5u32 {
+            store.put(make_outpoint(99u32, v), make_entry((v.to_i64() + 1i64) * 500i64, 500_001u32))
+        }
+        store.flush([3u8; 32], 500_001u32)?
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].version == 3u8
+        assert store.segments[0u64].count == 25u64
+        // Only 2 distinct txids -> hash table is sized for 2 txids (32 buckets), NOT 25 outputs (64 buckets)!
+        assert store.segments[0u64].num_buckets == 32u64
+
+        // Verify all 25 outputs resolve with exact values & heights, and missing vout 20 returns None.
+        for v in 0u32..20u32 {
+            let got = store.get(make_outpoint(42u32, v))?
+            assert got == .Some(make_entry((v.to_i64() + 1i64) * 1000i64, 500_000u32))
+        }
+        assert store.get(make_outpoint(42u32, 20u32))? is .None
+
+        // Spend even vouts of tx 42 and ALL vouts of tx 99, flush, then compact v3 -> v3.
+        for v in 0u32..20u32 {
+            if (v % 2u32) == 0u32 {
+                let _ = store.spend(make_outpoint(42u32, v))?
+            }
+        }
+        for v in 0u32..5u32 {
+            let _ = store.spend(make_outpoint(99u32, v))?
+        }
+        store.flush([4u8; 32], 500_002u32)?
+        store.compact()?
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].version == 3u8
+        assert store.segments[0u64].count == 10u64 // only the 10 odd vouts of tx 42 remain
+
+        // Reload and verify surviving odd vouts hit and spent even vouts + tx 99 miss.
+        let reloaded = GenUtxoStore.open("utxo_v3_grouped", 10_000u64)?
+        defer reloaded.close()
+        for v in 0u32..20u32 {
+            let got = reloaded.get(make_outpoint(42u32, v))?
+            if (v % 2u32) == 0u32 {
+                assert got is .None
+            } else {
+                assert got == .Some(make_entry((v.to_i64() + 1i64) * 1000i64, 500_000u32))
+            }
+        }
+        assert reloaded.get(make_outpoint(99u32, 0u32))? is .None
     }
 }
