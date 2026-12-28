@@ -286,6 +286,91 @@ priv fn decode_and_precheck_work(w: RawBlockWork) -> btc.pulse.PrecheckedBlock f
     btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks }
 }
 
+/// Parses `(MemAvailable_MiB, MemTotal_MiB)` from Linux `/proc/meminfo` (pure Blood, no FFI).
+/// Returns `.None` on non-Linux or `MemFs`.
+priv fn read_linux_meminfo_mb() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/meminfo")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let bytes = std.bytes.of_str(raw)
+    let total_kb = 0u64
+    let avail_kb = 0u64
+    let start = 0u64
+    let i = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 0x0au8 {
+            if i > start + 10u64 {
+                let line = raw[start..i]
+                let prefix_len = if i > start + 13u64 && line[0u64..13u64] == "MemAvailable:" {
+                    13u64
+                } else if line[0u64..9u64] == "MemTotal:" {
+                    9u64
+                } else {
+                    0u64
+                }
+                if prefix_len > 0u64 {
+                    let j = prefix_len
+                    while j < line.len && (bytes[start + j] == 0x20u8 || bytes[start + j] == 0x09u8) {
+                        j = j + 1u64
+                    }
+                    let kb = 0u64
+                    let any = false
+                    while j < line.len {
+                        let c = bytes[start + j]
+                        if c >= 0x30u8 && c <= 0x39u8 {
+                            kb = kb * 10u64 + (c - 0x30u8).to_u64()
+                            any = true
+                            j = j + 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if any {
+                        if prefix_len == 13u64 { avail_kb = kb } else { total_kb = kb }
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if total_kb == 0u64 || avail_kb == 0u64 { return .None }
+    .Some((avail_kb / 1024u64, total_kb / 1024u64))
+}
+
+/// Dynamically throttles `chainstate.utxo.hot_bytes_limit` when host `MemAvailable` drops below
+/// 18% of `MemTotal` (well ahead of `earlyoom`'s 10% trigger) and restores it above 25%.
+priv fn maybe_throttle_hot_limit(
+    mut chainstate: btc.pulse.ChainState,
+    base_limit: u64,
+    mut throttled: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if base_limit == 0u64 { return }
+    let .Some((avail_mb, total_mb)) = read_linux_meminfo_mb() else { return }
+    if total_mb == 0u64 { return }
+    let low_limit = 104_857_600u64 // 100 MiB hot cap under pressure
+    let eff_low = if low_limit < base_limit { low_limit } else { base_limit }
+    if !throttled && (avail_mb * 100u64 < total_mb * 18u64) {
+        throttled = true
+        chainstate.utxo.hot_bytes_limit = eff_low
+        let mb = eff_low / 1_048_576u64
+        std.sys.Stdio.write_out(
+            "[ibd] memory pressure (avail=${avail_mb}/${total_mb} MiB): throttling hot_bytes_limit -> ${mb} MiB\n"
+        )?
+    } else if throttled && (avail_mb * 100u64 >= total_mb * 25u64) {
+        throttled = false
+        chainstate.utxo.hot_bytes_limit = base_limit
+        let mb = base_limit / 1_048_576u64
+        std.sys.Stdio.write_out(
+            "[ibd] memory recovered (avail=${avail_mb}/${total_mb} MiB): restoring hot_bytes_limit -> ${mb} MiB\n"
+        )?
+    }
+}
+
 priv fn log_multi_ibd_progress(
     chainstate: btc.pulse.ChainState,
     blocks_connected: u64,
@@ -329,7 +414,7 @@ pub fn ibd_sync_multi_fds(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -349,7 +434,7 @@ priv fn ibd_sync_multi_core(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -636,6 +721,8 @@ priv fn ibd_sync_multi_core(
     let last_log_ns = start_ns
     let last_log_blocks = 0u64
     let last_log_txs = 0u64
+    let base_hot_bytes_limit = chainstate.utxo.hot_bytes_limit
+    let mem_throttled = false
     let head_wait_since_ns = start_ns
     let hedge_cursor = 0u64
     let topup_cursor = target_peers
@@ -655,6 +742,16 @@ priv fn ibd_sync_multi_core(
         defer drain_pending_compact(move pending_compact)
 
         while target_connect < target_end {
+            // Check cooperative shutdown signal (SIGINT / SIGTERM).
+            if ShutdownSignal.requested() is .Some(sig) {
+                std.sys.Stdio.write_out("[ibd] received $sig; awaiting in-flight work and flushing UTXO state...\n")?
+                await_pending_scripts(mut pending_scripts)?
+                await_and_apply_compact(mut pending_compact, mut chainstate)?
+                compact_done.store(0u64, std.sync.Ordering.Release)
+                chainstate.flush()?
+                persist_good_peers(cfg.peers_path, peers.view_of())
+                break
+            }
             // Non-blocking check: if a background compaction finished, install it atomically now.
             if !pending_compact.is_empty() && compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
                 await_and_apply_compact(mut pending_compact, mut chainstate)?
@@ -1004,6 +1101,7 @@ priv fn ibd_sync_multi_core(
                         mut last_log_blocks,
                         mut last_log_txs,
                     )?
+                    maybe_throttle_hot_limit(mut chainstate, base_hot_bytes_limit, mut mem_throttled)?
                 }
             }
         }
@@ -1260,7 +1358,7 @@ pub fn ibd_sync_multi_addrs(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -1360,7 +1458,7 @@ pub fn ibd_sync_multi_addrs(
             _ => ?,
         }
 
-        if succeeded { break }
+        if succeeded || (ShutdownSignal.requested() is .Some(_)) { break }
         if chainstate.tip_height > tip_before {
             // Reset consecutive failure counter whenever a session made forward progress.
             attempt = 0u64

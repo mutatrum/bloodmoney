@@ -11,6 +11,32 @@ pub const MSG_BLOCK: u32 = 2u32
 pub const MSG_WITNESS_TX: u32 = 0x4000_0001u32
 pub const MSG_WITNESS_BLOCK: u32 = 0x4000_0002u32
 
+/// Cooperative shutdown signal service (`SIGINT` / `SIGTERM`).
+/// Defaults to `ShutdownSignal.None` so tests and callers without OS signal watchers need no wiring.
+pub shareable service ShutdownSignal default ShutdownSignal.None {
+    fn requested() -> Option<std.sys.Signal>;
+}
+
+pub layer ShutdownSignal.None: ShutdownSignal {
+    fn requested() -> Option<std.sys.Signal> {
+        .None
+    }
+}
+
+/// Lock-free `ShutdownSignal` layer backed by a `std.sync.Shared<std.sync.Atomic<u64>>` (`1` = Int, `2` = Term).
+pub layer ShutdownSignal.FromAtomic(flag: std.sync.Shared<std.sync.Atomic<u64>>): ShutdownSignal {
+    fn requested() -> Option<std.sys.Signal> {
+        let v = std.sync.Shared.with(flag, { a => a.load(std.sync.Ordering.Acquire) })
+        if v == 1u64 {
+            .Some(std.sys.Signal.Int)
+        } else if v == 2u64 {
+            .Some(std.sys.Signal.Term)
+        } else {
+            .None
+        }
+    }
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct InvVector {
     pub kind: u32,

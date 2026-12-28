@@ -2,7 +2,7 @@
 Package {
     name: "node"
     entry: "btc.node.main"
-    caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Env]
+    caps: [.Fs, .Net, .Clock, .Stdio, .Scheduler, .Env, .Process]
     deps: [
         Dep { name: "wire" }
         Dep { name: "bloodline", caps: [.Fs] }

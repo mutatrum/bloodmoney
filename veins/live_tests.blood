@@ -23,6 +23,7 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
     } {
         let hc = btc.bloodline.HeaderChain.new(params.clone())
         let _ = hc.add_header(blk1.header.clone(), 0u32)?

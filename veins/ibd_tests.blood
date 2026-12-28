@@ -78,6 +78,7 @@ test "deterministic end-to-end IBD with out-of-order blocks over SimNet.pair and
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
     } {
         let (client_fd, server_fd) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move client_fd)
@@ -166,6 +167,7 @@ test "Resumable IBD checkpoints headers.bin, reloads ChainState, and seeds block
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
     } {
         // Session 1: sync headers + blocks 1..=3, checkpoint headers.bin, flush UTXO.
         {
@@ -280,6 +282,7 @@ test "Multi-peer IBD downloads disjoint blocks across 2 SimNet peers and reorder
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
     } {
         let hc = btc.bloodline.HeaderChain.new(params)
         let cs = btc.pulse.ChainState.open("ibd_multi_utxo", 100u64, 288u64)?
@@ -474,6 +477,7 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
         std.sys.SystemStdio,
         std.tasks.PoolTasks,
         btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
     } {
         // Case 1: 10 valid blocks across 2 pipelined batches (8 + 2) under PoolTasks.
         let hc1 = btc.bloodline.HeaderChain.new(params)

@@ -355,8 +355,59 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                     },
                 }
                 defer ctx.close()
+                // Open SIGINT/SIGTERM watcher BEFORE PoolTasks spawns worker threads so all
+                // workers inherit the blocked signal mask and deliveries route to signalfd.
+                let sig_list = Vec.with_capacity<std.sys.Signal>(2u64)
+                sig_list.push(std.sys.Signal.Int)
+                sig_list.push(std.sys.Signal.Term)
+                let shutdown_flag = std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64))
+                defer std.sync.Shared.release(move shutdown_flag)
+                let sig_stop = std.sync.Atomic.new<u64>(0u64)
+                let main_sig_w: Option<std.sys.SignalWatcher> = provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+                    match try std.sys.Signals.open(sig_list.clone()) {
+                        .Ok(w) => .Some(move w),
+                        .Err(_) => .None,
+                    }
+                }
+                defer {
+                    if move main_sig_w is .Some(w) {
+                        provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+                            let _ = try w.close()
+                        }
+                    }
+                }
                 provide { std.tasks.PoolTasks } {
-                provide { CappedPoolTasks(worker_threads), btc.bloodtest.Sigs.Secp(ctx.handle()) } {
+                provide { CappedPoolTasks(worker_threads), btc.bloodtest.Sigs.Secp(ctx.handle()), btc.veins.ShutdownSignal.FromAtomic(shutdown_flag) } {
+                scope {
+                    let sig_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+                    defer {
+                        sig_stop.store(1u64, std.sync.Ordering.Release)
+                        sig_tasks.drain_with { move t => let _ = t.join() }
+                    }
+                    let stask = fork {
+                        provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+                            let sl = Vec.with_capacity<std.sys.Signal>(2u64)
+                            sl.push(std.sys.Signal.Int)
+                            sl.push(std.sys.Signal.Term)
+                            if (try std.sys.Signals.open(sl)) is .Ok(w) {
+                                defer { let _ = try w.close() }
+                                while sig_stop.load(std.sync.Ordering.Acquire) == 0u64 {
+                                    match try std.sys.Signals.wait(w, .Some(200_000_000u64)) {
+                                        .Ok(.Some(std.sys.Signal.Int)) => {
+                                            std.sync.Shared.with(shutdown_flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+                                            break
+                                        },
+                                        .Ok(.Some(std.sys.Signal.Term)) => {
+                                            std.sync.Shared.with(shutdown_flag, { a => a.store(2u64, std.sync.Ordering.Release) })
+                                            break
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sig_tasks.push_linear(move stask)
                     try {
                         let stats = if addrs.len() > 1u64 {
                             btc.veins.ibd_sync_multi_addrs(addrs.view_of(), max_peers, mut header_chain, mut cs, cfg)?
@@ -370,7 +421,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         let stratum_unix_env = std.sys.Env.var("BLOODMONEY_STRATUM_UNIX") ?? ""
                         let stratum_payout_hex = std.sys.Env.var("BLOODMONEY_STRATUM_PAYOUT") ?? ""
                         let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
-                        if follow_tip || enable_stratum {
+                        if (follow_tip || enable_stratum) && (btc.veins.ShutdownSignal.requested() is .None) {
                             let mempool_path = "$datadir/mempool.dat"
                             let mp = btc.newblood.Mempool.new(0u64, 0u64)
                             let mp_flags = btc.veins.block_flags_for_height(chain_id, cs.tip_height + 1u32).script
@@ -532,6 +583,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             1u8
                         },
                     }
+                }
                 }
                 }
             }

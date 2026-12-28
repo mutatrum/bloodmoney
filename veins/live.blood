@@ -196,7 +196,7 @@ pub fn follow_tip_on_fds(
     mut mempool: btc.newblood.Mempool,
     mut archive_opt: Option<btc.bloodbank.BlockArchive>,
     cfg: LiveConfig,
-) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -228,7 +228,7 @@ pub fn follow_tip_on_fds_with_stratum(
     mut archive_opt: Option<btc.bloodbank.BlockArchive>,
     mut stratum_opt: Option<btc.stone.StratumServer>,
     cfg: LiveConfig,
-) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -337,6 +337,24 @@ pub fn follow_tip_on_fds_with_stratum(
     let last_stratum_ns = 0u64
 
     loop {
+        if ShutdownSignal.requested() is .Some(sig) {
+            std.sys.Stdio.write_out("[live] received $sig; flushing UTXO state, headers, and mempool.dat...\n")?
+            let _ = try {
+                chainstate.flush()?
+                true
+            } catch {
+                _ => false,
+            }
+            if cfg.headers_path != "" {
+                let _ = try {
+                    header_chain.save_to_file(cfg.headers_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            break
+        }
         if cfg.max_tip_updates > 0u64 && tip_updates >= cfg.max_tip_updates {
             break
         }
@@ -723,7 +741,7 @@ pub fn follow_tip_multi_addrs(
     mut archive_opt: Option<btc.bloodbank.BlockArchive>,
     mut stratum_opt: Option<btc.stone.StratumServer>,
     cfg: LiveConfig,
-) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -742,6 +760,7 @@ pub fn follow_tip_multi_addrs(
     let total_txs_srv = 0u64
 
     loop {
+        if ShutdownSignal.requested() is .Some(_) { break }
         let fds = Vec.new<std.os.Fd>()
         let tried = 0u64
         while tried < addrs.len && fds.len() < peer_cap {
