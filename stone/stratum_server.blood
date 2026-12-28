@@ -26,15 +26,19 @@ pub fn StratumConfig.for_chain(params: btc.bloodline.ChainParams) -> StratumConf
         | (params.magic[2u64].to_u32() << 16u32)
         | (params.magic[3u64].to_u32() << 24u32)
     let graf = std.bytes.of_str("/bloodmoney/")
+    // Difficulty 1.0 target (`0x1d00ffff`), or `pow_limit` on chains easier than diff 1 (e.g. Regtest).
+    let diff1 = btc.bloodline.compact_to_target(0x1d00_ffffu32).target
+    let max_share_target = if params.pow_limit > diff1 { params.pow_limit } else { diff1 }
     StratumConfig {
         server_identity: "bloodmoney",
         server_agent: "bloodmoney/0.1.0",
         network_magic: magic,
         template_graffiti: move graf,
         payout_script: Vec.new<u8>(),
-        graffiti_budget: 32u8,
-        coinbase_weight_budget: 8000u32,
-        max_share_target: params.pow_limit,
+        // 0 = auto-compute maximum remaining 100B scriptSig headroom (matching rbitcoin-sl).
+        graffiti_budget: 0u8,
+        coinbase_weight_budget: DEFAULT_COINBASE_RESERVE_WEIGHT.to_u32(),
+        max_share_target,
     }
 }
 
@@ -71,12 +75,37 @@ pub fn build_mining_job(job_id: u32, tpl: BlockTemplate, cfg: StratumConfig) -> 
     let prev = Vec.with_capacity<u8>(32u64)
     for i in 0u64..32u64 { prev.push(tpl.prev_block_hash[i]) }
 
+    // Exact base coinbase weight (legacy_bytes * 4 + witness_overhead 36B for 32B nonce + marker/flag)
+    // plus HEADER_AND_MAX_TXCOUNT_WEIGHT (332 WU) per Stratum Local Section 4.3.
+    let base_scriptsig_len = head.len() + cfg.template_graffiti.len()
+    let base_cb_legacy_bytes = 4u64 + 1u64 + 36u64 + 1u64 + base_scriptsig_len + 4u64 + 1u64 + vouts.len() + 4u64
+    let base_cb_weight = base_cb_legacy_bytes * 4u64 + 36u64
+    let base_overhead = 332u64 + base_cb_weight
+    let reserved_wu = cfg.coinbase_weight_budget.to_u64()
+    let eff_weight_budget = if reserved_wu > base_overhead {
+        (reserved_wu - base_overhead).to_u32()
+    } else {
+        0u32
+    }
+
+    // Remaining 100B coinbase scriptSig headroom after head + 16B max extranonce + template_graffiti.
+    let fixed_scriptsig = head.len() + 16u64 + cfg.template_graffiti.len()
+    let max_graf_u64 = if fixed_scriptsig < 100u64 { 100u64 - fixed_scriptsig } else { 0u64 }
+    let eff_graffiti_budget = if cfg.graffiti_budget == 0u8 || cfg.graffiti_budget.to_u64() > max_graf_u64 {
+        max_graf_u64.to_u8()
+    } else {
+        cfg.graffiti_budget
+    }
+
+    // BIP-54 proactive coinbase timelock (required on testnet5, safe on all chains per Core/libbitcoin).
+    let cb_lock_time = if tpl.height > 0u32 { tpl.height - 1u32 } else { 0u32 }
+
     MiningJob {
         job_id,
         version_rolling_mask: STRATUM_VERSION_ROLLING_MASK,
         coinbase_version: 2u32,
-        coinbase_sequence: 0xffff_ffffu32,
-        coinbase_lock_time: 0u32,
+        coinbase_sequence: 0xffff_fffeu32,
+        coinbase_lock_time: cb_lock_time,
         script_sig_head: move head,
         template_graffiti: cfg.template_graffiti.clone(),
         script_sig_tail: Vec.new<u8>(),
@@ -91,8 +120,8 @@ pub fn build_mining_job(job_id: u32, tpl: BlockTemplate, cfg: StratumConfig) -> 
         total_sats: tpl.coinbase_value.to_u64(),
         unallocated_sats: unallocated,
         tx_count: (tpl.txs.len() + 1u64).to_u16(),
-        coinbase_weight_budget: cfg.coinbase_weight_budget,
-        graffiti_budget: cfg.graffiti_budget,
+        coinbase_weight_budget: eff_weight_budget,
+        graffiti_budget: eff_graffiti_budget,
         script_sig_len: 0u8,
     }
 }
@@ -482,7 +511,7 @@ priv fn handle_submit_share(
         return .None
     }
 
-    // Check graffiti budget & ntime floor.
+    // Check graffiti budget, coinbase weight budget, & ntime floor.
     if share.miner_graffiti.len() > rec.job.graffiti_budget.to_u64() {
         srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
             share_id: share.share_id,
@@ -490,6 +519,17 @@ priv fn handle_submit_share(
             status: ShareStatus.Rejected,
             block_found: false,
             reason: "graffiti-too-long",
+        }))
+        return .None
+    }
+    let added_wu = (share.miner_extranonce.len() + share.miner_graffiti.len() + share.miner_vouts.len()) * 4u64
+    if added_wu > rec.job.coinbase_weight_budget.to_u64() {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "coinbase-weight-exceeded",
         }))
         return .None
     }
@@ -628,24 +668,22 @@ pub fn StratumServer.poll_once(
                         reject_reason: "",
                     }))
 
-                    // BIP Section 2.1: if nominalHashRate > 0, send SetTarget then active MiningJob.
-                    if req.nominal_hash_rate > 0u64 {
-                        let nbits_t = if !srv.jobs.is_empty() {
-                            srv.jobs[srv.jobs.len() - 1u64].tpl.target
-                        } else {
-                            uint.U256.ONE
-                        }
-                        let t = compute_initial_target(req.nominal_hash_rate, nbits_t, srv.cfg.max_share_target)
-                        srv.clients[ci].target = t
-                        srv.clients[ci].target_id = 1u8
-                        let t_bytes = t.to_le_bytes()
-                        let tv = Vec.with_capacity<u8>(32u64)
-                        for k in 0u64..32u64 { tv.push(t_bytes[k]) }
-                        srv.clients[ci].queue_msg(StratumMessage.SetTarget(SetTarget {
-                            target: move tv,
-                            target_id: 1u8,
-                        }))
+                    // Always send SetTarget before the initial MiningJob (diff 1 / max_share_target when nominal == 0).
+                    let nbits_t = if !srv.jobs.is_empty() {
+                        srv.jobs[srv.jobs.len() - 1u64].tpl.target
+                    } else {
+                        uint.U256.ONE
                     }
+                    let t = compute_initial_target(req.nominal_hash_rate, nbits_t, srv.cfg.max_share_target)
+                    srv.clients[ci].target = t
+                    srv.clients[ci].target_id = 1u8
+                    let t_bytes = t.to_le_bytes()
+                    let tv = Vec.with_capacity<u8>(32u64)
+                    for k in 0u64..32u64 { tv.push(t_bytes[k]) }
+                    srv.clients[ci].queue_msg(StratumMessage.SetTarget(SetTarget {
+                        target: move tv,
+                        target_id: 1u8,
+                    }))
 
                     if !srv.jobs.is_empty() {
                         let active = srv.jobs[srv.jobs.len() - 1u64].job.clone()
