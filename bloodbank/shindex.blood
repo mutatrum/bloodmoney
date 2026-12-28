@@ -1,20 +1,21 @@
-/// Ultra-compact disk-backed two-tier Electrum scripthash & transaction index (`btc.bloodbank`, `SHSEG002`):
-/// - `tx_locs.bin`: strictly append-only 16-byte `TxLoc` array (`height(4) + tx_pos(2) + file_num(2)
-///   + tx_file_offset(4) + tx_len(4)`) indexed directly by monotonic `tx_num: u32` (~18 GB for
-///   1.15B mainnet txs, 0 bytes heap RAM, O(1) `pread`).
-/// - Cold tier (`shseg_NNNN.bin`, `SHSEG002`): immutable open-addressing hash-indexed segments:
+/// Unified disk-backed two-tier Electrum scripthash & transaction index (`btc.bloodbank`, `SHSEG003`):
+/// - `block_spans.bin`: strictly append-only 12-byte per-block spans `(height, first_tx_num, tx_count)`
+///   (~11 MB for 982k mainnet blocks, replacing the 18 GB `tx_locs.bin` completely!). Given any
+///   `tx_num`, a 20ns binary search yields `(height, tx_pos)` and works seamlessly with per-block
+///   Zstd-compressed `BlockArchive` files.
+/// - Cold tier (`shseg_NNNN.bin`, `SHSEG002`): immutable dense open-addressing hash segments:
 ///   * `tx_by_id`: 12B slots (`txid_prefix8(8) + tx_num_plus_1(4)`), returning all prefix matches
-///     and verifying full 32-byte `txid` against `blkNNNNN.dat` on read (100% collision-safe).
+///     so callers verify the full 32-byte `txid` against the archived block.
 ///   * `sh_to_txs`: 24B slots (`sh_prefix12(12) + list_offset(8) + byte_len(4)`) with delta-varint
 ///     encoded `tx_num` posting lists (96-bit key -> `< 10^-11` birthday collision rate at 1B scripts).
 /// - Hot tier: bounded in-RAM `Map`s flushed automatically every `hot_limit` txs (~15 MB RAM),
 ///   with automatic segment compaction and O(reorg-tail) `orphaned_ranges` rollback in `SH_META`.
 namespace btc.bloodbank;
 
-priv const SH_META_MAGIC: [u8; 8] = [0x53u8, 0x48u8, 0x49u8, 0x44u8, 0x58u8, 0x30u8, 0x30u8, 0x34u8] // "SHIDX004"
+priv const SH_META_MAGIC: [u8; 8] = [0x53u8, 0x48u8, 0x49u8, 0x44u8, 0x58u8, 0x30u8, 0x30u8, 0x35u8] // "SHIDX005"
 priv const SH_SEG_MAGIC: [u8; 8] = [0x53u8, 0x48u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x32u8] // "SHSEG002"
 priv const SH_SEG_HDR_LEN: u64 = 64u64
-priv const TX_LOC_REC_LEN: u64 = 16u64 // height(4) + tx_pos(2) + file_num(2) + tx_file_offset(4) + tx_len(4)
+priv const BLOCK_SPAN_REC_LEN: u64 = 12u64 // height(4) + first_tx_num(4) + tx_count(4)
 priv const TX_SLOT_LEN: u64 = 12u64 // txid_prefix8(8) + tx_num_plus_1(4)
 priv const SH_SLOT_LEN: u64 = 24u64 // sh_prefix12(12) + list_offset(8) + byte_len(4)
 priv const PROBE_BATCH: u64 = 8u64
@@ -28,14 +29,19 @@ pub enum ShIndexError {
     CorruptShHist,
 }
 
-/// Compact 16-byte location of a confirmed transaction inside `BlockArchive` (`blkNNNNN.dat`).
+/// Per-block `tx_num` span (`[first_tx_num, first_tx_num + tx_count)` at `height`).
 @derive(Copy, std.Eq, std.Show)
-pub struct TxLoc {
+pub struct BlockSpan {
+    pub height: u32,
+    pub first_tx_num: u32,
+    pub tx_count: u32,
+}
+
+/// Resolved `(height, tx_pos)` of a confirmed transaction inside its block.
+@derive(Copy, std.Eq, std.Show)
+pub struct TxPos {
     pub height: u32,
     pub tx_pos: u16,
-    pub file_num: u16,
-    pub tx_file_offset: u32,
-    pub tx_len: u32,
 }
 
 /// Metadata for one immutable `SHSEG002` cold segment on disk (`shseg_NNNN.bin`).
@@ -52,7 +58,6 @@ pub struct ShColdSeg {
 }
 
 /// Computes the Electrum scripthash (`SHA256(scriptPubKey)`, internal byte order).
-/// Display hex via `btc.wire.hash_to_display_hex(sh)` matches Electrum protocol 1.4.
 pub fn electrum_scripthash(script_pubkey: [u8]) -> [u8; 32] {
     std.crypto.sha256(script_pubkey)
 }
@@ -87,11 +92,10 @@ priv fn read_sh_key12_at(buf: [u8], base: u64) -> uint.U256 {
 }
 
 priv fn sh_meta_path(dir: str) -> str { "$dir/SH_META" }
-priv fn tx_locs_path(dir: str) -> str { "$dir/tx_locs.bin" }
+priv fn block_spans_path(dir: str) -> str { "$dir/block_spans.bin" }
 priv fn sh_seg_path(dir: str, id: u32) -> str { "$dir/shseg_${id}.bin" }
 priv fn sh_seg_tmp_path(dir: str, id: u32) -> str { "$dir/shseg_${id}.bin.tmp" }
 
-/// Computes a dense open-addressing table size (~70-75% max load, power of 2).
 priv fn dense_pow2_slots(entries: u64, min_slots: u64) -> u64 {
     let target = (entries * 4u64) / 3u64 + 1u64
     let s = min_slots
@@ -106,24 +110,6 @@ priv fn hash_k12_slot(k: uint.U256, mask: u64) -> u64 {
     hash_prefix8(raw) & mask
 }
 
-priv fn encode_tx_loc(mut out: std.bytes.Bytes, loc: TxLoc) {
-    out.push_u32_le(loc.height)
-    out.push_u16_le(loc.tx_pos)
-    out.push_u16_le(loc.file_num)
-    out.push_u32_le(loc.tx_file_offset)
-    out.push_u32_le(loc.tx_len)
-}
-
-priv fn decode_tx_loc_at(buf: [u8], base: u64) -> TxLoc {
-    let height = read_u32_at(buf, base)
-    let tx_pos = buf[base + 4u64].to_u16() | (buf[base + 5u64].to_u16() << 8u16)
-    let file_num = buf[base + 6u64].to_u16() | (buf[base + 7u64].to_u16() << 8u16)
-    let tx_file_offset = read_u32_at(buf, base + 8u64)
-    let tx_len = read_u32_at(buf, base + 12u64)
-    TxLoc { height, tx_pos, file_num, tx_file_offset, tx_len }
-}
-
-/// Encodes a sorted `Vec<u32>` of `tx_num`s using delta-LEB128 varints (~2.2 B/entry).
 priv fn encode_delta_postings(mut out: std.bytes.Bytes, tnums: [u32]) {
     let prev = 0u64
     for tn in tnums {
@@ -144,7 +130,6 @@ priv fn encode_delta_postings(mut out: std.bytes.Bytes, tnums: [u32]) {
     }
 }
 
-/// Decodes delta-LEB128 varint postings into `out`, skipping any `tx_num` in `orphaned`.
 priv fn decode_delta_postings(buf: [u8], orphaned: [(u32, u32)], mut out: Vec<u32>) {
     let i = 0u64
     let prev = 0u64
@@ -188,7 +173,7 @@ priv fn is_orphaned(orphaned: [(u32, u32)], tx_num: u32) -> bool {
     false
 }
 
-/// Two-tier ultra-compact disk-backed Electrum transaction and scripthash index (`SHSEG002`).
+/// Unified two-tier disk-backed Electrum transaction and scripthash index (`SHSEG003`, zero `tx_locs.bin`).
 pub struct ShIndex {
     pub dir: str,
     pub tip_height: u32,
@@ -196,6 +181,7 @@ pub struct ShIndex {
     pub next_tx_num: u32,
     pub hot_limit: u64,
     pub next_seg_id: u32,
+    pub block_spans: Vec<BlockSpan>,
     pub cold_segs: Vec<ShColdSeg>,
     pub orphaned_ranges: Vec<(u32, u32)>,
     pub hot_tx_by_p8: Map<u64, Vec<u32>>,
@@ -255,6 +241,7 @@ pub fn ShIndex.open_with_hot_limit(
                 next_tx_num: 0u32,
                 hot_limit: eff_hot,
                 next_seg_id: 1u32,
+                block_spans: Vec.new<BlockSpan>(),
                 cold_segs: Vec.new<ShColdSeg>(),
                 orphaned_ranges: Vec.new<(u32, u32)>(),
                 hot_tx_by_p8: Map.new<u64, Vec<u32>>(),
@@ -303,6 +290,27 @@ pub fn ShIndex.open_with_hot_limit(
         off = off + 8u64
     }
 
+    let block_spans = Vec.new<BlockSpan>()
+    let spans_raw = std.bytes.Bytes.new()
+    match try std.sys.Fs.read_into(block_spans_path(dir), mut spans_raw) {
+        .Ok(_) => {
+            let sbuf = spans_raw.view_of()
+            let n_spans = sbuf.len / BLOCK_SPAN_REC_LEN
+            for i in 0u64..n_spans {
+                let base = i * BLOCK_SPAN_REC_LEN
+                let h = read_u32_at(sbuf, base)
+                let ftn = read_u32_at(sbuf, base + 4u64)
+                let cnt = read_u32_at(sbuf, base + 8u64)
+                if ftn >= next_tx_num { continue }
+                if is_orphaned(orphaned_ranges.view_of(), ftn) { continue }
+                block_spans.push(BlockSpan { height: h, first_tx_num: ftn, tx_count: cnt })
+            }
+        },
+        .Err(e) => {
+            if !(e.kind is std.sys.IoKind.NotFound) { fail e }
+        },
+    }
+
     ShIndex {
         dir: dir.clone(),
         tip_height,
@@ -310,6 +318,7 @@ pub fn ShIndex.open_with_hot_limit(
         next_tx_num,
         hot_limit: eff_hot,
         next_seg_id,
+        block_spans,
         cold_segs,
         orphaned_ranges,
         hot_tx_by_p8: Map.new<u64, Vec<u32>>(),
@@ -319,35 +328,29 @@ pub fn ShIndex.open_with_hot_limit(
     }
 }
 
-/// Reads a single 16-byte `TxLoc` by monotonic `tx_num` from `tx_locs.bin` via O(1) `pread`.
-priv fn read_tx_loc_by_num(dir: str, tx_num: u32) -> Option<TxLoc> needs { std.sys.Fs } {
-    let fd_res = try std.sys.Fs.open(tx_locs_path(dir), std.sys.OpenHow.Read)
-    let .Ok(fd) = fd_res else { return .None }
-    defer std.sys.Fs.close_quiet(move fd)
-    let buf = std.bytes.Bytes.with_capacity(TX_LOC_REC_LEN)
-    let off = tx_num.to_u64() * TX_LOC_REC_LEN
-    let n_res = try std.sys.Fs.read_at(fd, off, TX_LOC_REC_LEN, mut buf)
-    let .Ok(n) = n_res else { return .None }
-    if n != TX_LOC_REC_LEN { return .None }
-    .Some(decode_tx_loc_at(buf.view_of(), 0u64))
+/// Binary searches `idx.block_spans` (strictly ordered by `first_tx_num`) in O(log B) (~20ns)
+/// to resolve any `tx_num` into `(height, tx_pos)` with zero disk I/O.
+pub fn ShIndex.find_tx_pos(idx: ShIndex, tx_num: u32) -> Option<TxPos> {
+    if idx.block_spans.is_empty() { return .None }
+    let lo = 0u64
+    let hi = idx.block_spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let sp = idx.block_spans[mid]
+        if tx_num < sp.first_tx_num {
+            hi = mid
+        } else if tx_num >= sp.first_tx_num + sp.tx_count {
+            lo = mid + 1u64
+        } else {
+            return .Some(TxPos {
+                height: sp.height,
+                tx_pos: (tx_num - sp.first_tx_num).to_u16(),
+            })
+        }
+    }
+    .None
 }
 
-/// Reads the exact raw serialized transaction bytes for `loc` from `BlockArchive` via a single `pread`.
-pub fn read_raw_tx_at_loc(
-    archive: BlockArchive,
-    loc: TxLoc,
-) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if loc.file_num == 0xffffu16 || loc.tx_len == 0u32 { return .None }
-    let path = format_blk_filename(archive.dir, loc.file_num.to_u32())
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let buf = std.bytes.Bytes.with_capacity(loc.tx_len.to_u64())
-    let n = std.sys.Fs.read_at(fd, loc.tx_file_offset.to_u64(), loc.tx_len.to_u64(), mut buf)?
-    if n != loc.tx_len.to_u64() { return .None }
-    .Some(buf.into_vec())
-}
-
-/// Writes a new immutable `SHSEG002` cold segment from `tx_by_p8` and `sh_to_txs` maps.
 priv fn write_sh_cold_segment(
     dir: str,
     seg_id: u32,
@@ -371,7 +374,6 @@ priv fn write_sh_cold_segment(
     let sh_table_bytes = sh_slots * SH_SLOT_LEN
     let postings_offset = sh_table_offset + sh_table_bytes
 
-    // Build dense 12B-slot open-addressing txid_prefix8 -> tx_num table (duplicates allowed).
     let tx_buf = Vec.with_capacity<u8>(tx_table_bytes)
     for _ in 0u64..tx_table_bytes { tx_buf.push(0u8) }
     for (p8, tns) in tx_by_p8.entries() {
@@ -396,7 +398,6 @@ priv fn write_sh_cold_segment(
         }
     }
 
-    // Build dense 24B-slot sh_prefix12 -> (list_offset, byte_len) table + delta-varint postings.
     let sh_buf = Vec.with_capacity<u8>(sh_table_bytes)
     for _ in 0u64..sh_table_bytes { sh_buf.push(0u8) }
     let postings = std.bytes.Bytes.new()
@@ -464,7 +465,6 @@ priv fn write_sh_cold_segment(
     }
 }
 
-/// Collects all live candidate `tx_num`s matching `txid_prefix8` in one `SHSEG002` segment.
 priv fn cold_seg_find_tx_candidates(
     dir: str,
     seg: ShColdSeg,
@@ -512,7 +512,6 @@ priv fn cold_seg_find_tx_candidates(
     }
 }
 
-/// Probes one `SHSEG002` segment for `k12` -> `(list_offset, byte_len)`.
 priv fn cold_seg_find_sh_entry(
     fd: std.os.Fd,
     seg: ShColdSeg,
@@ -559,7 +558,6 @@ priv fn cold_seg_find_sh_entry(
 }
 
 /// Flushes the in-RAM hot tier into a new immutable `SHSEG002` cold segment and persists `SH_META`.
-/// Automatically compacts the newest cold segments when `cold_segs.len() > SH_MAX_COLD_SEGS`.
 pub fn ShIndex.flush(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
     if idx.hot_tx_count > 0u64 {
         let seg_id = idx.next_seg_id
@@ -585,8 +583,6 @@ pub fn ShIndex.flush(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoEr
     write_sh_meta(idx)?
 }
 
-/// Compacts the newest 4 cold segments into a single merged `SHSEG002` segment, dropping any
-/// `orphaned_ranges` entries and deleting the superseded segment files.
 priv fn ShIndex.compact_tail(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = idx.cold_segs.len()
     if n < 4u64 { return }
@@ -670,48 +666,23 @@ priv fn ShIndex.compact_tail(mut idx: ShIndex) needs { std.sys.Fs } fails { std.
     }
 }
 
-/// Computes exact `(tx_offset_in_block, tx_len)` spans for every transaction in `raw_block`.
-priv fn compute_block_tx_spans(raw_block: [u8]) -> Vec<(u64, u32)> {
-    let spans = Vec.new<(u64, u32)>()
-    if raw_block.len < 81u64 { return spans }
-    let cur = btc.wire.Cursor.at(80u64)
-    let tx_count = match try btc.wire.read_compact_size(raw_block, mut cur) {
-        .Ok(n) => n,
-        .Err(_) => return spans,
-    }
-    for _ in 0u64..tx_count {
-        let start = cur.offset
-        let _ = match try btc.wire.Tx.decode(raw_block, mut cur) {
-            .Ok(t) => t,
-            .Err(_) => break,
-        }
-        let tlen = (cur.offset - start).to_u32()
-        spans.push((start, tlen))
-    }
-    spans
-}
-
-/// Indexes all transactions in `block` at `height`, recording their exact 16-byte `blkNNNNN.dat`
-/// locations (`blk_loc`) and mapping every created output and spent input `scriptPubKey`
-/// (`spent_scripts_per_tx[tx_idx]`) to its monotonic `tx_num`.
-/// Automatically flushes `hot` to a cold `SHSEG002` segment when `hot_tx_count >= hot_limit`.
-/// Returns the deduplicated list of touched Electrum scripthashes (`[u8; 32]`).
+/// Indexes all transactions in `block` at `height`, appending ONE 12-byte `BlockSpan` to
+/// `block_spans.bin` (zero `tx_locs.bin`!) and recording `txid_prefix8 -> tx_num` and
+/// `sh_prefix12 -> tx_num` for all outputs and spent inputs (`spent_scripts_per_tx[tx_idx]`).
 pub fn ShIndex.index_block(
     mut idx: ShIndex,
     block: btc.wire.Block,
-    raw_block: [u8],
     height: u32,
-    blk_loc: BlockLoc,
     spent_scripts_per_tx: [Vec<Vec<u8>>],
 ) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let spans = compute_block_tx_spans(raw_block)
-    let loc_bytes = std.bytes.Bytes.with_capacity(block.txs.len() * TX_LOC_REC_LEN)
     let touched = Vec.new<[u8; 32]>()
     let touched_seen = Map.new<uint.U256, bool>()
 
     if idx.hot_tx_count == 0u64 {
         idx.hot_min_tx_num = idx.next_tx_num
     }
+    let first_tx_num = idx.next_tx_num
+    let tx_count = block.txs.len().to_u32()
 
     for ti in 0u64..block.txs.len() {
         let tx = block.txs[ti]
@@ -720,18 +691,6 @@ pub fn ShIndex.index_block(
         idx.next_tx_num = idx.next_tx_num + 1u32
         idx.hot_tx_count = idx.hot_tx_count + 1u64
 
-        let (rel_off, tlen) = if ti < spans.len() { spans[ti] } else { (0u64, 0u32) }
-        let abs_off = if tlen > 0u32 { (blk_loc.data_offset + rel_off).to_u32() } else { 0u32 }
-        let fnum = if tlen > 0u32 { blk_loc.file_num.to_u16() } else { 0xffffu16 }
-
-        let loc = TxLoc {
-            height,
-            tx_pos: ti.to_u16(),
-            file_num: fnum,
-            tx_file_offset: abs_off,
-            tx_len: tlen,
-        }
-        encode_tx_loc(mut loc_bytes, loc)
         let tx_p8 = hash_prefix8(txid)
         match idx.hot_tx_by_p8.remove(tx_p8) {
             .Some(v) => {
@@ -745,7 +704,6 @@ pub fn ShIndex.index_block(
             },
         }
 
-        // Collect unique 96-bit scripthash keys touched by this transaction (outputs + spent inputs).
         let tx_sh_seen = Map.new<uint.U256, bool>()
         for outp in tx.outputs {
             if outp.script_pubkey.is_empty() { continue }
@@ -797,10 +755,16 @@ pub fn ShIndex.index_block(
         }
     }
 
-    if !loc_bytes.is_empty() {
-        let fd = std.sys.Fs.open(tx_locs_path(idx.dir), std.sys.OpenHow.Append)?
+    let span = BlockSpan { height, first_tx_num, tx_count }
+    idx.block_spans.push(span)
+    let span_bytes = std.bytes.Bytes.with_capacity(BLOCK_SPAN_REC_LEN)
+    span_bytes.push_u32_le(span.height)
+    span_bytes.push_u32_le(span.first_tx_num)
+    span_bytes.push_u32_le(span.tx_count)
+    {
+        let fd = std.sys.Fs.open(block_spans_path(idx.dir), std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, loc_bytes.view_of())?
+        std.sys.Fs.write_all(fd, span_bytes.view_of())?
     }
 
     idx.tip_height = height
@@ -811,27 +775,18 @@ pub fn ShIndex.index_block(
     touched
 }
 
-/// Rolls back all indexed transactions at `height >= min_height` (called on chain reorgs)
-/// in O(reorg-tail) by recording an orphaned `tx_num` range in `SH_META` and pruning `hot`,
-/// without ever rewriting cold `SHSEG002` segments or `tx_locs.bin`.
+/// Rolls back all indexed transactions at `height >= min_height` in O(reorg-tail) with zero
+/// disk reads and zero cold segment rewrites.
 pub fn ShIndex.disconnect_from_height(
     mut idx: ShIndex,
     min_height: u32,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if idx.next_tx_num == 0u32 { return }
     let first_orphan = idx.next_tx_num
-    let cur = idx.next_tx_num
-    while cur > 0u32 {
-        cur = cur - 1u32
-        if is_orphaned(idx.orphaned_ranges.view_of(), cur) {
-            continue
-        }
-        if read_tx_loc_by_num(idx.dir, cur) is .Some(loc) {
-            if loc.height >= min_height {
-                first_orphan = cur
-            } else {
-                break
-            }
+    while !idx.block_spans.is_empty() {
+        let last = idx.block_spans[idx.block_spans.len() - 1u64]
+        if last.height >= min_height {
+            first_orphan = last.first_tx_num
+            let _ = try idx.block_spans.pop()
         } else {
             break
         }
@@ -871,14 +826,9 @@ pub fn ShIndex.disconnect_from_height(
     write_sh_meta(idx)?
 }
 
-/// Looks up a confirmed transaction by full 32-byte `txid`, resolving any 8-byte prefix
-/// collisions by reading the candidate raw tx from `BlockArchive` and verifying `tx.txid() == txid`.
-/// Returns `(TxLoc, raw_tx_bytes)`.
-pub fn ShIndex.get_raw_tx_and_loc(
-    idx: ShIndex,
-    archive: BlockArchive,
-    txid: [u8; 32],
-) -> Option<(TxLoc, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Returns all live candidate `(height, tx_pos)` positions matching `txid`'s 8-byte prefix.
+/// Callers read the block(s) from `BlockArchive` and verify `blk.txs[tx_pos].txid() == txid`.
+pub fn ShIndex.find_tx_candidates(idx: ShIndex, txid: [u8; 32]) -> Vec<TxPos> needs { std.sys.Fs } {
     let p8 = hash_prefix8(txid)
     let cands = Vec.new<u32>()
     if idx.hot_tx_by_p8.get_view(p8) is .Some(tns) {
@@ -896,40 +846,13 @@ pub fn ShIndex.get_raw_tx_and_loc(
         si = si - 1u64
         cold_seg_find_tx_candidates(idx.dir, idx.cold_segs[si], p8, idx.orphaned_ranges.view_of(), mut cands)
     }
+    let out = Vec.with_capacity<TxPos>(cands.len())
     for tn in cands {
-        let .Some(loc) = read_tx_loc_by_num(idx.dir, tn) else { continue }
-        let .Some(raw_tx) = read_raw_tx_at_loc(archive, loc)? else { continue }
-        if (try btc.wire.Tx.decode_exact(raw_tx.view_of())) is .Ok(tx) {
-            if tx.txid() == txid {
-                return .Some((loc, move raw_tx))
-            }
+        if idx.find_tx_pos(tn) is .Some(tp) {
+            out.push(tp)
         }
     }
-    .None
-}
-
-/// Convenience wrapper returning only the verified `TxLoc` for `txid`.
-pub fn ShIndex.get_tx_loc(
-    idx: ShIndex,
-    archive: BlockArchive,
-    txid: [u8; 32],
-) -> Option<TxLoc> needs { std.sys.Fs } fails { std.sys.IoError } {
-    match idx.get_raw_tx_and_loc(archive, txid)? {
-        .Some((loc, _)) => .Some(loc),
-        .None => .None,
-    }
-}
-
-/// Convenience wrapper returning only the verified raw serialized transaction bytes for `txid`.
-pub fn ShIndex.get_raw_tx(
-    idx: ShIndex,
-    archive: BlockArchive,
-    txid: [u8; 32],
-) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    match idx.get_raw_tx_and_loc(archive, txid)? {
-        .Some((_, raw)) => .Some(raw),
-        .None => .None,
-    }
+    out
 }
 
 /// Returns the number of confirmed transactions indexed for Electrum scripthash `sh` in O(segments).
@@ -957,8 +880,9 @@ pub fn ShIndex.get_scripthash_tx_count(idx: ShIndex, sh: [u8; 32]) -> u64 needs 
     total
 }
 
-/// Returns all confirmed `TxLoc`s touching Electrum scripthash `sh` (`SHA256(scriptPubKey)`).
-pub fn ShIndex.get_scripthash_txs(idx: ShIndex, sh: [u8; 32]) -> Vec<TxLoc> needs { std.sys.Fs } {
+/// Returns all confirmed `(height, tx_pos)` positions touching Electrum scripthash `sh`,
+/// resolved in O(log B) via in-RAM `block_spans` binary search (zero `tx_locs.bin` reads!).
+pub fn ShIndex.get_scripthash_tx_positions(idx: ShIndex, sh: [u8; 32]) -> Vec<TxPos> needs { std.sys.Fs } {
     let k12 = sh_key12(sh)
     let tnums_all = Vec.new<u32>()
     for seg in idx.cold_segs {
@@ -979,27 +903,16 @@ pub fn ShIndex.get_scripthash_txs(idx: ShIndex, sh: [u8; 32]) -> Vec<TxLoc> need
             }
         }
     }
-    let out = Vec.with_capacity<TxLoc>(tnums_all.len())
-    if tnums_all.is_empty() { return out }
-    let fd_res = try std.sys.Fs.open(tx_locs_path(idx.dir), std.sys.OpenHow.Read)
-    let .Ok(loc_fd) = fd_res else { return out }
-    defer std.sys.Fs.close_quiet(move loc_fd)
-    let buf = std.bytes.Bytes.with_capacity(TX_LOC_REC_LEN)
+    let out = Vec.with_capacity<TxPos>(tnums_all.len())
     for tn in tnums_all {
-        buf.clear()
-        let off = tn.to_u64() * TX_LOC_REC_LEN
-        if (try std.sys.Fs.read_at(loc_fd, off, TX_LOC_REC_LEN, mut buf)) is .Ok(n) {
-            if n == TX_LOC_REC_LEN {
-                out.push(decode_tx_loc_at(buf.view_of(), 0u64))
-            }
+        if idx.find_tx_pos(tn) is .Some(tp) {
+            out.push(tp)
         }
     }
     out
 }
 
 /// Catches `ShIndex` up to `max_height` by scanning archived blocks in `arch` along `active_hashes`.
-/// Resolves spent input `scriptPubKey`s via `get_raw_tx` (plus intra-block outputs) so full
-/// receiving and spending history is indexed when enabling Electrum on an existing archive.
 pub fn ShIndex.catch_up_from_archive(
     mut idx: ShIndex,
     arch: BlockArchive,
@@ -1017,11 +930,6 @@ pub fn ShIndex.catch_up_from_archive(
     let h = start_h
     while h <= limit_h {
         let bh = active_hashes[h]
-        let .Some(loc_v) = arch.index.get_view(uint.U256.from_le_bytes(bh)) else {
-            h = h + 1u64
-            continue
-        }
-        let loc = loc_v.to_owned()
         let raw_opt: Option<Vec<u8>> = try {
             arch.get_raw_block(bh)?
         } catch {
@@ -1039,7 +947,6 @@ pub fn ShIndex.catch_up_from_archive(
             },
         }
 
-        // Build intra-block txid -> index map so intra-block spends resolve too.
         let blk_tx_idx = Map.new<uint.U256, u64>()
         for ti in 0u64..blk.txs.len() {
             let _ = blk_tx_idx.insert(uint.U256.from_le_bytes(blk.txs[ti].txid()), ti)
@@ -1058,14 +965,23 @@ pub fn ShIndex.catch_up_from_archive(
                             spks.push(blk.txs[pti].outputs[vout_i].script_pubkey.clone())
                         }
                     } else {
-                        let praw_opt: Option<Vec<u8>> = match try idx.get_raw_tx(arch, inp.prevout.txid) {
-                            .Ok(v) => v,
-                            .Err(_) => .None,
-                        }
-                        if praw_opt is .Some(praw) {
-                            if (try btc.wire.Tx.decode_exact(praw.view_of())) is .Ok(ptx) {
-                                if vout_i < ptx.outputs.len() {
-                                    spks.push(ptx.outputs[vout_i].script_pubkey.clone())
+                        for cand in idx.find_tx_candidates(inp.prevout.txid) {
+                            let ch = cand.height.to_u64()
+                            if ch >= active_hashes.len { continue }
+                            let prow_opt: Option<Vec<u8>> = try {
+                                arch.get_raw_block(active_hashes[ch])?
+                            } catch {
+                                _ => .None,
+                            }
+                            if prow_opt is .Some(pblk_raw) {
+                                if (try btc.wire.Block.decode_exact(pblk_raw.view_of())) is .Ok(pblk) {
+                                    let pti = cand.tx_pos.to_u64()
+                                    if pti < pblk.txs.len() && pblk.txs[pti].txid() == inp.prevout.txid {
+                                        if vout_i < pblk.txs[pti].outputs.len() {
+                                            spks.push(pblk.txs[pti].outputs[vout_i].script_pubkey.clone())
+                                        }
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -1075,7 +991,7 @@ pub fn ShIndex.catch_up_from_archive(
             spent_per_tx.push(move spks)
         }
 
-        let _ = idx.index_block(blk, raw_blk.view_of(), h.to_u32(), loc, spent_per_tx.view_of())?
+        let _ = idx.index_block(blk, h.to_u32(), spent_per_tx.view_of())?
         indexed = indexed + 1u64
         h = h + 1u64
     }

@@ -18,16 +18,13 @@ pub enum ElectrumDiskJobKind {
 }
 
 /// Disk-bound Electrum query (`transaction.get` / `transaction.get_merkle`) offloaded
-/// to background worker threads so HDD `blocks/` reads never stall live tip/Stratum latency.
+/// to background worker threads so HDD/Zstd `blocks/` reads never stall live tip/Stratum latency.
 pub struct ElectrumDiskJob {
     pub client_id: u64,
     pub id_json: str,
     pub kind: ElectrumDiskJobKind,
     pub txid: [u8; 32],
-    pub merkle_height: u32,
-    pub merkle_tx_pos: u16,
-    pub merkle_block_hash: [u8; 32],
-    pub shindex: btc.bloodbank.ShIndex,
+    pub candidates: Vec<([u8; 32], u32, u16)>, // (block_hash, height, tx_pos)
     pub archive: btc.bloodbank.BlockArchive,
 }
 
@@ -36,54 +33,75 @@ pub struct ElectrumDiskResult {
     pub response_line: str,
 }
 
+/// Resolves a single `(height, tx_pos)` candidate via `HeaderChain.ancestor_idx` in O(1) memory.
+priv fn block_hash_at_height(header_chain: btc.bloodline.HeaderChain, height: u32) -> Option<[u8; 32]> {
+    let tip_h = header_chain.tip_height()
+    if height > tip_h { return .None }
+    let idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - height)
+    .Some(header_chain.nodes[idx].hash)
+}
+
 /// Executes an offloaded Electrum disk query on a background worker thread.
 pub fn run_electrum_disk_job(job: ElectrumDiskJob) -> ElectrumDiskResult needs { std.sys.Fs } {
     match job.kind {
         ElectrumDiskJobKind.GetTx => {
-            let raw_opt: Option<Vec<u8>> = match try job.shindex.get_raw_tx(job.archive, job.txid) {
-                .Ok(v) => v,
-                .Err(_) => .None,
-            }
-            match raw_opt {
-                .Some(raw_tx) => {
-                    let hex_out = bytes_to_hex(raw_tx.view_of())
-                    ElectrumDiskResult {
-                        client_id: job.client_id,
-                        response_line: json_ok(job.id_json, "\"$hex_out\""),
+            for (bh, _, tx_pos) in job.candidates {
+                let raw_blk_opt: Option<Vec<u8>> = try {
+                    job.archive.get_raw_block(bh)?
+                } catch {
+                    _ => .None,
+                }
+                if raw_blk_opt is .Some(raw_blk) {
+                    if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
+                        let ti = tx_pos.to_u64()
+                        if ti < blk.txs.len() && blk.txs[ti].txid() == job.txid {
+                            let raw_tx = std.bytes.Bytes.new()
+                            blk.txs[ti].encode(mut raw_tx)
+                            let hex_out = bytes_to_hex(raw_tx.view_of())
+                            return ElectrumDiskResult {
+                                client_id: job.client_id,
+                                response_line: json_ok(job.id_json, "\"$hex_out\""),
+                            }
+                        }
                     }
-                },
-                .None => ElectrumDiskResult {
-                    client_id: job.client_id,
-                    response_line: json_err(job.id_json, 1i32, "transaction not found"),
-                },
+                }
+            }
+            ElectrumDiskResult {
+                client_id: job.client_id,
+                response_line: json_err(job.id_json, 1i32, "transaction not found"),
             }
         },
         ElectrumDiskJobKind.GetMerkle => {
-            let raw_blk_opt: Option<Vec<u8>> = try {
-                job.archive.get_raw_block(job.merkle_block_hash)?
-            } catch {
-                _ => .None,
-            }
-            if raw_blk_opt is .Some(raw_blk) {
-                if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
-                    let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
-                    for t in blk.txs { txids.push(t.txid()) }
-                    let branch = compute_tx_merkle_branch(txids.view_of(), job.merkle_tx_pos.to_u64())
-                    let marr = std.bytes.Bytes.new()
-                    marr.push_byte(0x5bu8)
-                    for i in 0u64..branch.len() {
-                        if i > 0u64 { marr.push_byte(0x2cu8) }
-                        let item = "\"${branch[i]}\""
-                        marr.push_bytes(std.bytes.of_str(item).view_of())
-                    }
-                    marr.push_byte(0x5du8)
-                    let marr_s = match try std.text.from_utf8(marr.into_vec()) {
-                        .Ok(s) => s,
-                        .Err(_) => "[]",
-                    }
-                    return ElectrumDiskResult {
-                        client_id: job.client_id,
-                        response_line: json_ok(job.id_json, "{\"block_height\":${job.merkle_height},\"merkle\":$marr_s,\"pos\":${job.merkle_tx_pos}}"),
+            for (bh, height, tx_pos) in job.candidates {
+                let raw_blk_opt: Option<Vec<u8>> = try {
+                    job.archive.get_raw_block(bh)?
+                } catch {
+                    _ => .None,
+                }
+                if raw_blk_opt is .Some(raw_blk) {
+                    if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
+                        let ti = tx_pos.to_u64()
+                        if ti < blk.txs.len() && blk.txs[ti].txid() == job.txid {
+                            let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
+                            for t in blk.txs { txids.push(t.txid()) }
+                            let branch = compute_tx_merkle_branch(txids.view_of(), ti)
+                            let marr = std.bytes.Bytes.new()
+                            marr.push_byte(0x5bu8)
+                            for i in 0u64..branch.len() {
+                                if i > 0u64 { marr.push_byte(0x2cu8) }
+                                let item = "\"${branch[i]}\""
+                                marr.push_bytes(std.bytes.of_str(item).view_of())
+                            }
+                            marr.push_byte(0x5du8)
+                            let marr_s = match try std.text.from_utf8(marr.into_vec()) {
+                                .Ok(s) => s,
+                                .Err(_) => "[]",
+                            }
+                            return ElectrumDiskResult {
+                                client_id: job.client_id,
+                                response_line: json_ok(job.id_json, "{\"block_height\":$height,\"merkle\":$marr_s,\"pos\":$tx_pos}"),
+                            }
+                        }
                     }
                 }
             }
@@ -343,6 +361,7 @@ priv fn json_err(id_json: str, code: i32, msg: str) -> str {
 priv fn collect_scripthash_history(
     sh: [u8; 32],
     shindex: btc.bloodbank.ShIndex,
+    header_chain: btc.bloodline.HeaderChain,
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     mempool: btc.newblood.Mempool,
     chainstate: btc.pulse.ChainState,
@@ -350,20 +369,37 @@ priv fn collect_scripthash_history(
     let hist = Vec.new<(str, i64)>()
     let seen = Map.new<uint.U256, bool>()
 
-    // 1. Confirmed transactions from ShIndex (16B TxLoc -> direct pread of raw tx for full txid).
+    // 1. Confirmed transactions from ShIndex (grouped by block height so each block is
+    //    decompressed at most once even if an address has multiple txs in the same block).
     if archive_opt is .Some(arch) {
-        for loc in shindex.get_scripthash_txs(sh) {
-            let raw_opt: Option<Vec<u8>> = match try btc.bloodbank.read_raw_tx_at_loc(arch, loc) {
-                .Ok(v) => v,
-                .Err(_) => .None,
+        let positions = shindex.get_scripthash_tx_positions(sh)
+        let cur_h = 0u32
+        let cur_blk_opt: Option<btc.wire.Block> = .None
+        for tp in positions {
+            if (cur_blk_opt is .None) || tp.height != cur_h {
+                cur_h = tp.height
+                cur_blk_opt = match block_hash_at_height(header_chain, tp.height) {
+                    .Some(bh) => {
+                        let raw_opt: Option<Vec<u8>> = try { arch.get_raw_block(bh)? } catch { _ => .None }
+                        match raw_opt {
+                            .Some(rb) => match try btc.wire.Block.decode_exact(rb.view_of()) {
+                                .Ok(b) => .Some(b),
+                                .Err(_) => .None,
+                            },
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
             }
-            if raw_opt is .Some(raw_tx) {
-                if (try btc.wire.Tx.decode_exact(raw_tx.view_of())) is .Ok(tx) {
-                    let txid = tx.txid()
+            if cur_blk_opt is .Some(blk) {
+                let ti = tp.tx_pos.to_u64()
+                if ti < blk.txs.len() {
+                    let txid = blk.txs[ti].txid()
                     let tk = uint.U256.from_le_bytes(txid)
                     if seen.get_view(tk) is .None {
                         let _ = seen.insert(tk, true)
-                        hist.push((btc.wire.hash_to_display_hex(txid), loc.height.to_i64()))
+                        hist.push((btc.wire.hash_to_display_hex(txid), tp.height.to_i64()))
                     }
                 }
             }
@@ -427,6 +463,7 @@ priv fn compute_scripthash_status_json(hist: [(str, i64)]) -> str {
 priv fn collect_scripthash_unspent(
     sh: [u8; 32],
     shindex: btc.bloodbank.ShIndex,
+    header_chain: btc.bloodline.HeaderChain,
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     chainstate: btc.pulse.ChainState,
     mempool: btc.newblood.Mempool,
@@ -435,13 +472,30 @@ priv fn collect_scripthash_unspent(
 
     // 1. Confirmed UTXOs: inspect outputs of confirmed txs touching `sh` and probe `chainstate.utxo.get`.
     if archive_opt is .Some(arch) {
-        for loc in shindex.get_scripthash_txs(sh) {
-            let raw_opt: Option<Vec<u8>> = match try btc.bloodbank.read_raw_tx_at_loc(arch, loc) {
-                .Ok(v) => v,
-                .Err(_) => .None,
+        let positions = shindex.get_scripthash_tx_positions(sh)
+        let cur_h = 0u32
+        let cur_blk_opt: Option<btc.wire.Block> = .None
+        for tp in positions {
+            if (cur_blk_opt is .None) || tp.height != cur_h {
+                cur_h = tp.height
+                cur_blk_opt = match block_hash_at_height(header_chain, tp.height) {
+                    .Some(bh) => {
+                        let raw_opt: Option<Vec<u8>> = try { arch.get_raw_block(bh)? } catch { _ => .None }
+                        match raw_opt {
+                            .Some(rb) => match try btc.wire.Block.decode_exact(rb.view_of()) {
+                                .Ok(b) => .Some(b),
+                                .Err(_) => .None,
+                            },
+                            .None => .None,
+                        }
+                    },
+                    .None => .None,
+                }
             }
-            if raw_opt is .Some(raw_tx) {
-                if (try btc.wire.Tx.decode_exact(raw_tx.view_of())) is .Ok(tx) {
+            if cur_blk_opt is .Some(blk) {
+                let ti = tp.tx_pos.to_u64()
+                if ti < blk.txs.len() {
+                    let tx = blk.txs[ti]
                     let txid = tx.txid()
                     let tx_hex = btc.wire.hash_to_display_hex(txid)
                     for vi in 0u64..tx.outputs.len() {
@@ -450,14 +504,13 @@ priv fn collect_scripthash_unspent(
                         if btc.bloodbank.electrum_scripthash(outp.script_pubkey.view_of()) != sh { continue }
                         let op = btc.wire.OutPoint { txid, vout: vi.to_u32() }
                         let op_key = btc.bloodbank.OutPointKey.from_outpoint(op)
-                        // Skip if spent in mempool.
                         if mempool.spent_outpoints.get_view(op_key) is .Some(_) { continue }
                         let still_live = match try chainstate.utxo.get(op) {
                             .Ok(.Some(_)) => true,
                             _ => false,
                         }
                         if still_live {
-                            out.push((tx_hex.clone(), vi.to_u32(), loc.height.to_i64(), outp.value))
+                            out.push((tx_hex.clone(), vi.to_u32(), tp.height.to_i64(), outp.value))
                         }
                     }
                 }
@@ -679,7 +732,7 @@ priv fn handle_electrum_line(
             }
         }
         let hist = match shindex_opt {
-            .Some(si) => collect_scripthash_history(sh, si, archive_opt, mempool, chainstate),
+            .Some(si) => collect_scripthash_history(sh, si, header_chain, archive_opt, mempool, chainstate),
             .None => Vec.new<(str, i64)>(),
         }
         if method == "blockchain.scripthash.subscribe" {
@@ -726,7 +779,7 @@ priv fn handle_electrum_line(
             }
         }
         let utxos = match shindex_opt {
-            .Some(si) => collect_scripthash_unspent(sh, si, archive_opt, chainstate, mempool),
+            .Some(si) => collect_scripthash_unspent(sh, si, header_chain, archive_opt, chainstate, mempool),
             .None => Vec.new<(str, u32, i64, i64)>(),
         }
         if method == "blockchain.scripthash.get_balance" {
@@ -776,27 +829,27 @@ priv fn handle_electrum_line(
         }
         if shindex_opt is .Some(si) {
             if archive_opt is .Some(arch) {
-                if async_disk_io {
-                    disk_jobs.push(ElectrumDiskJob {
+                let cands = Vec.new<([u8; 32], u32, u16)>()
+                for tp in si.find_tx_candidates(txid) {
+                    if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
+                        cands.push((bh, tp.height, tp.tx_pos))
+                    }
+                }
+                if !cands.is_empty() {
+                    let job = ElectrumDiskJob {
                         client_id: client.id,
                         id_json,
                         kind: ElectrumDiskJobKind.GetTx,
                         txid,
-                        merkle_height: 0u32,
-                        merkle_tx_pos: 0u16,
-                        merkle_block_hash: [0u8; 32],
-                        shindex: si.clone(),
+                        candidates: move cands,
                         archive: arch.clone(),
-                    })
-                    return .None
-                }
-                let raw_opt: Option<Vec<u8>> = match try si.get_raw_tx(arch, txid) {
-                    .Ok(v) => v,
-                    .Err(_) => .None,
-                }
-                if raw_opt is .Some(raw_tx) {
-                    let hex_out = bytes_to_hex(raw_tx.view_of())
-                    client.queue_line(json_ok(id_json, "\"$hex_out\""))
+                    }
+                    if async_disk_io {
+                        disk_jobs.push(move job)
+                    } else {
+                        let res = run_electrum_disk_job(job)
+                        client.queue_line(res.response_line)
+                    }
                     return .None
                 }
             }
@@ -818,56 +871,28 @@ priv fn handle_electrum_line(
         }
         if shindex_opt is .Some(si) {
             if archive_opt is .Some(arch) {
-                let loc_opt: Option<btc.bloodbank.TxLoc> = match try si.get_tx_loc(arch, txid) {
-                    .Ok(v) => v,
-                    .Err(_) => .None,
-                }
-                if loc_opt is .Some(loc) {
-                    let tip_h = header_chain.tip_height()
-                    if loc.height <= tip_h {
-                        let anc_idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - loc.height)
-                        let bh = header_chain.nodes[anc_idx].hash
-                        if async_disk_io {
-                            disk_jobs.push(ElectrumDiskJob {
-                                client_id: client.id,
-                                id_json,
-                                kind: ElectrumDiskJobKind.GetMerkle,
-                                txid,
-                                merkle_height: loc.height,
-                                merkle_tx_pos: loc.tx_pos,
-                                merkle_block_hash: bh,
-                                shindex: si.clone(),
-                                archive: arch.clone(),
-                            })
-                            return .None
-                        }
-                        let raw_blk_opt: Option<Vec<u8>> = try {
-                            arch.get_raw_block(bh)?
-                        } catch {
-                            _ => .None,
-                        }
-                        if raw_blk_opt is .Some(raw_blk) {
-                            if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
-                                let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
-                                for t in blk.txs { txids.push(t.txid()) }
-                                let branch = compute_tx_merkle_branch(txids.view_of(), loc.tx_pos.to_u64())
-                                let marr = std.bytes.Bytes.new()
-                                marr.push_byte(0x5bu8)
-                                for i in 0u64..branch.len() {
-                                    if i > 0u64 { marr.push_byte(0x2cu8) }
-                                    let item = "\"${branch[i]}\""
-                                    marr.push_bytes(std.bytes.of_str(item).view_of())
-                                }
-                                marr.push_byte(0x5du8)
-                                let marr_s = match try std.text.from_utf8(marr.into_vec()) {
-                                    .Ok(s) => s,
-                                    .Err(_) => "[]",
-                                }
-                                client.queue_line(json_ok(id_json, "{\"block_height\":${loc.height},\"merkle\":$marr_s,\"pos\":${loc.tx_pos}}"))
-                                return .None
-                            }
-                        }
+                let cands = Vec.new<([u8; 32], u32, u16)>()
+                for tp in si.find_tx_candidates(txid) {
+                    if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
+                        cands.push((bh, tp.height, tp.tx_pos))
                     }
+                }
+                if !cands.is_empty() {
+                    let job = ElectrumDiskJob {
+                        client_id: client.id,
+                        id_json,
+                        kind: ElectrumDiskJobKind.GetMerkle,
+                        txid,
+                        candidates: move cands,
+                        archive: arch.clone(),
+                    }
+                    if async_disk_io {
+                        disk_jobs.push(move job)
+                    } else {
+                        let res = run_electrum_disk_job(job)
+                        client.queue_line(res.response_line)
+                    }
+                    return .None
                 }
             }
         }
@@ -942,7 +967,7 @@ pub fn ElectrumServer.notify_tip_and_scripthashes(
                         if srv.lookup_limit > 0u64 && si.get_scripthash_tx_count(sh) > srv.lookup_limit {
                             continue
                         }
-                        let hist = collect_scripthash_history(sh, si, archive_opt, mempool, chainstate)
+                        let hist = collect_scripthash_history(sh, si, header_chain, archive_opt, mempool, chainstate)
                         let new_st = compute_scripthash_status_json(hist.view_of())
                         if new_st != last_st {
                             let _ = srv.clients[ci].scripthash_subs.insert(sh_key, (sh_hex.clone(), sub_sh, new_st.clone()))

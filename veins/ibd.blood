@@ -16,6 +16,7 @@ pub struct IbdConfig {
     pub headers_path: str,
     pub peers_path: str = "",
     pub archive_dir: str = "",
+    pub archive_zstd: bool = false,
     pub shindex_dir: str = "",
     pub max_reconnects: u64,
 }
@@ -201,7 +202,7 @@ pub fn ibd_sync_on_fd(
     let total_txs = 0u64
     let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
         try {
-            .Some(btc.bloodbank.BlockArchive.open(cfg.archive_dir, magic, 0u64)?)
+            .Some(btc.bloodbank.BlockArchive.open_with_zstd(cfg.archive_dir, magic, 0u64, cfg.archive_zstd)?)
         } catch {
             btc.bloodbank.ArchiveError.CorruptIndex => .None,
             btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
@@ -393,6 +394,7 @@ pub fn ibd_sync_from_addr(
             headers_path: cfg.headers_path.clone(),
             peers_path: cfg.peers_path.clone(),
             archive_dir: cfg.archive_dir.clone(),
+            archive_zstd: cfg.archive_zstd,
             shindex_dir: cfg.shindex_dir.clone(),
             max_reconnects: cfg.max_reconnects,
         }

@@ -112,16 +112,11 @@ pub fn archive_and_index_block(
     raw: [u8],
     height: u32,
 ) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let loc_opt = archive_put_if_some(mut archive_opt, bh, raw)?
+    let _ = archive_put_if_some(mut archive_opt, bh, raw)?
     let touched = Vec.new<[u8; 32]>()
     if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-        let blk_loc = loc_opt ?? btc.bloodbank.BlockLoc {
-            file_num: 0xffffu32,
-            data_offset: 0u64,
-            data_len: 0u32,
-        }
         let spent = extract_spent_scripts_from_undo(chainstate, block, bh)
-        let res = try si.index_block(block, raw, height, blk_loc, spent.view_of())
+        let res = try si.index_block(block, height, spent.view_of())
         shindex_opt = .Some(move si)
         match res {
             .Ok(t) => return t,

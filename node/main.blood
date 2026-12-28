@@ -302,7 +302,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
             let enable_electrum = electrum_tcp_env.len > 0u64
-            let enable_archive = enable_electrum || match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
+            let enable_archive_zstd = match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
+            let enable_archive = enable_electrum || enable_archive_zstd || match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
@@ -326,6 +330,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 headers_path: headers_path.clone(),
                 peers_path: peers_path.clone(),
                 archive_dir: archive_dir.clone(),
+                archive_zstd: enable_archive_zstd,
                 shindex_dir: shindex_dir.clone(),
                 max_reconnects,
             }
@@ -612,7 +617,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum)...\n")?
                             let live_arch: Option<btc.bloodbank.BlockArchive> = if enable_archive {
                                 try {
-                                    .Some(btc.bloodbank.BlockArchive.open(archive_dir, params.magic, 0u64)?)
+                                    .Some(btc.bloodbank.BlockArchive.open_with_zstd(archive_dir, params.magic, 0u64, enable_archive_zstd)?)
                                 } catch {
                                     std.sys.IoError { .. } => .None,
                                     btc.bloodbank.ArchiveError.CorruptIndex => .None,
