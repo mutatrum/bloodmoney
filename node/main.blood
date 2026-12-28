@@ -615,6 +615,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } else {
                                 .None
                             }
+                            if live_arch is .Some(arch_ref) {
+                                if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                                    let active_h = header_chain.active_path_hashes()
+                                    let t_sh0 = std.sys.Clock.now()
+                                    let cu_res = try si.catch_up_from_archive(arch_ref, active_h.view_of(), cs.tip_height)
+                                    let cu_tip = si.tip_height
+                                    let cu_txs = si.tx_locs.len()
+                                    shindex_opt = .Some(move si)
+                                    match cu_res {
+                                        .Ok(n_idx) => {
+                                            if n_idx > 0u64 {
+                                                let cu_ms = (std.sys.Clock.now() - t_sh0) / 1_000_000u64
+                                                std.sys.Stdio.write_out("ShIndex caught up $n_idx archived block(s) to height=$cu_tip ($cu_txs txs) in ${cu_ms}ms.\n")?
+                                            }
+                                        },
+                                        .Err(e) => fail e,
+                                    }
+                                }
+                            }
                             let live_now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                             let live_cfg = btc.veins.LiveConfig {
                                 halving_interval: halving,

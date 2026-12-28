@@ -433,3 +433,88 @@ pub fn ShIndex.get_scripthash_txs(idx: ShIndex, sh: [u8; 32]) -> Vec<TxLoc> {
     }
     out
 }
+
+/// Catches `ShIndex` up to `max_height` by scanning archived blocks in `arch` along `active_hashes`.
+/// Resolves spent input `scriptPubKey`s via `get_raw_tx` (plus intra-block outputs) so full
+/// receiving and spending history is indexed after IBD or when enabling Electrum on an existing archive.
+pub fn ShIndex.catch_up_from_archive(
+    mut idx: ShIndex,
+    arch: BlockArchive,
+    active_hashes: [[u8; 32]],
+    max_height: u32,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start_h = if idx.has_blocks { idx.tip_height.to_u64() + 1u64 } else { 1u64 }
+    let end_h = max_height.to_u64()
+    if active_hashes.len == 0u64 { return 0u64 }
+    let max_avail = active_hashes.len - 1u64
+    let limit_h = if end_h < max_avail { end_h } else { max_avail }
+    if start_h > limit_h { return 0u64 }
+
+    let indexed = 0u64
+    let h = start_h
+    while h <= limit_h {
+        let bh = active_hashes[h]
+        let .Some(loc_v) = arch.index.get_view(uint.U256.from_le_bytes(bh)) else {
+            h = h + 1u64
+            continue
+        }
+        let loc = loc_v.to_owned()
+        let raw_opt: Option<Vec<u8>> = try {
+            arch.get_raw_block(bh)?
+        } catch {
+            _ => .None,
+        }
+        let .Some(raw_blk) = raw_opt else {
+            h = h + 1u64
+            continue
+        }
+        let blk = match try btc.wire.Block.decode_exact(raw_blk.view_of()) {
+            .Ok(b) => b,
+            .Err(_) => {
+                h = h + 1u64
+                continue
+            },
+        }
+
+        // Build intra-block txid -> index map so intra-block spends resolve too.
+        let blk_tx_idx = Map.new<uint.U256, u64>()
+        for ti in 0u64..blk.txs.len() {
+            let _ = blk_tx_idx.insert(uint.U256.from_le_bytes(blk.txs[ti].txid()), ti)
+        }
+
+        let spent_per_tx = Vec.with_capacity<Vec<Vec<u8>>>(blk.txs.len())
+        for ti in 0u64..blk.txs.len() {
+            let spks = Vec.new<Vec<u8>>()
+            if ti > 0u64 {
+                for inp in blk.txs[ti].inputs {
+                    let prev_key = uint.U256.from_le_bytes(inp.prevout.txid)
+                    let vout_i = inp.prevout.vout.to_u64()
+                    if blk_tx_idx.get_view(prev_key) is .Some(pti_v) {
+                        let pti = pti_v.to_owned()
+                        if vout_i < blk.txs[pti].outputs.len() {
+                            spks.push(blk.txs[pti].outputs[vout_i].script_pubkey.clone())
+                        }
+                    } else {
+                        let praw_opt: Option<Vec<u8>> = match try idx.get_raw_tx(arch, inp.prevout.txid) {
+                            .Ok(v) => v,
+                            .Err(_) => .None,
+                        }
+                        if praw_opt is .Some(praw) {
+                            if (try btc.wire.Tx.decode_exact(praw.view_of())) is .Ok(ptx) {
+                                if vout_i < ptx.outputs.len() {
+                                    spks.push(ptx.outputs[vout_i].script_pubkey.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            spent_per_tx.push(move spks)
+        }
+
+        let _ = idx.index_block(blk, raw_blk.view_of(), h.to_u32(), loc, spent_per_tx.view_of())?
+        indexed = indexed + 1u64
+        h = h + 1u64
+    }
+    indexed
+}
