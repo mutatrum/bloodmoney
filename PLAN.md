@@ -84,7 +84,7 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - **Gate:** Verified byte-for-byte against all 9 official `bip-stratum-local` test vectors plus deterministic `SimNet` end-to-end Stratum Local handshake/template/submit tests (`59/59` workspace tests passing). (Passing)
 
 ### Phase 4: Optional Extras
+- Electrum JSON-RPC server (`:50001`, newline-delimited TCP for Sparrow/Electrum/BlueWallet) + optional scripthash index (`shindex`) and `txindex` (`txid -> block + offset`) over `BLOODMONEY_ARCHIVE=1`.
 - Inbound P2P listener (`BLOODMONEY_LISTEN`) + `addr`/`addrv2` peer gossip.
-- Optional `txindex` (`txid -> block + offset`) for `getrawtransaction`.
 - Fee estimator (confirmed block fee-rate buckets).
 - BIP324 v2 encrypted transport (opportunistic wire privacy).
