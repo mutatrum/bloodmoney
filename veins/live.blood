@@ -600,6 +600,13 @@ pub fn follow_tip_on_fds_full(
                                 shindex_opt,
                                 touched.view_of(),
                             )
+                            let bh_hex = btc.wire.hash_to_display_hex(bh)
+                            let _ = try {
+                                std.sys.Stdio.write_out("[live] tip height=$h_u32 hash=$bh_hex txs=${entry.block.txs.len()} mempool=${mempool.len()} peers=$alive_count\n")?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
                             blocks_connected = blocks_connected + 1u64
                             tip_updates = tip_updates + 1u64
                             h = h + 1u64
@@ -673,6 +680,13 @@ pub fn follow_tip_on_fds_full(
                             shindex_opt,
                             all_touched.view_of(),
                         )
+                        let tip_hex = btc.wire.hash_to_display_hex(chainstate.tip_hash)
+                        let _ = try {
+                            std.sys.Stdio.write_out("[live] REORG fork=$fork_h -> tip=${chainstate.tip_height} hash=$tip_hex connected=${branch.len()} mempool=${mempool.len()} peers=$alive_count\n")?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
                         blocks_connected = blocks_connected + branch.len()
                         reorgs = reorgs + 1u64
                         tip_updates = tip_updates + 1u64
