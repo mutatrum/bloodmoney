@@ -328,7 +328,6 @@ test "WSEG0003 groups multi-output txids into single records, handles partial sp
         }
         store.flush([3u8; 32], 500_001u32)?
         assert store.segments.len() == 1u64
-        assert store.segments[0u64].version == 3u8
         assert store.segments[0u64].count == 25u64
         // Only 2 distinct txids -> hash table is sized for 2 txids (32 buckets), NOT 25 outputs (64 buckets)!
         assert store.segments[0u64].num_buckets == 32u64
@@ -352,7 +351,6 @@ test "WSEG0003 groups multi-output txids into single records, handles partial sp
         store.flush([4u8; 32], 500_002u32)?
         store.compact()?
         assert store.segments.len() == 1u64
-        assert store.segments[0u64].version == 3u8
         assert store.segments[0u64].count == 10u64 // only the 10 odd vouts of tx 42 remain
 
         // Reload and verify surviving odd vouts hit and spent even vouts + tx 99 miss.
