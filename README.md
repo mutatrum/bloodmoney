@@ -13,9 +13,9 @@ Full IBD, archival, mempool, and Stratum Local mining node (`59/59` workspace te
 | `wire/` | Pure Bitcoin codecs (`CompactSize`, `Header`, `Tx`, `Block`, `sha256d`, Merkle root + CVE-2012-2459) | Done |
 | `bloodline/` | Consensus parameters (all 6 networks), PoW / retargeting / BIP94, `HeaderChain` + `trim_index()` + atomic `headers.bin` | Done |
 | `bloodtest/` | RIPEMD-160, `libsecp256k1` FFI (ECDSA + lax DER + BIP340 Schnorr + BIP341 Taproot), Script VM (Legacy, P2SH, SegWit v0, Taproot v1 + BIP342 weight budget & `OP_SUCCESSx`, CLTV, CSV, DERSIG), block contextual rules, BIP325 Signet verification, 64-byte tx malleability check | Done |
-| `bloodbank/` | Pruned generational UTXO store: byte-tracked hot RAM map + `WSEG0004` per-txid grouped O(1) partitioned hash-indexed `mmap_ro_fd` cold segments (`base_slot` + Bitcoin Core `CompressAmount` + compressed scripts + exact `written_txs` hash sizing + in-RAM non-base Bloom filters + `ReadMap.advise`) + background streaming compaction with delta replay + `compact_all` + Core-compatible `blocks/` archive | Done |
+| `bloodbank/` | Pruned generational UTXO store: byte-tracked hot RAM map + `WSEG0004` per-txid grouped O(1) partitioned hash-indexed `mmap_ro_fd` cold segments (`base_slot` + Bitcoin Core `CompressAmount` + compressed scripts + exact `written_txs` hash sizing + in-RAM non-base Bloom filters + `ReadMap.advise`) + background streaming compaction with delta replay + `compact_all` + Core-compatible `blocks/` archive + compact `ShIndex` (tx + scripthash index) | Done |
 | `pulse/` | Transactional `ChainState.connect_block`, `disconnect_tip`, `reorg_to_branch`, rolling `BlockUndo` log, 8-core `verify_script_batch`, typed `ChainEvent`s | Done |
-| `veins/` | P2P v1 framing, Linux `epoll` multi-peer IBD, IPv4 DNS seed discovery, `$datadir/peers.txt` good-peer caching, 3s head-of-line hedging, 8-block parallel decode/precheck, cross-block script verification pipeline, dynamic Linux `MemAvailable` pressure throttling, live tip-following + tx relay | Done |
+| `veins/` | P2P v1 framing, Linux `epoll` multi-peer IBD, IPv4 DNS seed discovery, `$datadir/peers.txt` good-peer caching, 3s head-of-line hedging, 8-block parallel decode/precheck, cross-block script verification pipeline, dynamic Linux `MemAvailable` pressure throttling, live tip-following + tx relay + built-in Electrum 1.4 JSON-RPC TCP server | Done |
 | `newblood/` | In-RAM mempool (CPFP ancestor/descendant fee-rates, BIP125 RBF, bounded-RAM eviction, atomic `mempool.dat` persistence) | Done |
 | `stone/` | Block template builder (CPFP ancestor-package packing, BIP34, BIP113, BIP141 witness commitment) + native Stratum Local (`bip-stratum-local`, Cap'n Proto + High-Bit `PrefixSlicer`) server over TCP (`stratum-local://`) and Unix IPC (`stratum-local+unix://`) | Done |
 | `node/` | CLI entry point (`btc.node.main`) with unified `BLOODMONEY_MEM_MB` budget, `cores - 2` worker capping, graceful `SIGINT`/`SIGTERM` flush, automatic tip compaction, and offline `BLOODMONEY_COMPACT=1` | Done |
@@ -66,6 +66,8 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_STRATUM_TCP` | unset | Bind Stratum Local Direct Framed TCP listener (e.g. `127.0.0.1:3332`) in follow mode |
 | `BLOODMONEY_STRATUM_UNIX` | unset | Bind Stratum Local Unix domain socket IPC path (e.g. `/tmp/bloodmoney-stratum.sock`) in follow mode |
 | `BLOODMONEY_STRATUM_PAYOUT` | unset | Hex-encoded coinbase payout `scriptPubKey` for Stratum Local templates |
+| `BLOODMONEY_ELECTRUM_TCP` | unset | Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. `0.0.0.0:50001`) in follow mode; auto-enables `BLOODMONEY_ARCHIVE=1` and `$datadir/shindex` |
+| `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` | `5000` | Max confirmed txs per scripthash query (`0` = unlimited), protecting HDD reads and live latency on high-reuse addresses |
 | `BLOODMONEY_ASSUMEVALID` | `0` | Set `1` to skip script verification (`verify_scripts=false`) |
 | `BLOODMONEY_HEADERS_ONLY` | `0` | Set `1` to sync headers only |
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |

@@ -44,14 +44,105 @@ priv fn archive_put_if_some(
     mut archive_opt: Option<btc.bloodbank.BlockArchive>,
     bh: [u8; 32],
     raw: [u8],
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> Option<btc.bloodbank.BlockLoc> needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
         let res = try arch.put_raw_block(bh, raw)
         archive_opt = .Some(move arch)
         match res {
-            .Ok(_) => {},
+            .Ok(loc) => return .Some(loc),
             .Err(e) => fail e,
         }
+    }
+    .None
+}
+
+/// Extracts per-transaction spent `scriptPubKey`s from the most recent `BlockUndo` entry
+/// in `chainstate.undo_log` matching `block_hash`, in exact transaction / input order.
+priv fn extract_spent_scripts_from_undo(
+    chainstate: btc.pulse.ChainState,
+    block: btc.wire.Block,
+    block_hash: [u8; 32],
+) -> Vec<Vec<Vec<u8>>> {
+    let per_tx = Vec.with_capacity<Vec<Vec<u8>>>(block.txs.len())
+    for _ in 0u64..block.txs.len() {
+        per_tx.push(Vec.new<Vec<u8>>())
+    }
+    let undo_idx: Option<u64> = .None
+    let ui = chainstate.undo_log.len()
+    while ui > 0u64 {
+        ui = ui - 1u64
+        if chainstate.undo_log[ui].block_hash == block_hash {
+            undo_idx = .Some(ui)
+            break
+        }
+    }
+    let .Some(uidx) = undo_idx else { return per_tx }
+    let ops = chainstate.undo_log[uidx].ops
+    let op_cursor = 0u64
+    for ti in 1u64..block.txs.len() {
+        let tx = block.txs[ti]
+        for inp in tx.inputs {
+            while op_cursor < ops.len() {
+                match ops[op_cursor] {
+                    btc.pulse.UndoOp.Spent { op, entry, .. } => {
+                        op_cursor = op_cursor + 1u64
+                        if op == inp.prevout {
+                            per_tx[ti].push(entry.script_pubkey.to_vec())
+                            break
+                        }
+                    },
+                    btc.pulse.UndoOp.Created { .. } => {
+                        op_cursor = op_cursor + 1u64
+                    },
+                }
+            }
+        }
+    }
+    per_tx
+}
+
+/// Archives a raw block (if `archive_opt` is enabled) and indexes its transactions and
+/// scripthashes into `shindex_opt` (if enabled). Returns the list of touched scripthashes.
+priv fn archive_and_index_block(
+    mut archive_opt: Option<btc.bloodbank.BlockArchive>,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+    chainstate: btc.pulse.ChainState,
+    block: btc.wire.Block,
+    bh: [u8; 32],
+    raw: [u8],
+    height: u32,
+) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let loc_opt = archive_put_if_some(mut archive_opt, bh, raw)?
+    let touched = Vec.new<[u8; 32]>()
+    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+        let blk_loc = loc_opt ?? btc.bloodbank.BlockLoc {
+            file_num: 0xffffu32,
+            data_offset: 0u64,
+            data_len: 0u32,
+        }
+        let spent = extract_spent_scripts_from_undo(chainstate, block, bh)
+        let res = try si.index_block(block, raw, height, blk_loc, spent.view_of())
+        shindex_opt = .Some(move si)
+        match res {
+            .Ok(t) => return t,
+            .Err(e) => fail e,
+        }
+    }
+    touched
+}
+
+priv fn notify_electrum_if_some(
+    mut electrum_opt: Option<ElectrumServer>,
+    header_chain: btc.bloodline.HeaderChain,
+    chainstate: btc.pulse.ChainState,
+    mempool: btc.newblood.Mempool,
+    shindex_opt: Option<btc.bloodbank.ShIndex>,
+    touched: [[u8; 32]],
+) needs { std.sys.Net } {
+    if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
+        esrv.notify_tip_and_scripthashes(header_chain, chainstate, mempool, shindex_opt, touched)
+        let prev = std.mem.replace(mut electrum_opt, .Some(move esrv))
+        if move prev is .Some(ps) { ps.close() }
     }
 }
 
@@ -289,6 +380,43 @@ pub fn follow_tip_on_fds_with_stratum(
     btc.pulse.ConnectError,
     btc.bloodbank.StoreError,
 } {
+    let no_shindex: Option<btc.bloodbank.ShIndex> = .None
+    let no_electrum: Option<ElectrumServer> = .None
+    defer {
+        if move no_electrum is .Some(e) { e.close() }
+    }
+    follow_tip_on_fds_full(
+        move fds,
+        mut header_chain,
+        mut chainstate,
+        mut mempool,
+        mut archive_opt,
+        mut stratum_opt,
+        mut no_shindex,
+        mut no_electrum,
+        cfg,
+    )?
+}
+
+/// Follows the live chain tip over already-connected peer sockets `fds`, optionally serving
+/// native Stratum Local miners, `ShIndex` scripthash indexing, and Electrum 1.4 JSON-RPC.
+pub fn follow_tip_on_fds_full(
+    move fds: Vec<std.os.Fd>,
+    mut header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.pulse.ChainState,
+    mut mempool: btc.newblood.Mempool,
+    mut archive_opt: Option<btc.bloodbank.BlockArchive>,
+    mut stratum_opt: Option<btc.stone.StratumServer>,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+    mut electrum_opt: Option<ElectrumServer>,
+    cfg: LiveConfig,
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
+} {
     let magic = header_chain.params.magic
     let chain_id = header_chain.params.id
     header_chain.ensure_index()
@@ -454,8 +582,24 @@ pub fn follow_tip_on_fds_with_stratum(
                                 cfg.verify_scripts,
                             )?
                             mempool.on_block_connected(entry.block)
-                            archive_put_if_some(mut archive_opt, bh, entry.raw.view_of())?
+                            let touched = archive_and_index_block(
+                                mut archive_opt,
+                                mut shindex_opt,
+                                chainstate,
+                                entry.block,
+                                bh,
+                                entry.raw.view_of(),
+                                h_u32,
+                            )?
                             chainstate.flush()?
+                            notify_electrum_if_some(
+                                mut electrum_opt,
+                                header_chain,
+                                chainstate,
+                                mempool,
+                                shindex_opt,
+                                touched.view_of(),
+                            )
                             blocks_connected = blocks_connected + 1u64
                             tip_updates = tip_updates + 1u64
                             h = h + 1u64
@@ -497,10 +641,38 @@ pub fn follow_tip_on_fds_with_stratum(
                             mempool.on_block_connected(rb)
                         }
                         mempool.evict_invalid_after_reorg(chainstate)
-                        for (bh, raw_b) in raws {
-                            archive_put_if_some(mut archive_opt, bh, raw_b.view_of())?
+                        if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                            let res = try si.disconnect_from_height(fork_h + 1u32)
+                            shindex_opt = .Some(move si)
+                            match res {
+                                .Ok(_) => {},
+                                .Err(e) => fail e,
+                            }
+                        }
+                        let all_touched = Vec.new<[u8; 32]>()
+                        for bi in 0u64..branch.len() {
+                            let (bh, raw_b) = raws[bi]
+                            let bh_u32 = (need_start + bi).to_u32()
+                            let t = archive_and_index_block(
+                                mut archive_opt,
+                                mut shindex_opt,
+                                chainstate,
+                                branch[bi],
+                                bh,
+                                raw_b.view_of(),
+                                bh_u32,
+                            )?
+                            for sh in t { all_touched.push(sh) }
                         }
                         chainstate.flush()?
+                        notify_electrum_if_some(
+                            mut electrum_opt,
+                            header_chain,
+                            chainstate,
+                            mempool,
+                            shindex_opt,
+                            all_touched.view_of(),
+                        )
                         blocks_connected = blocks_connected + branch.len()
                         reorgs = reorgs + 1u64
                         tip_updates = tip_updates + 1u64
@@ -609,12 +781,27 @@ pub fn follow_tip_on_fds_with_stratum(
                 if !hdr_ok {
                     continue
                 }
-                let _ = try {
-                    archive_put_if_some(mut archive_opt, sbh, raw_b.view_of())?
-                    true
+                let mined_touched = try {
+                    archive_and_index_block(
+                        mut archive_opt,
+                        mut shindex_opt,
+                        chainstate,
+                        sb,
+                        sbh,
+                        raw_b.view_of(),
+                        chainstate.tip_height,
+                    )?
                 } catch {
-                    std.sys.IoError { .. } => false,
+                    std.sys.IoError { .. } => Vec.new<[u8; 32]>(),
                 }
+                notify_electrum_if_some(
+                    mut electrum_opt,
+                    header_chain,
+                    chainstate,
+                    mempool,
+                    shindex_opt,
+                    mined_touched.view_of(),
+                )
                 if cfg.headers_path != "" {
                     let _ = try {
                         header_chain.save_to_file(cfg.headers_path)?
@@ -673,6 +860,56 @@ pub fn follow_tip_on_fds_with_stratum(
             if move prev_srv is .Some(ps) { ps.close() }
         }
 
+        // Service native Electrum 1.4 JSON-RPC TCP clients (Sparrow, Electrum, BlueWallet)
+        // and announce any broadcast mempool transactions to all alive P2P peers.
+        let electrum_active = false
+        let esrv_cur = std.mem.replace(mut electrum_opt, .None)
+        if move esrv_cur is .Some(esrv) {
+            electrum_active = true
+            let el_sflags = block_flags_for_height(chain_id, chainstate.tip_height + 1u32).script
+            let el_now = if cfg.now_unix > 0u32 {
+                cfg.now_unix.to_u64()
+            } else {
+                (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+            }
+            let bcast_txids = esrv.poll_once(
+                header_chain,
+                chainstate,
+                mut mempool,
+                archive_opt,
+                shindex_opt,
+                el_sflags,
+                el_now,
+            )
+            for btxid in bcast_txids {
+                txs_accepted = txs_accepted + 1u64
+                for pi in 0u64..peers.len() {
+                    if !peers[pi].alive { continue }
+                    let ann = Vec.with_capacity<InvVector>(1u64)
+                    ann.push(InvVector { kind: MSG_WITNESS_TX, hash: btxid })
+                    if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.Inv(move ann))
+                        || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi]) {
+                        peers[pi].alive = false
+                        if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
+                    }
+                }
+            }
+            if use_poller {
+                let el_tok = std.sys.Token { raw: 0x8000_0000_0000_0001u64 }
+                let el_int = std.sys.Interest.of(.Readable)
+                if esrv.tcp_listener is .Some(tfd) {
+                    let _ = try { std.sys.Poll.register_fd(mut poller, tfd.borrow(), el_tok, el_int)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                for eci in 0u64..esrv.clients.len() {
+                    if !esrv.clients[eci].dead {
+                        let _ = try { std.sys.Poll.register_fd(mut poller, esrv.clients[eci].fd.borrow(), el_tok, el_int)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+            }
+            let prev_esrv = std.mem.replace(mut electrum_opt, .Some(move esrv))
+            if move prev_esrv is .Some(pe) { pe.close() }
+        }
+
         // Drain any pending non-blocking outbound peer frames.
         for pi in 0u64..peers.len() {
             if !peers[pi].alive { continue }
@@ -688,10 +925,10 @@ pub fn follow_tip_on_fds_with_stratum(
             break
         }
 
-        // Poll readable peers (50ms timeout when Stratum Local is active for low share latency).
+        // Poll readable peers (50ms timeout when Stratum Local or Electrum is active).
         let to_poll = Vec.new<u64>()
         if use_poller {
-            let poll_ns = if stratum_active { 50_000_000u64 } else { 250_000_000u64 }
+            let poll_ns = if stratum_active || electrum_active { 50_000_000u64 } else { 250_000_000u64 }
             let _ = try {
                 std.sys.Poll.wait(mut poller, mut poll_events, .Some(poll_ns))?
                 true
@@ -911,6 +1148,45 @@ pub fn follow_tip_multi_addrs(
     btc.pulse.ConnectError,
     btc.bloodbank.StoreError,
 } {
+    let no_shindex: Option<btc.bloodbank.ShIndex> = .None
+    let no_electrum: Option<ElectrumServer> = .None
+    defer {
+        if move no_electrum is .Some(e) { e.close() }
+    }
+    follow_tip_multi_addrs_full(
+        addrs,
+        max_peers,
+        mut header_chain,
+        mut chainstate,
+        mut mempool,
+        mut archive_opt,
+        mut stratum_opt,
+        mut no_shindex,
+        mut no_electrum,
+        cfg,
+    )?
+}
+
+/// Dials up to `max_peers` peers from `addrs` and follows the live chain tip continuously
+/// with optional Stratum Local, `ShIndex`, and Electrum 1.4 JSON-RPC serving.
+pub fn follow_tip_multi_addrs_full(
+    addrs: [std.sys.SocketAddr],
+    max_peers: u64,
+    mut header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.pulse.ChainState,
+    mut mempool: btc.newblood.Mempool,
+    mut archive_opt: Option<btc.bloodbank.BlockArchive>,
+    mut stratum_opt: Option<btc.stone.StratumServer>,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+    mut electrum_opt: Option<ElectrumServer>,
+    cfg: LiveConfig,
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
+} {
     let peer_cap = if max_peers == 0u64 { 4u64 } else { max_peers }
     let dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
     let cursor = 0u64
@@ -945,13 +1221,15 @@ pub fn follow_tip_multi_addrs(
             break
         }
 
-        let st = follow_tip_on_fds_with_stratum(
+        let st = follow_tip_on_fds_full(
             move fds,
             mut header_chain,
             mut chainstate,
             mut mempool,
             mut archive_opt,
             mut stratum_opt,
+            mut shindex_opt,
+            mut electrum_opt,
             cfg.clone(),
         )?
         total_blocks = total_blocks + st.blocks_connected

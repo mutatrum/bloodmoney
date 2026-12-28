@@ -1,0 +1,267 @@
+namespace btc.veins;
+
+priv fn read_json_lines(fd: std.os.Fd) -> Vec<str> needs { std.sys.Net } {
+    let raw = Vec.new<u8>()
+    let scratch = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(fd, mut scratch, 8192u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                for b in scratch.view_of() { raw.push(b) }
+            },
+            .Err(_) => break,
+        }
+    }
+    let lines = Vec.new<str>()
+    let start = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == 0x0au8 {
+            if i > start {
+                let slice = raw.view_of()[start..i].to_vec()
+                if (try std.text.from_utf8(slice)) is .Ok(s) {
+                    lines.push(s)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    lines
+}
+
+priv fn send_json_line(fd: std.os.Fd, line: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str(line).view_of())
+    b.push_byte(0x0au8)
+    std.sys.Net.send(fd, b.view_of())?
+}
+
+test "ShIndex persists, reloads, reads raw tx in O(1), and rewinds cleanly on reorg" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let tx1_id = blk1.txs[0u64].txid()
+    let tx2_id = blk2.txs[0u64].txid()
+    let sh1 = btc.bloodbank.electrum_scripthash(blk1.txs[0u64].outputs[0u64].script_pubkey.view_of())
+
+    provide {
+        std.sys.MemFs,
+    } {
+        let arch = btc.bloodbank.BlockArchive.open("sh_blocks", magic, 0u64)?
+        let b1_raw = std.bytes.Bytes.new()
+        blk1.encode(mut b1_raw)
+        let loc1 = arch.put_raw_block(blk1.header.block_hash(), b1_raw.view_of())?
+        let b2_raw = std.bytes.Bytes.new()
+        blk2.encode(mut b2_raw)
+        let loc2 = arch.put_raw_block(blk2.header.block_hash(), b2_raw.view_of())?
+
+        let si = btc.bloodbank.ShIndex.open("sh_idx")?
+        let empty_spent1 = Vec.new<Vec<Vec<u8>>>()
+        empty_spent1.push(Vec.new<Vec<u8>>())
+        let touched1 = si.index_block(blk1.clone(), b1_raw.view_of(), 1u32, loc1, empty_spent1.view_of())?
+        assert touched1.len() == 1u64
+        assert touched1[0u64] == sh1
+
+        let empty_spent2 = Vec.new<Vec<Vec<u8>>>()
+        empty_spent2.push(Vec.new<Vec<u8>>())
+        let _ = si.index_block(blk2.clone(), b2_raw.view_of(), 2u32, loc2, empty_spent2.view_of())?
+        assert si.tip_height == 2u32
+        assert si.get_scripthash_txs(sh1).len() == 2u64
+
+        // Reload from MemFs and verify O(1) raw tx lookup against blkNNNNN.dat.
+        let si2 = btc.bloodbank.ShIndex.open("sh_idx")?
+        assert si2.tip_height == 2u32
+        let raw1_opt = si2.get_raw_tx(arch, tx1_id)?
+        let .Some(raw1) = raw1_opt else { assert false; return }
+        let dec1 = btc.wire.Tx.decode_exact(raw1.view_of())?
+        assert dec1.txid() == tx1_id
+
+        // Rewind height 2 (simulating a reorg at fork_h = 1) and reload.
+        si2.disconnect_from_height(2u32)?
+        assert si2.tip_height == 1u32
+        assert si2.get_tx_loc(tx1_id) is .Some(_)
+        assert si2.get_tx_loc(tx2_id) is .None
+        assert si2.get_scripthash_txs(sh1).len() == 1u64
+
+        let si3 = btc.bloodbank.ShIndex.open("sh_idx")?
+        assert si3.tip_height == 1u32
+        assert si3.get_tx_loc(tx2_id) is .None
+        assert si3.get_scripthash_txs(sh1).len() == 1u64
+    }
+}
+
+test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, and live notifications" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let cb1_txid = blk1.txs[0u64].txid()
+    let cb1_hex = btc.wire.hash_to_display_hex(cb1_txid)
+    let cb1_spk = blk1.txs[0u64].outputs[0u64].script_pubkey.clone()
+    let cb1_sh = btc.bloodbank.electrum_scripthash(cb1_spk.view_of())
+    let cb1_sh_hex = btc.wire.hash_to_display_hex(cb1_sh)
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let hc = btc.bloodline.HeaderChain.new(params.clone())
+        let _ = hc.add_header(blk1.header.clone(), 0u32)?
+        hc.ensure_index()
+
+        let cs = btc.pulse.ChainState.open("el_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_hash = params.genesis.block_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+        cs.connect_block(blk1.clone(), 1u32, 150u32, block_flags_for_height(btc.bloodline.ChainId.Regtest, 1u32), true)?
+
+        // Seed a spendable non-coinbase UTXO so we can test `blockchain.transaction.broadcast`.
+        let seed_op = btc.wire.OutPoint { txid: [0x77u8; 32], vout: 0u32 }
+        let seed_spk = Vec.new<u8>()
+        seed_spk.push(0x51u8)
+        cs.utxo.put(seed_op, btc.bloodbank.UtxoEntry {
+            value: 60_000i64,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
+        })
+        let spend_tx = make_spend_tx(seed_op, 0x51u8, 55_000i64)
+        let spend_txid = spend_tx.txid()
+        let spend_raw = std.bytes.Bytes.new()
+        spend_tx.encode(mut spend_raw)
+        let spend_hex = bytes_to_hex(spend_raw.view_of())
+
+        let arch = btc.bloodbank.BlockArchive.open("el_blocks", magic, 0u64)?
+        let b1_raw = std.bytes.Bytes.new()
+        blk1.encode(mut b1_raw)
+        let loc1 = arch.put_raw_block(blk1.header.block_hash(), b1_raw.view_of())?
+
+        let si = btc.bloodbank.ShIndex.open("el_shindex")?
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+        empty_spent.push(Vec.new<Vec<u8>>())
+        let _ = si.index_block(blk1.clone(), b1_raw.view_of(), 1u32, loc1, empty_spent.view_of())?
+
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        let arch_opt: Option<btc.bloodbank.BlockArchive> = .Some(move arch)
+        let si_opt: Option<btc.bloodbank.ShIndex> = .Some(move si)
+
+        let srv = ElectrumServer.new()
+        defer srv.close()
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        srv.clients.push_linear(ElectrumClient.new(move server_fd))
+        std.sys.Net.set_nonblocking(client_fd, true)?
+        std.sys.Net.set_nonblocking(srv.clients[0u64].fd, true)?
+
+        // Send a Sparrow-style burst of JSON-RPC 1.4 requests.
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.version\",\"params\":[\"Sparrow\",\"1.4\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server.features\",\"params\":[]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"blockchain.headers.subscribe\",\"params\":[]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"blockchain.block.header\",\"params\":[1]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$cb1_sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"$cb1_sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"blockchain.scripthash.listunspent\",\"params\":[\"$cb1_sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"blockchain.scripthash.get_balance\",\"params\":[\"$cb1_sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"blockchain.transaction.get\",\"params\":[\"$cb1_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"blockchain.transaction.get_merkle\",\"params\":[\"$cb1_hex\",1]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"blockchain.transaction.broadcast\",\"params\":[\"$spend_hex\"]}")?
+
+        let sflags = block_flags_for_height(btc.bloodline.ChainId.Regtest, 2u32).script
+        let bcast = srv.poll_once(hc, cs, mut mp, arch_opt, si_opt, sflags, 1_700_000_000u64)
+        assert bcast.len() == 1u64
+        assert bcast[0u64] == spend_txid
+        assert mp.contains(spend_txid)
+
+        let replies = read_json_lines(client_fd)
+        assert replies.len() == 11u64
+
+        // Verify key fields in responses via std.json.Value.parse.
+        let r1 = std.json.Value.parse(replies[0u64])?
+        assert r1.get_view("error") is .None
+        let r3 = std.json.Value.parse(replies[2u64])?
+        let h3 = match r3.get_view("result") {
+            .Some(res3) => match res3.get_view("height") {
+                .Some(hv) => hv.as_u64() ?? 0u64,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        assert h3 == 1u64
+        let r6 = std.json.Value.parse(replies[5u64])?
+        let (h6_tx, h6_h) = match r6.get_view("result") {
+            .Some(res6) => match res6.at_view(0u64) {
+                .Some(item0) => (
+                    match item0.get_view("tx_hash") { .Some(v) => v.as_str() ?? "", .None => "" },
+                    match item0.get_view("height") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 },
+                ),
+                .None => ("", 0i64),
+            },
+            .None => ("", 0i64),
+        }
+        assert h6_tx == cb1_hex
+        assert h6_h == 1i64
+        let r8 = std.json.Value.parse(replies[7u64])?
+        let (b8_conf, b8_unconf) = match r8.get_view("result") {
+            .Some(res8) => (
+                match res8.get_view("confirmed") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 },
+                match res8.get_view("unconfirmed") { .Some(v) => v.as_i64() ?? -1i64, .None => -1i64 },
+            ),
+            .None => (0i64, -1i64),
+        }
+        assert b8_conf == 5_000_000_000i64
+        assert b8_unconf == 0i64
+        let r10 = std.json.Value.parse(replies[9u64])?
+        let (m10_h, m10_pos) = match r10.get_view("result") {
+            .Some(res10) => (
+                match res10.get_view("block_height") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 },
+                match res10.get_view("pos") { .Some(v) => v.as_u64() ?? 99u64, .None => 99u64 },
+            ),
+            .None => (0u64, 99u64),
+        }
+        assert m10_h == 1u64
+        assert m10_pos == 0u64
+
+        // Now mine & connect block 2 and verify live header + scripthash push notifications!
+        let _ = hc.add_header(blk2.header.clone(), 0u32)?
+        hc.ensure_index()
+        cs.connect_block(blk2.clone(), 2u32, 150u32, block_flags_for_height(btc.bloodline.ChainId.Regtest, 2u32), true)?
+        let b2_raw = std.bytes.Bytes.new()
+        blk2.encode(mut b2_raw)
+        let touched2 = archive_and_index_block(mut arch_opt, mut si_opt, cs, blk2, blk2.header.block_hash(), b2_raw.view_of(), 2u32)?
+        srv.notify_tip_and_scripthashes(hc, cs, mp, si_opt, touched2.view_of())
+
+        let notes = read_json_lines(client_fd)
+        assert notes.len() == 2u64 // 1 header notification + 1 scripthash status notification
+        let n0 = std.json.Value.parse(notes[0u64])?
+        let n0_m = match n0.get_view("method") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert n0_m == "blockchain.headers.subscribe"
+        let n1 = std.json.Value.parse(notes[1u64])?
+        let n1_m = match n1.get_view("method") { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert n1_m == "blockchain.scripthash.subscribe"
+
+        // Verify `lookup_limit` rejects high-reuse scripthashes cleanly with JSON-RPC error -32000.
+        srv.lookup_limit = 1u64 // cb1_sh now has 2 confirmed txs (blk1 + blk2)
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"blockchain.scripthash.listunspent\",\"params\":[\"$cb1_sh_hex\"]}")?
+        let _ = srv.poll_once(hc, cs, mut mp, arch_opt, si_opt, sflags, 1_700_000_000u64)
+        let lim_replies = read_json_lines(client_fd)
+        assert lim_replies.len() == 1u64
+        let r12 = std.json.Value.parse(lim_replies[0u64])?
+        let err12_code = match r12.get_view("error") {
+            .Some(ev) => match ev.get_view("code") { .Some(cv) => cv.as_i64() ?? 0i64, .None => 0i64 },
+            .None => 0i64,
+        }
+        assert err12_code == -32000i64
+    }
+}
