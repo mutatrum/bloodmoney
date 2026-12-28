@@ -136,11 +136,12 @@ priv fn notify_electrum_if_some(
     header_chain: btc.bloodline.HeaderChain,
     chainstate: btc.pulse.ChainState,
     mempool: btc.newblood.Mempool,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
     shindex_opt: Option<btc.bloodbank.ShIndex>,
     touched: [[u8; 32]],
 ) needs { std.sys.Net, std.sys.Fs } {
     if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
-        esrv.notify_tip_and_scripthashes(header_chain, chainstate, mempool, shindex_opt, touched)
+        esrv.notify_tip_and_scripthashes(header_chain, chainstate, mempool, archive_opt, shindex_opt, touched)
         let prev = std.mem.replace(mut electrum_opt, .Some(move esrv))
         if move prev is .Some(ps) { ps.close() }
     }
@@ -605,6 +606,7 @@ pub fn follow_tip_on_fds_full(
                                 header_chain,
                                 chainstate,
                                 mempool,
+                                archive_opt,
                                 shindex_opt,
                                 touched.view_of(),
                             )
@@ -685,6 +687,7 @@ pub fn follow_tip_on_fds_full(
                             header_chain,
                             chainstate,
                             mempool,
+                            archive_opt,
                             shindex_opt,
                             all_touched.view_of(),
                         )
@@ -821,6 +824,7 @@ pub fn follow_tip_on_fds_full(
                     header_chain,
                     chainstate,
                     mempool,
+                    archive_opt,
                     shindex_opt,
                     mined_touched.view_of(),
                 )

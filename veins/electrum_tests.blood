@@ -89,15 +89,15 @@ test "ShIndex persists, reloads, reads raw tx in O(1), and rewinds cleanly on re
         si2.disconnect_from_height(2u32)?
         assert si2.tip_height == 1u32
         assert si2.orphaned_ranges.len() == 1u64
-        assert si2.get_tx_loc(tx1_id) is .Some(_)
-        assert si2.get_tx_loc(tx2_id) is .None
+        assert si2.get_tx_loc(arch, tx1_id)? is .Some(_)
+        assert si2.get_tx_loc(arch, tx2_id)? is .None
         assert si2.get_scripthash_txs(sh1).len() == 1u64
         assert si2.get_scripthash_tx_count(sh1) == 1u64
 
         let si3 = btc.bloodbank.ShIndex.open_with_hot_limit("sh_idx", 1u64)?
         assert si3.tip_height == 1u32
         assert si3.orphaned_ranges.len() == 1u64
-        assert si3.get_tx_loc(tx2_id) is .None
+        assert si3.get_tx_loc(arch, tx2_id)? is .None
         assert si3.get_scripthash_txs(sh1).len() == 1u64
         assert si3.get_scripthash_tx_count(sh1) == 1u64
     }
@@ -250,7 +250,7 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
         let b2_raw = std.bytes.Bytes.new()
         blk2.encode(mut b2_raw)
         let touched2 = archive_and_index_block(mut arch_opt, mut si_opt, cs, blk2, blk2.header.block_hash(), b2_raw.view_of(), 2u32)?
-        srv.notify_tip_and_scripthashes(hc, cs, mp, si_opt, touched2.view_of())
+        srv.notify_tip_and_scripthashes(hc, cs, mp, arch_opt, si_opt, touched2.view_of())
 
         let notes = read_json_lines(client_fd)
         assert notes.len() == 2u64 // 1 header notification + 1 scripthash status notification
