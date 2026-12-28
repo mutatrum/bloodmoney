@@ -13,8 +13,8 @@ MVP complete (`48/48` workspace tests passing on `blood 0.0.25`), live-tested on
 | `wire/` | Pure Bitcoin codecs (`CompactSize`, `Header`, `Tx`, `Block`, `sha256d`, Merkle root + CVE-2012-2459) | Done |
 | `bloodline/` | Consensus parameters (all 6 networks), PoW / retargeting / BIP94, `HeaderChain` + `trim_index()` + atomic `headers.bin` | Done |
 | `bloodtest/` | RIPEMD-160, `libsecp256k1` FFI (ECDSA + lax DER + BIP340 Schnorr + BIP341 Taproot), Script VM (Legacy, P2SH, SegWit v0, Taproot v1, CLTV, CSV, DERSIG), block contextual rules, BIP325 Signet verification, 64-byte tx malleability check | Done |
-| `written/` | Pruned generational UTXO store: byte-tracked hot RAM map + `WSEG0002` O(1) partitioned hash-indexed compressed `mmap_ro_fd` cold segments (read-v1/write-v2) + inline `<=34B` `ScriptBuf` + background streaming compaction with delta replay + atomic `MANIFEST` | Done |
-| `badblood/` | Transactional `ChainState.connect_block`, `disconnect_tip`, `reorg_to_branch`, rolling `BlockUndo` log, 8-core `verify_script_batch`, typed `ChainEvent`s | Done |
+| `bloodbank/` | Pruned generational UTXO store: byte-tracked hot RAM map + `WSEG0002` O(1) partitioned hash-indexed compressed `mmap_ro_fd` cold segments (read-v1/write-v2) + inline `<=34B` `ScriptBuf` + background streaming compaction with delta replay + atomic `MANIFEST` | Done |
+| `pulse/` | Transactional `ChainState.connect_block`, `disconnect_tip`, `reorg_to_branch`, rolling `BlockUndo` log, 8-core `verify_script_batch`, typed `ChainEvent`s | Done |
 | `veins/` | P2P v1 framing, Linux `epoll` multi-peer IBD, IPv4 DNS seed discovery, `$datadir/peers.txt` good-peer caching, 3s head-of-line hedging, 8-block parallel decode/precheck, cross-block script verification pipeline | Done |
 | `node/` | CLI entry point (`btc.node.main`) with unified `BLOODMONEY_MEM_MB` budget and automatic `cores - 2` worker thread capping | Done |
 | `newblood/` | In-RAM mempool (CPFP ancestor/descendant fee-rates, BIP125 RBF, bounded-RAM eviction, atomic `mempool.dat` persistence) | Done |

@@ -1,4 +1,4 @@
-namespace btc.badblood;
+namespace btc.pulse;
 
 priv fn make_coinbase_tx(height: u32, reward: i64, spk_byte: u8) -> btc.wire.Tx {
     let sig = btc.bloodtest.encode_bip34_height(height)

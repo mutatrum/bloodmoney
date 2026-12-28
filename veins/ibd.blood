@@ -80,7 +80,7 @@ pub fn block_flags_for_height(chain_id: btc.bloodline.ChainId, height: u32) -> b
 }
 
 priv fn log_ibd_progress(
-    chainstate: btc.badblood.ChainState,
+    chainstate: btc.pulse.ChainState,
     blocks_connected: u64,
     total_txs: u64,
     start_ns: u64,
@@ -104,14 +104,14 @@ priv fn log_ibd_progress(
 pub fn ibd_sync_on_fd(
     fd: std.os.Fd,
     mut header_chain: btc.bloodline.HeaderChain,
-    mut chainstate: btc.badblood.ChainState,
+    mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
 ) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
-    btc.badblood.ConnectError,
-    btc.written.StoreError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
 } {
     let magic = header_chain.params.magic
     let chain_id = header_chain.params.id
@@ -180,7 +180,7 @@ pub fn ibd_sync_on_fd(
     } else if chainstate.tip_height.to_u64() >= active_path.len()
         || active_path[chainstate.tip_height.to_u64()] != chainstate.tip_hash
     {
-        fail btc.badblood.ConnectError.BadPrevBlock
+        fail btc.pulse.ConnectError.BadPrevBlock
     }
     // Seed historical block timestamps on fresh start or resume so BIP113 and BIP68 MTP work immediately.
     if chainstate.block_times.len() <= chainstate.tip_height.to_u64() {
@@ -296,14 +296,14 @@ pub fn ibd_sync_on_fd(
 pub fn ibd_sync_from_addr(
     addr: std.sys.SocketAddr,
     mut header_chain: btc.bloodline.HeaderChain,
-    mut chainstate: btc.badblood.ChainState,
+    mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
 ) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
-    btc.badblood.ConnectError,
-    btc.written.StoreError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
 } {
     let start_tip = chainstate.tip_height.to_u64()
     let total_headers = 0u64

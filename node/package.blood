@@ -7,8 +7,8 @@ Package {
         Dep { name: "wire" }
         Dep { name: "bloodline", caps: [.Fs] }
         Dep { name: "bloodtest", allow_ffi: true }
-        Dep { name: "written", caps: [.Fs, .Scheduler], allow_ffi: true }
-        Dep { name: "badblood", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "bloodbank", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "pulse", caps: [.Fs, .Scheduler], allow_ffi: true }
         Dep { name: "newblood", caps: [.Fs, .Scheduler], allow_ffi: true }
         Dep { name: "stone", caps: [.Fs, .Net, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "veins", caps: [.Net, .Clock, .Fs, .Stdio, .Scheduler], allow_ffi: true }

@@ -10,16 +10,16 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
    - Consensus logic declares no I/O services (`std.sys.Fs`, `std.sys.Net`, `std.sys.Clock`, `std.sys.Random`).
    - External dependencies enter strictly through Blood services (`Coins`, `Sigs`), resolved statically at compile time via `provide`.
 2. **Swappable services at every boundary.**
-   - `btc.bloodline.Coins`: backed by `Coins.Mem` (tests/vectors), `Coins.Kv` (early bring-up), or `written` (target generational UTXO store).
+   - `btc.bloodline.Coins`: backed by `Coins.Mem` (tests/vectors), `Coins.Kv` (early bring-up), or `bloodbank` (target generational UTXO store).
    - `btc.bloodtest.Sigs`: backed by `Sigs.Secp` (FFI to `libsecp256k1` with ECDSA + lax DER + Schnorr), wrapped by `Sigs.AssumeValid` for ancestor-gated IBD skip, or `Sigs.Fake` in unit tests.
    - `std.sys.Net` / `std.sys.Fs` / `std.sys.Clock`: swapped for `SimNet` / `MemFs` / `SimClock` in deterministic end-to-end tests.
 3. **Single owner per mutable state, connected by channels.**
    - One owner each for `HeaderChain`, the block download scheduler, and the sequential block-connect / UTXO stage.
    - Blocks move between stages by ownership (`move`), avoiding shared locks.
    - Data parallelism (`par_map`, `par_for_chunks`) is used only for pure context-free block checks and per-block script verification over borrowed read-only `[Coin]` views.
-4. **Target storage: pruned two-tier generational UTXO store (`written`).**
+4. **Target storage: pruned two-tier generational UTXO store (`bloodbank`).**
    - Hot tier: bounded RAM `std.SecureMap<OutPoint, Coin>` + small flush WAL absorbing short-lived UTXO churn.
-   - Cold tier: 1 to 3 immutable, tightly packed segments mapped read-only via `std.sys.Fs.mmap_ro_fd`, paired with a compact in-RAM spent bitset (~21 MB for ~170M UTXOs) and a rolling ~288-block undo log (`badblood`) for reorgs.
+   - Cold tier: 1 to 3 immutable, tightly packed segments mapped read-only via `std.sys.Fs.mmap_ro_fd`, paired with a compact in-RAM spent bitset (~21 MB for ~170M UTXOs) and a rolling ~288-block undo log (`pulse`) for reorgs.
    - Periodic streaming merge of cold segments when spent density crosses threshold; atomic manifest swap on commit.
 5. **Extension hooks from day one.**
    - Block connection emits typed chain events (`BlockConnected`, `BlockDisconnected`, `TipChanged`) so future consumers (Stratum local IPC, mempool `newblood`, or optional `txindex`/scripthash/block-archive indexers) subscribe without changing consensus or UTXO storage.
@@ -50,9 +50,9 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Script VM: Legacy, P2SH, native and P2SH-wrapped SegWit v0 (`P2WPKH`/`P2WSH`), Taproot v1 (key-path + script-path, `OP_CHECKSIGADD`, `OP_SUCCESSx`), BIP65 CLTV, BIP112 CSV, BIP66 `DERSIG`.
 - **Gate:** Vendored suites in `testdata/` all passing (`core/sighash.json` 500/500, `core/bip341_wallet_vectors.json`, `core/tx_valid.json`, `core/tx_invalid.json`, `core/script_tests.json`, and `rbitcoin/script_tests.json`). (Passing)
 
-### Slice 5: UTXO storage + reorgs (`written`, `badblood`) (Done)
-- Implemented `GenUtxoStore` in `written`: hot RAM `Map<OutPointKey, HotDelta>` + immutable sorted `std.ReadMap` (`mmap_ro_fd`) cold segments + in-RAM spent bitsets + automatic streaming merge compaction (> 3 segments or >= 40% spent) + atomic `MANIFEST` commit.
-- Implemented `ChainState` in `badblood`: `connect_block`, `disconnect_tip` with rolling `BlockUndo` log, and typed `ChainEvent`s (`BlockConnected`, `BlockDisconnected`, `TipChanged`).
+### Slice 5: UTXO storage + reorgs (`bloodbank`, `pulse`) (Done)
+- Implemented `GenUtxoStore` in `bloodbank`: hot RAM `Map<OutPointKey, HotDelta>` + immutable sorted `std.ReadMap` (`mmap_ro_fd`) cold segments + in-RAM spent bitsets + automatic streaming merge compaction (> 3 segments or >= 40% spent) + atomic `MANIFEST` commit.
+- Implemented `ChainState` in `pulse`: `connect_block`, `disconnect_tip` with rolling `BlockUndo` log, and typed `ChainEvent`s (`BlockConnected`, `BlockDisconnected`, `TipChanged`).
 - **Gate:** Deterministic crash-recovery, multi-generation compaction, coinbase maturity, fee award, and cross-flush reorg tests passing under `MemFs`. (Passing)
 
 ### Slice 6: End-to-end IBD (`veins`, `node`) (MVP Done; hardening next)
@@ -61,16 +61,16 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Wired full IBD CLI in `node/main.blood` (`BLOODMONEY_CHAIN`, `BLOODMONEY_PEER`, `BLOODMONEY_DATADIR`, `BLOODMONEY_ASSUMEVALID`) with `Sigs.Secp(ctx)`.
 - **Gate:** Deterministic end-to-end IBD test over `SimNet.pair()` + `MemFs` with out-of-order block delivery, interleaved `ping`/`pong`, UTXO persistence, and reload passing (`32/32` workspace tests passing). (Passing)
 - **Completed hardening (live-tested past 453k mainnet blocks):**
-  - Multi-level size-tiered linear streaming compaction (`MAX_COLD_SEGMENTS = 8`), obsolete segment unlinking, `WSEG0002` O(1) partitioned open-addressed hash index + Core-style script/varint compression (read-v1/write-v2 seamless upgrade, <= 64 MiB peak compaction RAM), O(1) `spend_known` + O(1) cold-segment spent-bit flush, 8-core `std.tasks.par_map` parallel cold-segment UTXO lookups (`get_cold_batch_loc`), inline `<=34B` `ScriptBuf`, background compaction with spent-delta replay (`flush_defer_compact` / `run_compaction_job_bg` / `apply_compaction`), and byte-tracked `hot_bytes_limit` in `written/store.blood`.
+  - Multi-level size-tiered linear streaming compaction (`MAX_COLD_SEGMENTS = 8`), obsolete segment unlinking, `WSEG0002` O(1) partitioned open-addressed hash index + Core-style script/varint compression (read-v1/write-v2 seamless upgrade, <= 64 MiB peak compaction RAM), O(1) `spend_known` + O(1) cold-segment spent-bit flush, 8-core `std.tasks.par_map` parallel cold-segment UTXO lookups (`get_cold_batch_loc`), inline `<=34B` `ScriptBuf`, background compaction with spent-delta replay (`flush_defer_compact` / `run_compaction_job_bg` / `apply_compaction`), and byte-tracked `hot_bytes_limit` in `bloodbank/store.blood`.
   - 8-core `std.tasks.par_map` parallel script verification (`shareable service Sigs`), single-pass parallel `TxPrecheck` (`txid`/`wtxid`/weight/legacy-sigops), and lazy per-tx BIP143/BIP341 sighash cache (`PrecomputedTxData`).
   - Full block-level consensus checks wired in `ChainState.connect_block`: BIP34, BIP30, `IsFinalTx` (with BIP113 MTP cutoff), BIP68 relative locktimes, 80,000 weighted sigop cost limit, transactional UTXO rollback on mid-block failure, `reorg_to_branch` fork-choice reorgs, BIP325 Signet block signature verification (tested on real Signet blocks #1 and #100,003 with `libsecp256k1`), and 64-byte tx malleability detection.
   - Resumable IBD from `MANIFEST` + `block_times` seeding, incremental `headers.bin` checkpointing, `$datadir/peers.txt` good-peer caching, `HeaderChain.trim_index()` (~250 MiB RAM saved during block IBD), unified `BLOODMONEY_MEM_MB` memory budget (80% byte-tracked `utxo.hot`, 20% byte-budgeted `raw_reorder` clamped to 32-256 MiB with adaptive per-peer windowing), multi-peer `std.sys.Poll` (`epoll`) + `std.sys.Dns` seed discovery, 5s handshake / 10s header timeouts, zero-copy `PeerBuf.off` cursor, 3s head-of-line hedging, `notfound` immediate requeue, 8-core parallel P2P checksum + `Block.decode_exact` batching, and cross-block script verification pipelining (`std.sync.Channel` + `fork` overlapping Batch N-1 script verification with Batch N decode/UTXO/socket reads, joining before every `MANIFEST` flush).
 
 ## Post-MVP Roadmap (Archival + Mining)
 
-### Phase 1: Always-On Archival Node (`written`, `veins`, `node`) (Done)
+### Phase 1: Always-On Archival Node (`bloodbank`, `veins`, `node`) (Done)
 - **Live tip-following (`veins/live.blood`):** `follow_tip_on_fds` / `follow_tip_multi_addrs` stays connected after IBD reaches tip (`BLOODMONEY_FOLLOW=1`), handles `sendheaders` / `headers` / `inv(MSG_BLOCK)`, fetches new tip blocks immediately, persists `MANIFEST` + `headers.bin`, and triggers `ChainState.reorg_to_branch` automatically on live forks.
-- **Core-compatible archival block store (`written/archive.blood`, `BLOODMONEY_ARCHIVE=1`):** writes Core-format 128 MiB `blocks/blkNNNNN.dat` (`[magic][len][raw_block]`) + 48-byte append-only `block_index.bin` with O(1) `pread` lookups, offline `reindex_from_blk_files` from an existing Core `blocks/` directory, and serves `getdata(MSG_BLOCK / MSG_WITNESS_BLOCK)` + `getheaders` to peers.
+- **Core-compatible archival block store (`bloodbank/archive.blood`, `BLOODMONEY_ARCHIVE=1`):** writes Core-format 128 MiB `blocks/blkNNNNN.dat` (`[magic][len][raw_block]`) + 48-byte append-only `block_index.bin` with O(1) `pread` lookups, offline `reindex_from_blk_files` from an existing Core `blocks/` directory, and serves `getdata(MSG_BLOCK / MSG_WITNESS_BLOCK)` + `getheaders` to peers.
 - **Gate:** Deterministic `BlockArchive` rollover/reindex test and `SimNet` live tip-following + automatic fork reorg + archival `getdata` serving test passing (`50/50` workspace tests). (Passing)
 
 ### Phase 2: Mempool & Tx Relay (`newblood`, `veins`, `node`) (Done)

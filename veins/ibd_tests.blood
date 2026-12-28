@@ -108,7 +108,7 @@ test "deterministic end-to-end IBD with out-of-order blocks over SimNet.pair and
         send_msg(server_fd, magic, P2pMessage.Block(blk2))?
 
         let hchain = btc.bloodline.HeaderChain.new(params)
-        let cs = btc.badblood.ChainState.open("ibd_utxo", 100u64, 288u64)?
+        let cs = btc.pulse.ChainState.open("ibd_utxo", 100u64, 288u64)?
         defer cs.close()
 
         let cfg = IbdConfig {
@@ -130,7 +130,7 @@ test "deterministic end-to-end IBD with out-of-order blocks over SimNet.pair and
         assert cs.tip_hash == tip5_hash
 
         // Verify persisted generational UTXO store reloads cleanly with block 3's coinbase intact.
-        let reloaded = btc.badblood.ChainState.open("ibd_utxo", 100u64, 288u64)?
+        let reloaded = btc.pulse.ChainState.open("ibd_utxo", 100u64, 288u64)?
         defer reloaded.close()
         assert reloaded.tip_height == 5u32
         assert reloaded.tip_hash == tip5_hash
@@ -189,7 +189,7 @@ test "Resumable IBD checkpoints headers.bin, reloads ChainState, and seeds block
             send_msg(s1, magic, P2pMessage.Block(blk3))?
 
             let hc1 = btc.bloodline.HeaderChain.new(params.clone())
-            let cs1 = btc.badblood.ChainState.open("ibd_resume_utxo", 100u64, 288u64)?
+            let cs1 = btc.pulse.ChainState.open("ibd_resume_utxo", 100u64, 288u64)?
             defer cs1.close()
             let cfg1 = IbdConfig {
                 batch_window: 16u64,
@@ -210,7 +210,7 @@ test "Resumable IBD checkpoints headers.bin, reloads ChainState, and seeds block
         // Session 2: reload headers.bin and ChainState from disk, resume blocks 4..=5.
         let hc2 = btc.bloodline.HeaderChain.load_from_file(params, "resume_headers.bin")?
         assert hc2.tip_height() == 5u32
-        let cs2 = btc.badblood.ChainState.open("ibd_resume_utxo", 100u64, 288u64)?
+        let cs2 = btc.pulse.ChainState.open("ibd_resume_utxo", 100u64, 288u64)?
         defer cs2.close()
         assert cs2.tip_height == 3u32
         assert cs2.block_times.is_empty()
@@ -282,7 +282,7 @@ test "Multi-peer IBD downloads disjoint blocks across 2 SimNet peers and reorder
         btc.bloodtest.Sigs.Fake,
     } {
         let hc = btc.bloodline.HeaderChain.new(params)
-        let cs = btc.badblood.ChainState.open("ibd_multi_utxo", 100u64, 288u64)?
+        let cs = btc.pulse.ChainState.open("ibd_multi_utxo", 100u64, 288u64)?
         defer cs.close()
 
         let (c1, s1) = std.sim.SimNet.pair()?
@@ -477,16 +477,16 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
     } {
         // Case 1: 10 valid blocks across 2 pipelined batches (8 + 2) under PoolTasks.
         let hc1 = btc.bloodline.HeaderChain.new(params)
-        let cs1 = btc.badblood.ChainState.open("pipe_ok_utxo", 100u64, 288u64)?
+        let cs1 = btc.pulse.ChainState.open("pipe_ok_utxo", 100u64, 288u64)?
         defer cs1.close()
         let seed_spk = Vec.new<u8>()
         seed_spk.push(0x69u8) // OP_VERIFY (succeeds on OP_1, fails on OP_0)
         seed_spk.push(0x51u8) // OP_1
-        cs1.utxo.put(seed_op, btc.written.UtxoEntry {
+        cs1.utxo.put(seed_op, btc.bloodbank.UtxoEntry {
             value: 1000i64,
             height: 0u32,
             is_coinbase: false,
-            script_pubkey: btc.written.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
         })
 
         let (c1, s1) = std.sim.SimNet.pair()?
@@ -532,13 +532,13 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
 
         // Case 2: Invalid script in batch 1 must fail with ConnectError.Script and NOT flush.
         let hc2 = btc.bloodline.HeaderChain.new(params)
-        let cs2 = btc.badblood.ChainState.open("pipe_bad_utxo", 100u64, 288u64)?
+        let cs2 = btc.pulse.ChainState.open("pipe_bad_utxo", 100u64, 288u64)?
         defer cs2.close()
-        cs2.utxo.put(seed_op, btc.written.UtxoEntry {
+        cs2.utxo.put(seed_op, btc.bloodbank.UtxoEntry {
             value: 1000i64,
             height: 0u32,
             is_coinbase: false,
-            script_pubkey: btc.written.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
         })
 
         let (c2, s2) = std.sim.SimNet.pair()?
@@ -570,12 +570,12 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
             let _ = ibd_sync_multi_fds(move fds2, mut hc2, mut cs2, cfg)?
             false
         } catch {
-            btc.badblood.ConnectError.Script(_) => true,
+            btc.pulse.ConnectError.Script(_) => true,
             _ => false,
         }
         assert got_script_err
         // Verify MANIFEST was NOT flushed on disk with the invalid chain tip!
-        let reopened = btc.badblood.ChainState.open("pipe_bad_utxo", 100u64, 288u64)?
+        let reopened = btc.pulse.ChainState.open("pipe_bad_utxo", 100u64, 288u64)?
         defer reopened.close()
         assert reopened.tip_height == 0u32
     }

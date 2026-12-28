@@ -223,7 +223,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
 
             let open_t0 = std.sys.Clock.now()
             let cs = try {
-                btc.badblood.ChainState.open(utxo_dir, hot_limit, btc.badblood.DEFAULT_MAX_UNDO_DEPTH)?
+                btc.pulse.ChainState.open(utxo_dir, hot_limit, btc.pulse.DEFAULT_MAX_UNDO_DEPTH)?
             } catch {
                 _ => {
                     std.sys.Stdio.write_out("Failed to open UTXO store in $utxo_dir\n")?
@@ -425,13 +425,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 std.sys.Stdio.write_out("Stratum Local Unix IPC listening on $stratum_unix_env\n")?
                             }
                             std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, mempool_loaded=$loaded_txs, stratum=$enable_stratum)...\n")?
-                            let live_arch: Option<btc.written.BlockArchive> = if enable_archive {
+                            let live_arch: Option<btc.bloodbank.BlockArchive> = if enable_archive {
                                 try {
-                                    .Some(btc.written.BlockArchive.open(archive_dir, params.magic, 0u64)?)
+                                    .Some(btc.bloodbank.BlockArchive.open(archive_dir, params.magic, 0u64)?)
                                 } catch {
                                     std.sys.IoError { .. } => .None,
-                                    btc.written.ArchiveError.CorruptIndex => .None,
-                                    btc.written.ArchiveError.CorruptBlockFile => .None,
+                                    btc.bloodbank.ArchiveError.CorruptIndex => .None,
+                                    btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
                                 }
                             } else {
                                 .None
@@ -494,35 +494,35 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             std.sys.Stdio.write_out("IBD P2P error at tip=${cs.tip_height}: ProtocolViolation\n")?
                             1u8
                         },
-                        btc.badblood.ConnectError.BadPrevBlock => {
+                        btc.pulse.ConnectError.BadPrevBlock => {
                             std.sys.Stdio.write_out("IBD connect error at tip=${cs.tip_height}: BadPrevBlock\n")?
                             1u8
                         },
-                        btc.badblood.ConnectError.BlockRule(re) => {
+                        btc.pulse.ConnectError.BlockRule(re) => {
                             std.sys.Stdio.write_out("IBD consensus BlockRule error at tip=${cs.tip_height}: $re\n")?
                             1u8
                         },
-                        btc.badblood.ConnectError.Script(se) => {
+                        btc.pulse.ConnectError.Script(se) => {
                             std.sys.Stdio.write_out("IBD consensus Script error at tip=${cs.tip_height}: $se\n")?
                             1u8
                         },
-                        btc.badblood.ConnectError.Store(st) => {
+                        btc.pulse.ConnectError.Store(st) => {
                             std.sys.Stdio.write_out("IBD store error during connect at tip=${cs.tip_height}: $st\n")?
                             1u8
                         },
-                        btc.written.StoreError.CorruptManifest => {
+                        btc.bloodbank.StoreError.CorruptManifest => {
                             std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CorruptManifest\n")?
                             1u8
                         },
-                        btc.written.StoreError.CorruptSegment => {
+                        btc.bloodbank.StoreError.CorruptSegment => {
                             std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CorruptSegment\n")?
                             1u8
                         },
-                        btc.written.StoreError.CorruptBitset => {
+                        btc.bloodbank.StoreError.CorruptBitset => {
                             std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CorruptBitset\n")?
                             1u8
                         },
-                        btc.written.StoreError.CompactionIo => {
+                        btc.bloodbank.StoreError.CompactionIo => {
                             std.sys.Stdio.write_out("IBD store error at tip=${cs.tip_height}: CompactionIo\n")?
                             1u8
                         },

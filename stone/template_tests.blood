@@ -23,17 +23,17 @@ priv fn make_test_tx(
     btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time }
 }
 
-priv fn seed_utxo(mut cs: btc.badblood.ChainState, txid_byte: u8, value: i64) -> btc.wire.OutPoint {
+priv fn seed_utxo(mut cs: btc.pulse.ChainState, txid_byte: u8, value: i64) -> btc.wire.OutPoint {
     let op = btc.wire.OutPoint { txid: [txid_byte; 32], vout: 0u32 }
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1
     cs.utxo.put(
         op,
-        btc.written.UtxoEntry {
+        btc.bloodbank.UtxoEntry {
             value,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.written.ScriptBuf.from_slice(spk.view_of()),
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk.view_of()),
         },
     )
     op
@@ -43,7 +43,7 @@ test "BlockTemplate packs CPFP packages topologically, respects weight/finality,
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
         let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
         let hc = btc.bloodline.HeaderChain.new(params)
-        let cs = btc.badblood.ChainState.open("stone_utxo", 100u64, 288u64)?
+        let cs = btc.pulse.ChainState.open("stone_utxo", 100u64, 288u64)?
         defer cs.close()
 
         // Connect regtest genesis tip state on ChainState so next block is height 1.

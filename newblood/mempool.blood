@@ -20,7 +20,7 @@ pub enum MempoolError {
     TooManyDescendants,
     TxRule(btc.bloodtest.BlockRuleError),
     Script(btc.bloodtest.ScriptError),
-    Store(btc.written.StoreError),
+    Store(btc.bloodbank.StoreError),
     CorruptSnapshot,
 }
 
@@ -47,7 +47,7 @@ pub struct MempoolEntry {
 
 pub struct Mempool {
     pub entries: Map<uint.U256, MempoolEntry>,
-    pub spent_outpoints: Map<btc.written.OutPointKey, uint.U256>,
+    pub spent_outpoints: Map<btc.bloodbank.OutPointKey, uint.U256>,
     pub total_bytes: u64,
     pub max_bytes: u64,
     pub min_relay_feerate: u64,
@@ -59,7 +59,7 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
     let min_r = if min_relay_feerate == 0u64 { DEFAULT_MIN_RELAY_FEERATE } else { min_relay_feerate }
     Mempool {
         entries: Map.new<uint.U256, MempoolEntry>(),
-        spent_outpoints: Map.new<btc.written.OutPointKey, uint.U256>(),
+        spent_outpoints: Map.new<btc.bloodbank.OutPointKey, uint.U256>(),
         total_bytes: 0u64,
         max_bytes: cap,
         min_relay_feerate: min_r,
@@ -213,7 +213,7 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
     mp.total_bytes = mp.total_bytes.saturating_sub(e.approx_bytes)
 
     for inp in e.tx.inputs {
-        let opk = btc.written.OutPointKey.from_outpoint(inp.prevout)
+        let opk = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
         if mp.spent_outpoints.get_view(opk) is .Some(spender) {
             if spender.to_owned() == key {
                 let _ = mp.spent_outpoints.remove(opk)
@@ -345,7 +345,7 @@ priv fn evict_to_limit(mut mp: Mempool) {
 pub fn Mempool.accept_tx(
     mut mp: Mempool,
     tx: btc.wire.Tx,
-    chainstate: btc.badblood.ChainState,
+    chainstate: btc.pulse.ChainState,
     flags: btc.bloodtest.ScriptFlags,
     now_unix: u64,
 ) -> [u8; 32] needs { btc.bloodtest.Sigs } fails { MempoolError } {
@@ -375,7 +375,7 @@ pub fn Mempool.accept_tx(
     // Detect any conflicting in-mempool transactions (BIP125 RBF candidates).
     let conflicts = Vec.new<uint.U256>()
     for inp in tx.inputs {
-        let opk = btc.written.OutPointKey.from_outpoint(inp.prevout)
+        let opk = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
         if mp.spent_outpoints.get_view(opk) is .Some(ck_v) {
             let ck = ck_v.to_owned()
             let dup = for existing in conflicts {
@@ -551,7 +551,7 @@ pub fn Mempool.accept_tx(
     let _ = mp.entries.insert(key, move entry)
     mp.total_bytes = mp.total_bytes + approx_b
     for inp in tx.inputs {
-        let _ = mp.spent_outpoints.insert(btc.written.OutPointKey.from_outpoint(inp.prevout), key)
+        let _ = mp.spent_outpoints.insert(btc.bloodbank.OutPointKey.from_outpoint(inp.prevout), key)
     }
     for p in parents {
         let pk = uint.U256.from_le_bytes(p)
@@ -608,7 +608,7 @@ pub fn Mempool.on_block_connected(mut mp: Mempool, block: btc.wire.Block) {
         } else {
             // Not in mempool, but may conflict with an unconfirmed tx spending the same outpoint.
             for inp in tx.inputs {
-                let opk = btc.written.OutPointKey.from_outpoint(inp.prevout)
+                let opk = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
                 if mp.spent_outpoints.get_view(opk) is .Some(ck_v) {
                     remove_with_descendants(mut mp, ck_v.to_owned())
                 }
@@ -627,7 +627,7 @@ pub fn Mempool.on_block_connected(mut mp: Mempool, block: btc.wire.Block) {
 pub fn Mempool.on_block_disconnected(
     mut mp: Mempool,
     block: btc.wire.Block,
-    chainstate: btc.badblood.ChainState,
+    chainstate: btc.pulse.ChainState,
     flags: btc.bloodtest.ScriptFlags,
     now_unix: u64,
 ) needs { btc.bloodtest.Sigs } {
@@ -724,7 +724,7 @@ pub fn Mempool.save_to_file(mp: Mempool, path: str) needs { std.sys.Fs } fails {
 pub fn Mempool.load_from_file(
     mut mp: Mempool,
     path: str,
-    chainstate: btc.badblood.ChainState,
+    chainstate: btc.pulse.ChainState,
     flags: btc.bloodtest.ScriptFlags,
 ) -> u64 needs { std.sys.Fs, btc.bloodtest.Sigs } fails { std.sys.IoError, MempoolError } {
     let raw = std.bytes.Bytes.new()

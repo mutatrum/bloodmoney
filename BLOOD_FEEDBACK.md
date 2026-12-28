@@ -32,18 +32,18 @@ Running notes of real-world friction, compiler gaps, and doc mismatches encounte
 - **Workaround:** Return a diagnostic `str` from test helpers and run `assert status == "ok"` inside the `test` block.
 
 ## 5. Multi-error `catch` re-propagation syntax (`_ => ?` only)
-- **Where:** `badblood/chainstate.blood` (`ChainState.connect_block`), `written/store.blood`, `veins/ibd.blood` (`ibd_sync_from_addr`)
+- **Where:** `pulse/chainstate.blood` (`ChainState.connect_block`), `bloodbank/store.blood`, `veins/ibd.blood` (`ibd_sync_from_addr`)
 - **Issue:** `try expr` only wraps single-failure calls into `Result<T, E>`. When mapping one error type (`StoreError -> ConnectError.Store`) while propagating another (`std.sys.IoError`), writing `std.sys.IoError { .. } => ?` is a syntax error (`expected _ => ?`), forcing explicit enumeration of every variant of the mapped enum error before `_ => ?`. Similarly, in a reconnect retry loop that wants to conditionally re-fail `std.sys.IoError` on the final attempt (`if attempt >= max { fail e }`), there is no typed whole-error binding (`e: std.sys.IoError => ...`), forcing the final attempt to be duplicated outside the `try/catch`.
 - **Suggestion:** Allow `E { .. } => ?` or typed whole-error binding (`e: E => fail e`) in `catch` arms without listing every variant or reconstructing struct fields.
 
 ## 6. `Option<linear T>` in `if opt is .Some(v)` diagnostic hint
-- **Where:** `written/store.blood` (`GenUtxoStore.compact`)
+- **Where:** `bloodbank/store.blood` (`GenUtxoStore.compact`)
 - **Issue:** Writing `if merged_opt is .Some(merged) { kept.push_linear(move merged) }` borrows `merged_opt` and emits `view_escapes` hints suggesting `.clone()` or `from {}` (which do not apply to linear types).
 - **Workaround:** Use `match move merged_opt { .Some(merged) => ..., .None => {} }`.
 - **Suggestion:** When `view_escapes` involves a `linear` value bound by `if opt is .Some(v)`, hint `match move opt { .Some(v) => ... }`.
 
 ## 7. Lint friction on best-effort cleanup (`silent_try_discard` / `empty_catch_swallow`)
-- **Where:** `written/store.blood` (`close_map_quiet`, `remove_file_quiet`, `create_dir_if_missing`)
+- **Where:** `bloodbank/store.blood` (`close_map_quiet`, `remove_file_quiet`, `create_dir_if_missing`)
 - **Issue:** Best-effort cleanup calls (closing an `mmap` on an error path, removing an already-obsolete file, `create_dir` when directory may already exist) trigger `silent_try_discard` on `let _ = try f()` and `empty_catch_swallow` on `catch { E { .. } => {} }`.
 - **Workaround:** Return a dummy `bool` from `try { f()?; true } catch { E { .. } => false }` and bind `let _ = ok`.
 

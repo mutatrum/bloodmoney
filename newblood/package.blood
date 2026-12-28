@@ -7,8 +7,8 @@ Package {
     deps: [
         Dep { name: "wire" }
         Dep { name: "bloodtest", allow_ffi: true }
-        Dep { name: "written", caps: [.Fs, .Scheduler] }
-        Dep { name: "badblood", caps: [.Fs, .Scheduler] }
+        Dep { name: "bloodbank", caps: [.Fs, .Scheduler] }
+        Dep { name: "pulse", caps: [.Fs, .Scheduler] }
         Dep { name: "uint", source: .Blood }
     ]
 }

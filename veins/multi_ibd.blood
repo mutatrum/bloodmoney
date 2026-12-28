@@ -264,7 +264,7 @@ priv enum BatchDecodeErr {
     Rule(btc.bloodtest.BlockRuleError),
 }
 
-priv fn decode_and_precheck_work(w: RawBlockWork) -> btc.badblood.PrecheckedBlock fails { BatchDecodeErr } {
+priv fn decode_and_precheck_work(w: RawBlockWork) -> btc.pulse.PrecheckedBlock fails { BatchDecodeErr } {
     let blk = match try decode_raw_block_frame(w.frame) {
         .Ok(b) => b,
         .Err(e) => fail BatchDecodeErr.P2p(e),
@@ -283,11 +283,11 @@ priv fn decode_and_precheck_work(w: RawBlockWork) -> btc.badblood.PrecheckedBloc
         .Ok(_) => {},
         .Err(e) => fail BatchDecodeErr.Rule(e),
     }
-    btc.badblood.PrecheckedBlock { block: move blk, prechecks: move prechecks }
+    btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks }
 }
 
 priv fn log_multi_ibd_progress(
-    chainstate: btc.badblood.ChainState,
+    chainstate: btc.pulse.ChainState,
     blocks_connected: u64,
     total_txs: u64,
     alive_peers: u64,
@@ -327,14 +327,14 @@ priv fn log_multi_ibd_progress(
 pub fn ibd_sync_multi_fds(
     move fds: Vec<std.os.Fd>,
     mut header_chain: btc.bloodline.HeaderChain,
-    mut chainstate: btc.badblood.ChainState,
+    mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
 ) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
-    btc.badblood.ConnectError,
-    btc.written.StoreError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
 } {
     let no_addrs = Vec.new<std.sys.SocketAddr>()
     let no_fd_addrs = Vec.new<Option<std.sys.SocketAddr>>()
@@ -347,14 +347,14 @@ priv fn ibd_sync_multi_core(
     candidate_addrs: [std.sys.SocketAddr],
     target_peers: u64,
     mut header_chain: btc.bloodline.HeaderChain,
-    mut chainstate: btc.badblood.ChainState,
+    mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
 ) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
-    btc.badblood.ConnectError,
-    btc.written.StoreError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
 } {
     let magic = header_chain.params.magic
     let chain_id = header_chain.params.id
@@ -515,7 +515,7 @@ priv fn ibd_sync_multi_core(
     } else if chainstate.tip_height.to_u64() >= active_path.len()
         || active_path[chainstate.tip_height.to_u64()] != chainstate.tip_hash
     {
-        fail btc.badblood.ConnectError.BadPrevBlock
+        fail btc.pulse.ConnectError.BadPrevBlock
     }
     if chainstate.block_times.len() <= chainstate.tip_height.to_u64() {
         let seeded = Vec.with_capacity<u32>(chainstate.tip_height.to_u64() + 1u64)
@@ -605,13 +605,13 @@ priv fn ibd_sync_multi_core(
     let reorder_bytes = 0u64
     let avg_blk_bytes = 1_048_576u64
     let requeue = Vec.new<u64>()
-    let archive_opt: Option<btc.written.BlockArchive> = if cfg.archive_dir != "" {
+    let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
         try {
-            .Some(btc.written.BlockArchive.open(cfg.archive_dir, magic, 0u64)?)
+            .Some(btc.bloodbank.BlockArchive.open(cfg.archive_dir, magic, 0u64)?)
         } catch {
             std.sys.IoError { .. } => .None,
-            btc.written.ArchiveError.CorruptIndex => .None,
-            btc.written.ArchiveError.CorruptBlockFile => .None,
+            btc.bloodbank.ArchiveError.CorruptIndex => .None,
+            btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
         }
     } else {
         .None
@@ -644,14 +644,14 @@ priv fn ibd_sync_multi_core(
 
     let script_work_ch = std.sync.Channel.new<ScriptBatchPayload>(1u64)
     defer std.sync.Channel.release<ScriptBatchPayload>(move script_work_ch)
-    let compact_work_ch = std.sync.Channel.new<btc.written.CompactionJob>(1u64)
-    defer std.sync.Channel.release<btc.written.CompactionJob>(move compact_work_ch)
+    let compact_work_ch = std.sync.Channel.new<btc.bloodbank.CompactionJob>(1u64)
+    defer std.sync.Channel.release<btc.bloodbank.CompactionJob>(move compact_work_ch)
     let compact_done = std.sync.Atomic.new<u64>(0u64)
 
     scope {
-        let pending_scripts = Vec.new<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>()
+        let pending_scripts = Vec.new<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>()
         defer drain_pending_scripts(move pending_scripts)
-        let pending_compact = Vec.new<std.tasks.Task<Option<Result<btc.written.CompactionResult, btc.written.CompactionError>>, std.tasks.NoError>>()
+        let pending_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>>, std.tasks.NoError>>()
         defer drain_pending_compact(move pending_compact)
 
         while target_connect < target_end {
@@ -890,18 +890,18 @@ priv fn ibd_sync_multi_core(
         }
         if !raw_batch.is_empty() {
             let before_batch_ns = std.sys.Clock.now()
-            let prechecked_blocks = Vec.with_capacity<btc.badblood.PrecheckedBlock>(raw_batch.len())
+            let prechecked_blocks = Vec.with_capacity<btc.pulse.PrecheckedBlock>(raw_batch.len())
             if raw_batch.len() == 1u64 {
                 let single_res = try decode_and_precheck_work(raw_batch[0u64])
                 match move single_res {
                     .Ok(pb) => prechecked_blocks.push(move pb),
                     .Err(err) => match err {
                         BatchDecodeErr.P2p(e) => fail e,
-                        BatchDecodeErr.Rule(e) => fail btc.badblood.ConnectError.BlockRule(e),
+                        BatchDecodeErr.Rule(e) => fail btc.pulse.ConnectError.BlockRule(e),
                     },
                 }
             } else {
-                let dec_res: Vec<Result<btc.badblood.PrecheckedBlock, BatchDecodeErr>> = std.tasks.par_map(
+                let dec_res: Vec<Result<btc.pulse.PrecheckedBlock, BatchDecodeErr>> = std.tasks.par_map(
                     raw_batch.view_of(),
                     { w: RawBlockWork => try decode_and_precheck_work(w) },
                 )
@@ -910,13 +910,13 @@ priv fn ibd_sync_multi_core(
                         .Ok(pb) => prechecked_blocks.push(move pb),
                         .Err(err) => match err {
                             BatchDecodeErr.P2p(e) => fail e,
-                            BatchDecodeErr.Rule(e) => fail btc.badblood.ConnectError.BlockRule(e),
+                            BatchDecodeErr.Rule(e) => fail btc.pulse.ConnectError.BlockRule(e),
                         },
                     }
                 }
             }
 
-            let batch_jobs = Vec.new<btc.badblood.BatchScriptJob>()
+            let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
             let batch_tx_counts = Vec.with_capacity<u64>(prechecked_blocks.len())
             for bi in 0u64..prechecked_blocks.len() {
                 let h_u32 = (target_connect + bi).to_u32()
@@ -947,8 +947,8 @@ priv fn ibd_sync_multi_core(
                     jobs: move batch_jobs,
                 })
                 let script_task = fork {
-                    let r: Option<btc.badblood.ConnectError> = match try script_work_ch.recv() {
-                        .Ok(payload) => btc.badblood.verify_script_batch_owned(move payload.blocks, move payload.jobs),
+                    let r: Option<btc.pulse.ConnectError> = match try script_work_ch.recv() {
+                        .Ok(payload) => btc.pulse.verify_script_batch_owned(move payload.blocks, move payload.jobs),
                         .Err(_) => .None,
                     }
                     r
@@ -966,8 +966,8 @@ priv fn ibd_sync_multi_core(
                     compact_done.store(0u64, std.sync.Ordering.Release)
                     let _ = compact_work_ch.send(move job)
                     let ctask = fork {
-                        let r: Option<Result<btc.written.CompactionResult, btc.written.CompactionError>> = match try compact_work_ch.recv() {
-                            .Ok(cj) => .Some(btc.written.run_compaction_job_bg(cj)),
+                        let r: Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>> = match try compact_work_ch.recv() {
+                            .Ok(cj) => .Some(btc.bloodbank.run_compaction_job_bg(cj)),
                             .Err(_) => .None,
                         }
                         compact_done.store(1u64, std.sync.Ordering.Release)
@@ -1192,12 +1192,12 @@ priv fn ibd_sync_multi_core(
 }
 
 priv struct ScriptBatchPayload {
-    blocks: Vec<btc.badblood.PrecheckedBlock>,
-    jobs: Vec<btc.badblood.BatchScriptJob>,
+    blocks: Vec<btc.pulse.PrecheckedBlock>,
+    jobs: Vec<btc.pulse.BatchScriptJob>,
 }
 
 priv fn drain_pending_scripts(
-    move pending: Vec<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>,
+    move pending: Vec<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>,
 ) needs { std.tasks.Tasks } {
     for t in move pending {
         let _ = std.tasks.Task.join_ok(move t)
@@ -1205,9 +1205,9 @@ priv fn drain_pending_scripts(
 }
 
 priv fn await_pending_scripts(
-    mut pending: Vec<std.tasks.Task<Option<btc.badblood.ConnectError>, std.tasks.NoError>>,
-) needs { std.tasks.Tasks } fails { btc.badblood.ConnectError } {
-    let first_err: Option<btc.badblood.ConnectError> = .None
+    mut pending: Vec<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>,
+) needs { std.tasks.Tasks } fails { btc.pulse.ConnectError } {
+    let first_err: Option<btc.pulse.ConnectError> = .None
     while !pending.is_empty() {
         match try pending.pop_linear() {
             .Ok(t) => {
@@ -1225,7 +1225,7 @@ priv fn await_pending_scripts(
 }
 
 priv fn drain_pending_compact(
-    move pending: Vec<std.tasks.Task<Option<Result<btc.written.CompactionResult, btc.written.CompactionError>>, std.tasks.NoError>>,
+    move pending: Vec<std.tasks.Task<Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>>, std.tasks.NoError>>,
 ) needs { std.tasks.Tasks } {
     for t in move pending {
         let _ = std.tasks.Task.join_ok(move t)
@@ -1233,17 +1233,17 @@ priv fn drain_pending_compact(
 }
 
 priv fn await_and_apply_compact(
-    mut pending: Vec<std.tasks.Task<Option<Result<btc.written.CompactionResult, btc.written.CompactionError>>, std.tasks.NoError>>,
-    mut chainstate: btc.badblood.ChainState,
-) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, btc.written.StoreError } {
+    mut pending: Vec<std.tasks.Task<Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>>, std.tasks.NoError>>,
+    mut chainstate: btc.pulse.ChainState,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, btc.bloodbank.StoreError } {
     while !pending.is_empty() {
         match try pending.pop_linear() {
             .Ok(t) => {
                 if std.tasks.Task.join_ok(move t) is .Some(res) {
                     match move res {
                         .Ok(cr) => chainstate.apply_compaction(cr)?,
-                        .Err(btc.written.CompactionError.IoFailed) => fail btc.written.StoreError.CompactionIo,
-                        .Err(btc.written.CompactionError.Store(e)) => fail e,
+                        .Err(btc.bloodbank.CompactionError.IoFailed) => fail btc.bloodbank.StoreError.CompactionIo,
+                        .Err(btc.bloodbank.CompactionError.Store(e)) => fail e,
                     }
                 }
             },
@@ -1258,14 +1258,14 @@ pub fn ibd_sync_multi_addrs(
     addrs: [std.sys.SocketAddr],
     max_peers: u64,
     mut header_chain: btc.bloodline.HeaderChain,
-    mut chainstate: btc.badblood.ChainState,
+    mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
 ) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
-    btc.badblood.ConnectError,
-    btc.written.StoreError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
 } {
     let start_tip = chainstate.tip_height.to_u64()
     let total_headers = 0u64

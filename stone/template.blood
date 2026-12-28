@@ -119,7 +119,7 @@ priv fn halving_interval_for_chain(id: btc.bloodline.ChainId) -> u32 {
 /// the highest ancestor-feerate packages from `mempool`.
 pub fn build_block_template(
     header_chain: btc.bloodline.HeaderChain,
-    chainstate: btc.badblood.ChainState,
+    chainstate: btc.pulse.ChainState,
     mempool: btc.newblood.Mempool,
     cur_time_sec: u32,
     cfg: TemplateConfig,

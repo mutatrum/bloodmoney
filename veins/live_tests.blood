@@ -28,7 +28,7 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
         let _ = hc.add_header(blk1.header.clone(), 0u32)?
         let _ = hc.add_header(blk2a.header.clone(), 0u32)?
 
-        let cs = btc.badblood.ChainState.open("live_utxo", 100u64, 288u64)?
+        let cs = btc.pulse.ChainState.open("live_utxo", 100u64, 288u64)?
         defer cs.close()
         // Seed genesis on ChainState, then connect blk1 and blk2a (Branch A).
         cs.tip_hash = params.genesis.block_hash()
@@ -39,11 +39,11 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
         cs.connect_block(blk2a.clone(), 2u32, 150u32, block_flags_for_height(btc.bloodline.ChainId.Regtest, 2u32), true)?
         assert cs.tip_height == 2u32
 
-        let arch = btc.written.BlockArchive.open("live_blocks", magic, 0u64)?
+        let arch = btc.bloodbank.BlockArchive.open("live_blocks", magic, 0u64)?
         let b1_raw = std.bytes.Bytes.new()
         blk1.encode(mut b1_raw)
         let _ = arch.put_raw_block(blk1.header.block_hash(), b1_raw.view_of())?
-        let archive_opt: Option<btc.written.BlockArchive> = .Some(move arch)
+        let archive_opt: Option<btc.bloodbank.BlockArchive> = .Some(move arch)
 
         let (c, s) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move s)
@@ -55,11 +55,11 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
         let seed_op = btc.wire.OutPoint { txid: [0x55u8; 32], vout: 0u32 }
         let seed_spk = Vec.new<u8>()
         seed_spk.push(0x51u8)
-        cs.utxo.put(seed_op, btc.written.UtxoEntry {
+        cs.utxo.put(seed_op, btc.bloodbank.UtxoEntry {
             value: 50_000i64,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.written.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
         })
         let live_tx = make_spend_tx(seed_op, 0x51u8, 45_000i64) // 5,000 sat fee
         let live_txid = live_tx.txid()

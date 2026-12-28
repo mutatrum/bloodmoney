@@ -22,17 +22,17 @@ priv fn make_test_tx(
     btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time: 0u32 }
 }
 
-priv fn seed_utxo(mut cs: btc.badblood.ChainState, txid_byte: u8, value: i64) -> btc.wire.OutPoint {
+priv fn seed_utxo(mut cs: btc.pulse.ChainState, txid_byte: u8, value: i64) -> btc.wire.OutPoint {
     let op = btc.wire.OutPoint { txid: [txid_byte; 32], vout: 0u32 }
     let spk = Vec.new<u8>()
     spk.push(0x51u8)
     cs.utxo.put(
         op,
-        btc.written.UtxoEntry {
+        btc.bloodbank.UtxoEntry {
             value,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.written.ScriptBuf.from_slice(spk.view_of()),
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk.view_of()),
         },
     )
     op
@@ -40,7 +40,7 @@ priv fn seed_utxo(mut cs: btc.badblood.ChainState, txid_byte: u8, value: i64) ->
 
 test "Mempool CPFP ancestor/descendant fees, BIP125 RBF, eviction, block confirm, and mempool.dat reload" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
-        let cs = btc.badblood.ChainState.open("mp_utxo", 100u64, 288u64)?
+        let cs = btc.pulse.ChainState.open("mp_utxo", 100u64, 288u64)?
         defer cs.close()
         cs.tip_height = 10u32
         cs.has_genesis = true

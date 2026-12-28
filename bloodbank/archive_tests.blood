@@ -1,4 +1,4 @@
-namespace btc.written;
+namespace btc.bloodbank;
 
 priv fn make_dummy_raw_block(nonce: u32, extra_bytes: u64) -> ([u8; 32], Vec<u8>) {
     let hdr = btc.wire.Header {

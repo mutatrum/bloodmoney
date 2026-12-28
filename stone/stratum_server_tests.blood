@@ -26,7 +26,7 @@ test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, 
     } {
         let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
         let hc = btc.bloodline.HeaderChain.new(params)
-        let cs = btc.badblood.ChainState.open("sl_srv_utxo", 100u64, 288u64)?
+        let cs = btc.pulse.ChainState.open("sl_srv_utxo", 100u64, 288u64)?
         defer cs.close()
         cs.tip_hash = hc.tip_hash()
         cs.tip_height = 0u32
@@ -37,11 +37,11 @@ test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, 
         let op = btc.wire.OutPoint { txid: [0x44u8; 32], vout: 0u32 }
         let spk_op1 = Vec.new<u8>()
         spk_op1.push(0x51u8)
-        cs.utxo.put(op, btc.written.UtxoEntry {
+        cs.utxo.put(op, btc.bloodbank.UtxoEntry {
             value: 100_000i64,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.written.ScriptBuf.from_slice(spk_op1.view_of()),
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk_op1.view_of()),
         })
         let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
         let ss = Vec.new<u8>()

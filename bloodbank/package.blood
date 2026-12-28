@@ -1,7 +1,7 @@
 /// Pruned two-tier generational UTXO store ("written in blood"):
 /// hot RAM Map + immutable mmap_ro_fd cold segments + compact spent bitset + atomic manifest.
 Package {
-    name: "written"
+    name: "bloodbank"
     caps: [.Fs, .Scheduler]
     deps: [
         Dep { name: "wire" }

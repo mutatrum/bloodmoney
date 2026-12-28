@@ -1,4 +1,4 @@
-namespace btc.written;
+namespace btc.bloodbank;
 
 priv fn make_outpoint(id: u32, vout: u32) -> btc.wire.OutPoint {
     let txid: [u8; 32] = [0u8; 32]

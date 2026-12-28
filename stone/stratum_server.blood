@@ -409,7 +409,7 @@ priv fn handle_submit_share(
     mut srv: StratumServer,
     c_idx: u64,
     share: SubmitShare,
-    mut cs: btc.badblood.ChainState,
+    mut cs: btc.pulse.ChainState,
     mut mp: btc.newblood.Mempool,
     halving_interval: u32,
     block_flags: btc.bloodtest.BlockFlags,
@@ -556,7 +556,7 @@ priv fn handle_submit_share(
 /// flushes replies, and prunes closed connections). Returns any solved blocks connected to `cs`.
 pub fn StratumServer.poll_once(
     mut srv: StratumServer,
-    mut cs: btc.badblood.ChainState,
+    mut cs: btc.pulse.ChainState,
     mut mp: btc.newblood.Mempool,
     halving_interval: u32,
     block_flags: btc.bloodtest.BlockFlags,
