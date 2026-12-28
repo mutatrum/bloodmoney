@@ -1,0 +1,129 @@
+namespace btc.stone;
+
+priv fn make_test_tx(
+    prev_txid: [u8; 32],
+    prev_vout: u32,
+    out_value: i64,
+    sequence: u32,
+    lock_time: u32,
+) -> btc.wire.Tx {
+    let ss = Vec.new<u8>()
+    ss.push(0x51u8) // OP_1
+    let ins = Vec.new<btc.wire.TxIn>()
+    ins.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: prev_txid, vout: prev_vout },
+        script_sig: move ss,
+        sequence,
+        witness: Vec.new<Vec<u8>>(),
+    })
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8) // OP_1
+    let outs = Vec.new<btc.wire.TxOut>()
+    outs.push(btc.wire.TxOut { value: out_value, script_pubkey: move spk })
+    btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time }
+}
+
+priv fn seed_utxo(mut cs: btc.badblood.ChainState, txid_byte: u8, value: i64) -> btc.wire.OutPoint {
+    let op = btc.wire.OutPoint { txid: [txid_byte; 32], vout: 0u32 }
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8) // OP_1
+    cs.utxo.put(
+        op,
+        btc.written.UtxoEntry {
+            value,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: btc.written.ScriptBuf.from_slice(spk.view_of()),
+        },
+    )
+    op
+}
+
+test "BlockTemplate packs CPFP packages topologically, respects weight/finality, and connects cleanly" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let cs = btc.badblood.ChainState.open("stone_utxo", 100u64, 288u64)?
+        defer cs.close()
+
+        // Connect regtest genesis tip state on ChainState so next block is height 1.
+        cs.tip_hash = hc.tip_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+
+        let op_p = seed_utxo(mut cs, 0x11u8, 100_000i64)
+        let op_m = seed_utxo(mut cs, 0x22u8, 100_000i64)
+        let op_f = seed_utxo(mut cs, 0x33u8, 100_000i64)
+
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        let sflags = btc.bloodtest.ScriptFlags.genesis()
+
+        // 1. Low-fee parent P (fee=200) + high-fee CPFP child C (fee=10,000) -> package fee 10,200.
+        let tx_p = make_test_tx(op_p.txid, 0u32, 99_800i64, 0xffff_ffffu32, 0u32)
+        let id_p = mp.accept_tx(tx_p, cs, sflags, 1_700_000_000u64)?
+        let tx_c = make_test_tx(id_p, 0u32, 89_800i64, 0xffff_ffffu32, 0u32)
+        let id_c = mp.accept_tx(tx_c, cs, sflags, 1_700_000_001u64)?
+
+        // 2. Medium-fee standalone tx M (fee=2,000) -> lower than CPFP package [P, C].
+        let tx_m = make_test_tx(op_m.txid, 0u32, 98_000i64, 0xffff_ffffu32, 0u32)
+        let id_m = mp.accept_tx(tx_m, cs, sflags, 1_700_000_002u64)?
+
+        // 3. Time-locked tx F (lock_time = genesis.time + 100 > tip MTP = genesis.time):
+        //    admitted at wall time genesis.time + 200, but BIP113 MTP check in
+        //    `build_block_template` must exclude it from the height-1 template!
+        let tx_f = make_test_tx(op_f.txid, 0u32, 95_000i64, 0xffff_fffeu32, params.genesis.time + 100u32)
+        let _id_f = mp.accept_tx(tx_f, cs, sflags, (params.genesis.time + 200u32).to_u64())?
+        assert mp.len() == 4u64
+
+        // Build full template at height 1.
+        let tpl = build_block_template(hc, cs, mp, params.genesis.time + 60u32, TemplateConfig.default())
+        assert tpl.height == 1u32
+        assert tpl.prev_block_hash == hc.tip_hash()
+        assert tpl.subsidy == 5_000_000_000i64
+        assert tpl.total_fees == 12_200i64 // 200 + 10,000 + 2,000 (tx_f excluded!)
+        assert tpl.coinbase_value == 5_000_012_200i64
+        assert tpl.default_witness_commitment.len() == 38u64
+        assert tpl.txs.len() == 3u64
+
+        // CPFP package [P, C] must come first in parent-before-child order, then M.
+        assert tpl.txs[0u64].txid == id_p
+        assert tpl.txs[0u64].depends.is_empty()
+        assert tpl.txs[1u64].txid == id_c
+        assert tpl.txs[1u64].depends.len() == 1u64
+        assert tpl.txs[1u64].depends[0u64] == 1u64
+        assert tpl.txs[2u64].txid == id_m
+        assert tpl.txs[2u64].depends.is_empty()
+
+        // Tight weight budget: fits [P, C] (2 txs) but excludes M.
+        let two_tx_weight = tpl.txs[0u64].weight + tpl.txs[1u64].weight
+        let tight_cfg = TemplateConfig {
+            max_weight: 4_000u64 + two_tx_weight,
+            coinbase_reserve_weight: 4_000u64,
+            max_sigops: DEFAULT_BLOCK_MAX_SIGOPS,
+            min_tx_feerate: DEFAULT_MIN_TEMPLATE_FEERATE,
+        }
+        let tpl_tight = build_block_template(hc, cs, mp, params.genesis.time + 60u32, tight_cfg)
+        assert tpl_tight.txs.len() == 2u64
+        assert tpl_tight.txs[0u64].txid == id_p
+        assert tpl_tight.txs[1u64].txid == id_c
+        assert tpl_tight.total_fees == 10_200i64
+
+        // Assemble full candidate block (BIP34 coinbase + BIP141 witness commitment + Merkle root)
+        // and verify it passes full `ChainState.connect_block` consensus checks!
+        let payout = Vec.new<u8>()
+        payout.push(0x51u8)
+        let extra = Vec.new<u8>()
+        extra.push(0x42u8)
+        extra.push(0x4du8)
+        let block = tpl.assemble_block(payout.view_of(), extra.view_of(), 0u32)
+
+        let bflags = btc.bloodtest.BlockFlags.consensus_all()
+        let _events = cs.connect_block(block, 1u32, 150u32, bflags, true)?
+        assert cs.tip_height == 1u32
+
+        // Mempool confirmation eviction removes P, C, M and leaves only future-locked F.
+        mp.on_block_connected(block)
+        assert mp.len() == 1u64
+    }
+}

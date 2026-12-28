@@ -1,0 +1,332 @@
+/// Block template builder (`btc.stone`):
+/// Packs highest ancestor-feerate mempool packages within BIP141 weight and sigops limits,
+/// enforces BIP113 finality at `tip + 1`, computes BIP141 witness commitment, and builds
+/// complete BIP34+BIP141 candidate blocks for mining and `submitblock`.
+namespace btc.stone;
+
+pub const DEFAULT_BLOCK_MAX_WEIGHT: u64 = 4_000_000u64
+pub const DEFAULT_COINBASE_RESERVE_WEIGHT: u64 = 4_000u64
+pub const DEFAULT_BLOCK_MAX_SIGOPS: u64 = 80_000u64
+pub const DEFAULT_BLOCK_VERSION: i32 = 0x2000_0000i32
+pub const DEFAULT_MIN_TEMPLATE_FEERATE: u64 = 1_000u64 // 1,000 sat/kvB (1 sat/vB)
+
+/// Configuration limits for block template assembly.
+@derive(Copy, std.Eq, std.Show)
+pub struct TemplateConfig {
+    pub max_weight: u64,
+    pub coinbase_reserve_weight: u64,
+    pub max_sigops: u64,
+    pub min_tx_feerate: u64,
+}
+
+pub fn TemplateConfig.default() -> TemplateConfig {
+    TemplateConfig {
+        max_weight: DEFAULT_BLOCK_MAX_WEIGHT,
+        coinbase_reserve_weight: DEFAULT_COINBASE_RESERVE_WEIGHT,
+        max_sigops: DEFAULT_BLOCK_MAX_SIGOPS,
+        min_tx_feerate: DEFAULT_MIN_TEMPLATE_FEERATE,
+    }
+}
+
+/// A single mempool transaction selected for inclusion in a `BlockTemplate`.
+pub struct TemplateTx {
+    pub tx: btc.wire.Tx,
+    pub txid: [u8; 32],
+    pub wtxid: [u8; 32],
+    pub fee: i64,
+    pub weight: u64,
+    pub sigops: u64,
+    /// 1-based indices into `BlockTemplate.txs` of in-template parent transactions (BIP22/23).
+    pub depends: Vec<u64>,
+}
+
+/// Complete block template ready for BIP22/23 `getblocktemplate`, Stratum, or local mining.
+pub struct BlockTemplate {
+    pub version: i32,
+    pub prev_block_hash: [u8; 32],
+    pub height: u32,
+    pub bits: u32,
+    pub target: uint.U256,
+    pub cur_time: u32,
+    pub min_time: u32,
+    pub subsidy: i64,
+    pub total_fees: i64,
+    pub coinbase_value: i64,
+    pub total_weight: u64,
+    pub total_sigops: u64,
+    pub txs: Vec<TemplateTx>,
+    /// 32-byte `sha256d(wtxid_merkle_root || 0x00*32)` commitment hash.
+    pub witness_commitment_hash: [u8; 32],
+    /// 38-byte BIP141 `OP_RETURN <36B: aa21a9ed || witness_commitment_hash>` scriptPubKey.
+    pub default_witness_commitment: Vec<u8>,
+}
+
+/// Recursively collects unincluded mempool ancestors of `key` in parent-before-child DFS order.
+priv fn collect_unincluded_package(
+    mp: btc.newblood.Mempool,
+    key: uint.U256,
+    included: Map<uint.U256, u64>,
+    mut visited: Map<uint.U256, bool>,
+    mut out: Vec<uint.U256>,
+) {
+    if included.get_view(key) is .Some(_) { return }
+    if visited.get_view(key) is .Some(_) { return }
+    let _ = visited.insert(key, true)
+    if mp.entries.get_view(key) is .Some(e) {
+        let parents = e.parents.clone()
+        for p in parents {
+            let pk = uint.U256.from_le_bytes(p)
+            collect_unincluded_package(mp, pk, included, mut visited, mut out)
+        }
+        out.push(key)
+    }
+}
+
+/// Computes the 32-byte BIP141 witness commitment hash and its 38-byte `OP_RETURN` scriptPubKey.
+pub fn compute_witness_commitment(txs: [TemplateTx]) -> ([u8; 32], Vec<u8>) {
+    let wtxids = Vec.with_capacity< [u8; 32] >(txs.len + 1u64)
+    wtxids.push([0u8; 32]) // Coinbase wtxid is defined as 32 zero bytes in BIP141.
+    for t in txs {
+        wtxids.push(t.wtxid)
+    }
+    let wroot = btc.wire.compute_merkle_root(wtxids.view_of()).root
+    let pre: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        pre[i] = wroot[i]
+    }
+    let commit = btc.wire.sha256d(pre)
+    let script = Vec.with_capacity<u8>(38u64)
+    script.push(0x6au8) // OP_RETURN
+    script.push(0x24u8) // PUSH 36 bytes
+    script.push(0xaau8)
+    script.push(0x21u8)
+    script.push(0xa9u8)
+    script.push(0xedu8)
+    for i in 0u64..32u64 {
+        script.push(commit[i])
+    }
+    (commit, script)
+}
+
+priv fn halving_interval_for_chain(id: btc.bloodline.ChainId) -> u32 {
+    match id {
+        btc.bloodline.ChainId.Regtest => 150u32,
+        _ => 210_000u32,
+    }
+}
+
+/// Builds a consensus-valid `BlockTemplate` at `chainstate.tip_height + 1` by greedily packing
+/// the highest ancestor-feerate packages from `mempool`.
+pub fn build_block_template(
+    header_chain: btc.bloodline.HeaderChain,
+    chainstate: btc.badblood.ChainState,
+    mempool: btc.newblood.Mempool,
+    cur_time_sec: u32,
+    cfg: TemplateConfig,
+) -> BlockTemplate {
+    let next_height = chainstate.tip_height + 1u32
+    let mtp = if !header_chain.nodes.is_empty() && header_chain.tip_hash() == chainstate.tip_hash {
+        header_chain.median_time_past(header_chain.best_idx)
+    } else if !chainstate.block_times.is_empty() {
+        btc.bloodtest.mtp_at_height(chainstate.block_times.view_of(), chainstate.tip_height)
+    } else {
+        0u32
+    }
+    let min_time = mtp + 1u32
+    let cur_time = if cur_time_sec < min_time { min_time } else { cur_time_sec }
+    let bits = if !header_chain.nodes.is_empty() {
+        header_chain.expected_bits(header_chain.best_idx, cur_time)
+    } else {
+        header_chain.params.pow_limit_bits
+    }
+    let target = btc.bloodline.compact_to_target(bits).target
+    let subsidy = btc.bloodtest.block_subsidy(next_height, halving_interval_for_chain(header_chain.params.id))
+
+    let max_w = if cfg.max_weight == 0u64 { DEFAULT_BLOCK_MAX_WEIGHT } else { cfg.max_weight }
+    let reserve_w = if cfg.coinbase_reserve_weight >= max_w { 0u64 } else { cfg.coinbase_reserve_weight }
+    let tx_weight_budget = max_w - reserve_w
+    let max_sigops = if cfg.max_sigops == 0u64 { DEFAULT_BLOCK_MAX_SIGOPS } else { cfg.max_sigops }
+
+    let candidates = mempool.top_by_ancestor_feerate()
+    let included = Map.new<uint.U256, u64>()
+    let txs = Vec.new<TemplateTx>()
+    let total_weight = reserve_w
+    let total_sigops = 0u64
+    let total_fees = 0i64
+
+    for cand in candidates {
+        let cand_key = uint.U256.from_le_bytes(cand.txid)
+        if included.get_view(cand_key) is .Some(_) { continue }
+
+        let visited = Map.new<uint.U256, bool>()
+        let pkg_keys = Vec.new<uint.U256>()
+        collect_unincluded_package(mempool, cand_key, included, mut visited, mut pkg_keys)
+        if pkg_keys.is_empty() { continue }
+
+        let pkg_weight = 0u64
+        let pkg_sigops = 0u64
+        let pkg_fee = 0i64
+        let pkg_ok = true
+
+        for pk in pkg_keys {
+            match mempool.entries.get_view(pk) {
+                .Some(e) => {
+                    // BIP113: check nLockTime finality against tip MTP.
+                    if !btc.bloodtest.is_final_tx(e.tx, next_height, mtp) {
+                        pkg_ok = false
+                        break
+                    }
+                    pkg_weight = pkg_weight + e.weight
+                    pkg_sigops = pkg_sigops + e.sigop_cost
+                    pkg_fee = pkg_fee + e.fee
+                },
+                .None => {
+                    pkg_ok = false
+                    break
+                },
+            }
+        }
+        if !pkg_ok { continue }
+
+        let used_tx_weight = total_weight - reserve_w
+        if used_tx_weight + pkg_weight > tx_weight_budget { continue }
+        if total_sigops + pkg_sigops > max_sigops { continue }
+
+        // Enforce minimum package feerate floor (sat/kvB).
+        let pkg_vsize = (pkg_weight + 3u64) / 4u64
+        let min_pkg_fee = ((pkg_vsize * cfg.min_tx_feerate + 999u64) / 1000u64).to_i64()
+        if pkg_fee < min_pkg_fee { continue }
+
+        // Commit package in parent-before-child topological order.
+        for pk in pkg_keys {
+            if mempool.entries.get_view(pk) is .Some(e) {
+                let deps = Vec.new<u64>()
+                for p in e.parents {
+                    let p_key = uint.U256.from_le_bytes(p)
+                    if included.get_view(p_key) is .Some(idx_v) {
+                        deps.push(idx_v.to_owned())
+                    }
+                }
+                let one_based = txs.len() + 1u64
+                let _ = included.insert(pk, one_based)
+                txs.push(TemplateTx {
+                    tx: e.tx.clone(),
+                    txid: e.txid,
+                    wtxid: e.wtxid,
+                    fee: e.fee,
+                    weight: e.weight,
+                    sigops: e.sigop_cost,
+                    depends: move deps,
+                })
+                total_weight = total_weight + e.weight
+                total_sigops = total_sigops + e.sigop_cost
+                total_fees = total_fees + e.fee
+            }
+        }
+    }
+
+    let (witness_commitment_hash, default_witness_commitment) = compute_witness_commitment(txs.view_of())
+
+    BlockTemplate {
+        version: DEFAULT_BLOCK_VERSION,
+        prev_block_hash: chainstate.tip_hash,
+        height: next_height,
+        bits,
+        target,
+        cur_time,
+        min_time,
+        subsidy,
+        total_fees,
+        coinbase_value: subsidy + total_fees,
+        total_weight,
+        total_sigops,
+        txs,
+        witness_commitment_hash,
+        default_witness_commitment,
+    }
+}
+
+/// Builds a consensus-valid BIP34 + BIP141 coinbase transaction paying `tpl.coinbase_value`
+/// to `payout_script` and embedding `extra_nonce` in `scriptSig`.
+pub fn BlockTemplate.build_coinbase(
+    tpl: BlockTemplate,
+    payout_script: [u8],
+    extra_nonce: [u8],
+) -> btc.wire.Tx {
+    let sig = btc.bloodtest.encode_bip34_height(tpl.height)
+    for b in extra_nonce {
+        sig.push(b)
+    }
+    // Consensus requires coinbase scriptSig length in [2, 100] bytes.
+    while sig.len() < 2u64 {
+        sig.push(0x00u8)
+    }
+    if sig.len() > 100u64 {
+        let trimmed = Vec.with_capacity<u8>(100u64)
+        for i in 0u64..100u64 { trimmed.push(sig[i]) }
+        sig = move trimmed
+    }
+
+    let wit = Vec.new<Vec<u8>>()
+    let nonce32 = Vec.with_capacity<u8>(32u64)
+    for _ in 0u64..32u64 { nonce32.push(0u8) }
+    wit.push(move nonce32)
+
+    let inputs = Vec.new<btc.wire.TxIn>()
+    inputs.push(btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: 0xffff_ffffu32 },
+        script_sig: move sig,
+        sequence: 0xffff_ffffu32,
+        witness: move wit,
+    })
+
+    let outputs = Vec.new<btc.wire.TxOut>()
+    outputs.push(btc.wire.TxOut {
+        value: tpl.coinbase_value,
+        script_pubkey: payout_script.to_vec(),
+    })
+    outputs.push(btc.wire.TxOut {
+        value: 0i64,
+        script_pubkey: tpl.default_witness_commitment.clone(),
+    })
+
+    btc.wire.Tx {
+        version: 2i32,
+        inputs,
+        outputs,
+        lock_time: 0u32,
+    }
+}
+
+/// Assembles a complete `btc.wire.Block` (with BIP34+BIP141 coinbase, Merkle root, and `nonce`)
+/// ready for PoW mining or `ChainState.connect_block`.
+pub fn BlockTemplate.assemble_block(
+    tpl: BlockTemplate,
+    payout_script: [u8],
+    extra_nonce: [u8],
+    nonce: u32,
+) -> btc.wire.Block {
+    let cb = tpl.build_coinbase(payout_script, extra_nonce)
+    let cb_txid = cb.txid()
+
+    let txids = Vec.with_capacity<[u8; 32]>(tpl.txs.len() + 1u64)
+    txids.push(cb_txid)
+    let all_txs = Vec.with_capacity<btc.wire.Tx>(tpl.txs.len() + 1u64)
+    all_txs.push(move cb)
+
+    for t in tpl.txs {
+        txids.push(t.txid)
+        all_txs.push(t.tx.clone())
+    }
+
+    let mroot = btc.wire.compute_merkle_root(txids.view_of()).root
+    let header = btc.wire.Header {
+        version: tpl.version,
+        prev_block: tpl.prev_block_hash,
+        merkle_root: mroot,
+        time: tpl.cur_time,
+        bits: tpl.bits,
+        nonce,
+    }
+    btc.wire.Block { header, txs: move all_txs }
+}

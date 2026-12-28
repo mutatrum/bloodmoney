@@ -1,5 +1,5 @@
 /// bloodmoney: Bitcoin full node (IBD-focused) in Blood.
 Workspace {
     toolchain: "0.0.25"
-    members: ["wire", "bloodline", "bloodtest", "written", "badblood", "newblood", "veins", "node"]
+    members: ["wire", "bloodline", "bloodtest", "written", "badblood", "newblood", "stone", "veins", "node"]
 }

@@ -1,0 +1,16 @@
+/// Mining backend (`stone`):
+/// Block template assembly (CPFP ancestor-package packing, BIP34 coinbase, BIP141 witness
+/// commitment, difficulty target) and miner interfaces.
+Package {
+    name: "stone"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "wire" }
+        Dep { name: "bloodline", caps: [.Fs] }
+        Dep { name: "bloodtest", allow_ffi: true }
+        Dep { name: "written", caps: [.Fs, .Scheduler] }
+        Dep { name: "badblood", caps: [.Fs, .Scheduler] }
+        Dep { name: "newblood", caps: [.Fs, .Scheduler] }
+        Dep { name: "uint", source: .Blood }
+    ]
+}
