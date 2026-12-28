@@ -1760,16 +1760,12 @@ priv fn store_needs_compaction(segments: [ColdSegment]) -> bool {
         || (total_coins > 0u64 && total_spent * 10u64 >= total_coins * 4u64)
 }
 
-/// Multi-level size-tiered k-way streaming compaction:
-/// Walks from the oldest segment forward, leaving any healthy tier (`< 40%` spent and
-/// `live >= 2 * sum(live of newer tiers)`) completely untouched on disk. Only the
-/// smaller/staler suffix `segments[start_seg..]` is merged, cutting write amplification
-/// from O(N^2) snowballing down to ~3x-5x.
-/// Always unlinks superseded segment files after `MANIFEST` commits atomically.
-pub fn GenUtxoStore.compact(mut store: GenUtxoStore) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
-    if store.segments.is_empty() { return }
+priv fn GenUtxoStore.compact_from(mut store: GenUtxoStore, start_seg: u64) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    if store.segments.is_empty() || start_seg >= store.segments.len() { return }
 
-    let start_seg = choose_compaction_start(store.segments.view_of())
+    for i in start_seg..store.segments.len() {
+        advise_map_quiet(store.segments[i].map, std.MmapAdvice.Sequential)
+    }
 
     let new_id = store.next_seg_id
     store.next_seg_id = store.next_seg_id + 1u64
@@ -1783,6 +1779,7 @@ pub fn GenUtxoStore.compact(mut store: GenUtxoStore) needs { std.sys.Fs } fails 
         if idx < start_seg {
             kept.push_linear(move seg)
         } else {
+            advise_map_quiet(seg.map, std.MmapAdvice.DontNeed)
             obsolete_ids.push(seg.id)
             seg.close_quiet()
         }
@@ -1802,6 +1799,24 @@ pub fn GenUtxoStore.compact(mut store: GenUtxoStore) needs { std.sys.Fs } fails 
         remove_file_quiet(seg_bin_path(store.dir, oid))
         remove_file_quiet(seg_bits_path(store.dir, oid))
     }
+}
+
+/// Multi-level size-tiered k-way streaming compaction:
+/// Walks from the oldest segment forward, leaving any healthy tier (`< 40%` spent and
+/// `live >= 2 * sum(live of newer tiers)`) completely untouched on disk. Only the
+/// smaller/staler suffix `segments[start_seg..]` is merged, cutting write amplification
+/// from O(N^2) snowballing down to ~3x-5x.
+/// Always unlinks superseded segment files after `MANIFEST` commits atomically.
+pub fn GenUtxoStore.compact(mut store: GenUtxoStore) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    if store.segments.is_empty() { return }
+    let start_seg = choose_compaction_start(store.segments.view_of())
+    store.compact_from(start_seg)?
+}
+
+/// Full compaction: merges ALL cold segments (`0..len`) into a single `WSEG0004` base segment
+/// with zero spent dead bytes, zero Bloom RAM, and exact `written_txs` hash-table sizing.
+pub fn GenUtxoStore.compact_all(mut store: GenUtxoStore) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    store.compact_from(0u64)?
 }
 
 /// Applies a completed background `CompactionResult`: replays any spent/restored bit flips

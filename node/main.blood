@@ -129,6 +129,39 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
         std.sys.IoError { .. } => false,
     }
 
+    let compact_only = match std.sys.Env.var("BLOODMONEY_COMPACT") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+    if compact_only {
+        let t0 = std.sys.Clock.now()
+        let cs = try {
+            btc.pulse.ChainState.open(utxo_dir, 200_000u64, btc.pulse.DEFAULT_MAX_UNDO_DEPTH)?
+        } catch {
+            _ => {
+                std.sys.Stdio.write_out("Failed to open UTXO store in $utxo_dir\n")?
+                return 1u8
+            },
+        }
+        defer cs.close()
+        let before_segs = cs.utxo.segments.len()
+        std.sys.Stdio.write_out("Compacting UTXO store ($before_segs cold segs, tip=${cs.tip_height}) into a single WSEG0004 segment...\n")?
+        let ok = try {
+            cs.utxo.compact_all()?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok {
+            std.sys.Stdio.write_out("UTXO compaction failed.\n")?
+            return 1u8
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let final_live = if cs.utxo.segments.is_empty() { 0u64 } else { cs.utxo.segments[0u64].count - cs.utxo.segments[0u64].spent_count }
+        std.sys.Stdio.write_out("Compaction complete: ${cs.utxo.segments.len()} cold seg, $final_live live UTXOs in ${elapsed_ms}ms.\n")?
+        return 0u8
+    }
+
     let addrs = Vec.new<std.sys.SocketAddr>()
     if std.sys.Env.var("BLOODMONEY_PEERS") is .Some(raw_peers) {
         parse_peer_list(raw_peers, mut addrs)
@@ -417,6 +450,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         header_chain.save_to_file(headers_path)?
                         let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
                         std.sys.Stdio.write_out("IBD complete: headers=${stats.headers_synced} blocks=${stats.blocks_connected} txs=${stats.total_txs} tip=${stats.tip_height} ($tip_hex)\n")?
+                        let at_tip = cs.tip_height >= header_chain.tip_height() && header_chain.tip_height() > 0u32
+                        let has_old_seg = for i in 0u64..cs.utxo.segments.len() {
+                            if cs.utxo.segments[i].version < 4u8 { break true }
+                        } else {
+                            false
+                        }
+                        if at_tip && stats.blocks_connected > 0u64 && (btc.veins.ShutdownSignal.requested() is .None)
+                            && (cs.utxo.segments.len() > 1u64 || has_old_seg)
+                        {
+                            let ct0 = std.sys.Clock.now()
+                            let before_segs = cs.utxo.segments.len()
+                            std.sys.Stdio.write_out("Reached chain tip: compacting $before_segs cold seg(s) into a single WSEG0004 segment...\n")?
+                            cs.utxo.compact_all()?
+                            let cms = (std.sys.Clock.now() - ct0) / 1_000_000u64
+                            let final_live = if cs.utxo.segments.is_empty() { 0u64 } else { cs.utxo.segments[0u64].count - cs.utxo.segments[0u64].spent_count }
+                            std.sys.Stdio.write_out("Tip compaction complete: ${cs.utxo.segments.len()} cold seg, $final_live live UTXOs in ${cms}ms.\n")?
+                        }
                         let stratum_tcp_env = std.sys.Env.var("BLOODMONEY_STRATUM_TCP") ?? ""
                         let stratum_unix_env = std.sys.Env.var("BLOODMONEY_STRATUM_UNIX") ?? ""
                         let stratum_payout_hex = std.sys.Env.var("BLOODMONEY_STRATUM_PAYOUT") ?? ""
