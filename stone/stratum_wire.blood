@@ -267,7 +267,11 @@ priv fn read_text_slot(
     let raw = read_data_slot(buf, ptr_base_word, ptr_words, slot_idx, total_words)?
     if raw.is_empty() { return "" }
     if raw[raw.len() - 1u64] != 0u8 { fail StratumWireError.InvalidText }
-    let s_bytes = raw.view_of()[0u64..raw.len() - 1u64].to_vec()
+    let s_len = raw.len() - 1u64
+    for i in 0u64..s_len {
+        if raw[i] == 0u8 { fail StratumWireError.InvalidText }
+    }
+    let s_bytes = raw.view_of()[0u64..s_len].to_vec()
     match try std.text.from_utf8(s_bytes) {
         .Ok(s) => s,
         .Err(_) => fail StratumWireError.InvalidText,

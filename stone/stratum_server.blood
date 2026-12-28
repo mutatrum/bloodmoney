@@ -14,9 +14,15 @@ priv const VARDIFF_LOW_INTERVAL_NS: u64 = 5_000_000_000u64     // 0.5x target ->
 priv const VARDIFF_HIGH_INTERVAL_NS: u64 = 17_500_000_000u64   // 1.75x target -> step down diff
 priv const VARDIFF_RETARGET_COOLDOWN_NS: u64 = 30_000_000_000u64 // 30s cooldown
 priv const VARDIFF_DROUGHT_NS: u64 = 60_000_000_000u64         // 60s silence lifeline
+priv const VARDIFF_FAST_BURST_NS: u64 = 1_000_000_000u64       // <1s avg bypasses 30s cooldown
 priv const VARDIFF_MIN_SHARES: u64 = 4u64
 priv const MAX_ACTIVE_TARGETS: u64 = 8u64
 priv const STRATUM_MAX_TX_BUF_BYTES: u64 = 4_194_304u64        // 4 MiB per-client outbound buffer cap
+priv const STRATUM_MAX_CONNECTIONS: u64 = 64u64
+priv const STRATUM_HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000u64 // 10s handshake timeout
+priv const STRATUM_MAX_IDENTITY_BYTES: u64 = 64u64
+priv const STRATUM_MAX_AGENT_BYTES: u64 = 128u64
+priv const STRATUM_MAX_FRAMES_PER_TICK: u64 = 64u64
 
 /// Bounded two-generation duplicate share filter (O(1) RAM cap even under floods, matching Core/rbitcoin-sl).
 pub struct DuplicateShareFilter {
@@ -247,7 +253,7 @@ pub fn compute_initial_target(
     }
     // target = 2^256 / (nominal_hash_rate * 15) ~= U256.MAX / (H * 15)
     let denom_u64 = if nominal_hash_rate > 1_000_000_000_000_000_000u64 {
-        1_000_000_000_000_000_000u64
+        15_000_000_000_000_000_000u64
     } else {
         nominal_hash_rate * 15u64
     }
@@ -267,6 +273,7 @@ pub fn compute_initial_target(
 pub struct StratumJobRecord {
     pub job: MiningJob,
     pub tpl: BlockTemplate,
+    pub created_ns: u64,
 }
 
 /// Single connected Stratum Local miner/proxy session.
@@ -579,7 +586,13 @@ pub fn StratumServer.accept_pending(mut srv: StratumServer) needs { std.sys.Net,
     if move tcp is .Some(l) {
         loop {
             match try std.sys.Net.accept_nonblocking(l) {
-                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target, now_ns)),
+                .Ok(cfd) => {
+                    if srv.clients.len() >= STRATUM_MAX_CONNECTIONS {
+                        std.sys.Net.close_quiet(move cfd)
+                    } else {
+                        srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target, now_ns))
+                    }
+                },
                 .Err(_) => break,
             }
         }
@@ -590,7 +603,13 @@ pub fn StratumServer.accept_pending(mut srv: StratumServer) needs { std.sys.Net,
     if move unix is .Some(u) {
         loop {
             match try std.sys.Net.accept_nonblocking(u) {
-                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target, now_ns)),
+                .Ok(cfd) => {
+                    if srv.clients.len() >= STRATUM_MAX_CONNECTIONS {
+                        std.sys.Net.close_quiet(move cfd)
+                    } else {
+                        srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target, now_ns))
+                    }
+                },
                 .Err(_) => break,
             }
         }
@@ -617,18 +636,21 @@ pub fn StratumServer.update_template(
         srv.dup_filter.clear()
     }
 
-    // Drop jobs from older tips if we exceeded MAX_RETAINED_JOBS.
-    srv.jobs.push(StratumJobRecord { job: move job, tpl: tpl.clone() })
-    if srv.jobs.len() > MAX_RETAINED_JOBS {
-        let trimmed = Vec.with_capacity<StratumJobRecord>(MAX_RETAINED_JOBS)
-        let start = srv.jobs.len() - MAX_RETAINED_JOBS
-        for i in start..srv.jobs.len() {
-            trimmed.push(srv.jobs[i].clone())
+    let now_ns = std.sys.Clock.now()
+    // Retain jobs up to EXTRANONCE_QUARANTINE_NS (120s) and MAX_RETAINED_JOBS (always keeping newest).
+    srv.jobs.push(StratumJobRecord { job: move job, tpl: tpl.clone(), created_ns: now_ns })
+    let kept_jobs = Vec.with_capacity<StratumJobRecord>(srv.jobs.len())
+    let last_j = srv.jobs.len() - 1u64
+    let min_keep = if srv.jobs.len() > MAX_RETAINED_JOBS { srv.jobs.len() - MAX_RETAINED_JOBS } else { 0u64 }
+    for i in min_keep..srv.jobs.len() {
+        let fresh = now_ns < srv.jobs[i].created_ns || (now_ns - srv.jobs[i].created_ns) <= EXTRANONCE_QUARANTINE_NS
+        if i == last_j || fresh {
+            kept_jobs.push(srv.jobs[i].clone())
         }
-        srv.jobs = move trimmed
     }
+    srv.jobs = move kept_jobs
 
-    srv.last_broadcast_ns = std.sys.Clock.now()
+    srv.last_broadcast_ns = now_ns
     for i in 0u64..srv.clients.len() {
         if srv.clients[i].registered && !srv.clients[i].dead {
             srv.clients[i].queue_raw(frame.view_of())
@@ -688,12 +710,13 @@ pub fn maybe_retarget_on_share(
     if c.window_shares < VARDIFF_MIN_SHARES {
         return
     }
-    if now_ns < c.last_retarget_ns || (now_ns - c.last_retarget_ns) < VARDIFF_RETARGET_COOLDOWN_NS {
+    let elapsed_ns = if now_ns > c.window_start_ns { now_ns - c.window_start_ns } else { 1u64 }
+    let avg_ns = elapsed_ns / c.window_shares
+    let fast_burst = avg_ns < VARDIFF_FAST_BURST_NS
+    if !fast_burst && (now_ns < c.last_retarget_ns || (now_ns - c.last_retarget_ns) < VARDIFF_RETARGET_COOLDOWN_NS) {
         return
     }
 
-    let elapsed_ns = if now_ns > c.window_start_ns { now_ns - c.window_start_ns } else { 1u64 }
-    let avg_ns = elapsed_ns / c.window_shares
     let new_t = c.target
     let should_update = false
 
@@ -716,13 +739,14 @@ pub fn maybe_retarget_on_share(
         let max_step = scale_target(c.target, 4u64, 1u64)
         new_t = clamp_target(damped, c.target, max_step)
         should_update = true
-    } else if c.window_max_hash > uint.U256.ZERO {
-        // BIP Section 6.1 Pareto observed-diff floor ramp:
-        // If downstream intermediary filters shares far above D_up, ramp D_up toward
-        // ((N - 1) / N) * min(H_i) (in target space: window_max_hash * N / (N - 1)).
+    }
+
+    // BIP Section 6.1 Pareto observed-diff floor ramp for undeclared/proxy sessions (`nominal == 0`):
+    // runs unconditionally alongside cadence retargeting and takes min(new_t, pareto_t).
+    if c.nominal_hash_rate == 0u64 && c.window_max_hash > uint.U256.ZERO {
         let pareto_t = scale_target(c.window_max_hash, c.window_shares, c.window_shares - 1u64)
         let half_cur = scale_target(c.target, 1u64, 2u64)
-        if pareto_t < half_cur {
+        if pareto_t < half_cur && pareto_t < new_t {
             new_t = pareto_t
             should_update = true
         }
@@ -732,11 +756,11 @@ pub fn maybe_retarget_on_share(
         let clamped = clamp_target(new_t, nbits_target, max_share_target)
         if clamped != c.target {
             c.issue_target(clamped)
-            c.window_shares = 0u64
-            c.window_start_ns = now_ns
-            c.last_retarget_ns = now_ns
-            c.window_max_hash = uint.U256.ZERO
         }
+        c.window_shares = 0u64
+        c.window_start_ns = now_ns
+        c.last_retarget_ns = now_ns
+        c.window_max_hash = uint.U256.ZERO
     }
 }
 
@@ -754,13 +778,8 @@ priv fn handle_submit_share(
     block_flags: btc.bloodtest.BlockFlags,
 ) -> Option<btc.wire.Block> needs { std.sys.Fs, std.tasks.Tasks, btc.bloodtest.Sigs } {
     if !srv.clients[c_idx].registered {
-        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
-            share_id: share.share_id,
-            job_id: share.job_id,
-            status: ShareStatus.Rejected,
-            block_found: false,
-            reason: "not-registered",
-        }))
+        // BIP Section 1.2/2.1: SubmitShare before RegisterRequest closes the connection.
+        srv.clients[c_idx].dead = true
         return .None
     }
 
@@ -1026,8 +1045,18 @@ pub fn StratumServer.poll_once(
         srv.clients[ci].drain_rx()
         if srv.clients[ci].dead { continue }
 
-        // Parse as many complete single-segment Cap'n Proto frames as available.
-        loop {
+        // Enforce 10s handshake timeout for unregistered connections.
+        if !srv.clients[ci].registered
+            && now_ns >= srv.clients[ci].window_start_ns
+            && (now_ns - srv.clients[ci].window_start_ns) >= STRATUM_HANDSHAKE_TIMEOUT_NS
+        {
+            srv.clients[ci].dead = true
+            continue
+        }
+
+        // Parse up to STRATUM_MAX_FRAMES_PER_TICK complete frames per client per tick.
+        let frames_this_tick = 0u64
+        while frames_this_tick < STRATUM_MAX_FRAMES_PER_TICK {
             let avail = srv.clients[ci].rx_buf.len() - srv.clients[ci].rx_off
             if avail < 8u64 { break }
             let hdr_slice = srv.clients[ci].rx_buf.view_of()[srv.clients[ci].rx_off..srv.clients[ci].rx_off + 8u64]
@@ -1048,11 +1077,15 @@ pub fn StratumServer.poll_once(
                 },
             }
             srv.clients[ci].rx_off = srv.clients[ci].rx_off + frame_len
+            frames_this_tick = frames_this_tick + 1u64
 
             match msg {
                 StratumMessage.RegisterRequest(req) => {
-                    if srv.clients[ci].registered {
-                        // BIP Section 2.1: client MUST NOT send RegisterRequest mid-session.
+                    if srv.clients[ci].registered
+                        || req.user_identity.len > STRATUM_MAX_IDENTITY_BYTES
+                        || req.user_agent.len > STRATUM_MAX_AGENT_BYTES
+                    {
+                        // BIP Section 2.1: duplicate RegisterRequest or oversized identity/agent closes connection.
                         srv.clients[ci].dead = true
                         break
                     }

@@ -88,8 +88,11 @@ priv fn min_fee_for_vsize(vsize: u64, feerate_sat_per_kvb: u64) -> i64 {
 }
 
 priv fn approx_entry_bytes(tx: btc.wire.Tx, weight: u64) -> u64 {
-    // Serialized size + Rust/Blood struct & map overhead (~320B base + 64B/input + 48B/output).
-    (weight / 4u64) + 320u64 + tx.inputs.len() * 64u64 + tx.outputs.len() * 48u64
+    // Include full witness bytes (not just vsize) + struct/map overhead (~320B base + 64B/in + 48B/out).
+    let raw = std.bytes.Bytes.new()
+    tx.encode(mut raw)
+    let _ = weight
+    raw.len() + 320u64 + tx.inputs.len() * 64u64 + tx.outputs.len() * 48u64
 }
 
 priv fn signals_bip125(tx: btc.wire.Tx) -> bool {
@@ -615,6 +618,32 @@ pub fn Mempool.accept_tx(
         fail MempoolError.FeeBelowMin { fee, min_fee: min_fee_for_vsize(vsize, mp.mempool_min_feerate) }
     }
     txid
+}
+
+/// Evicts any mempool transaction (and its descendants) whose confirmed inputs no longer
+/// exist in `chainstate.utxo` after a chain reorg.
+pub fn Mempool.evict_invalid_after_reorg(
+    mut mp: Mempool,
+    chainstate: btc.pulse.ChainState,
+) {
+    let bad = Vec.new<uint.U256>()
+    for (k, e) in mp.entries.entries() {
+        for inp in e.tx.inputs {
+            let pk = uint.U256.from_le_bytes(inp.prevout.txid)
+            if mp.entries.get_view(pk) is .Some(_) { continue }
+            let exists = match try chainstate.utxo.get(inp.prevout) {
+                .Ok(.Some(_)) => true,
+                _ => false,
+            }
+            if !exists {
+                bad.push(k)
+                break
+            }
+        }
+    }
+    for bk in bad {
+        remove_with_descendants(mut mp, bk)
+    }
 }
 
 /// Evicts confirmed transactions and any conflicting double-spends (plus their descendants)

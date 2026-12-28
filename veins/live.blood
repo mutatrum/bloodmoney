@@ -198,7 +198,9 @@ priv fn serve_getdata(
     let served_blk = 0u64
     let served_tx = 0u64
     let missing = Vec.new<InvVector>()
-    for inv in invs {
+    let max_items = if invs.len > 16u64 { 16u64 } else { invs.len }
+    for idx in 0u64..max_items {
+        let inv = invs[idx]
         let is_blk = inv.kind == MSG_BLOCK || inv.kind == MSG_WITNESS_BLOCK
         let is_tx = inv.kind == MSG_TX || inv.kind == MSG_WITNESS_TX
         if is_blk {
@@ -484,6 +486,7 @@ pub fn follow_tip_on_fds_with_stratum(
                         for rb in branch {
                             mempool.on_block_connected(rb)
                         }
+                        mempool.evict_invalid_after_reorg(chainstate)
                         for (bh, raw_b) in raws {
                             archive_put_if_some(mut archive_opt, bh, raw_b.view_of())?
                         }
