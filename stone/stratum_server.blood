@@ -1,0 +1,703 @@
+/// Native Stratum Local (`bip-stratum-local`) multi-client server supporting both
+/// Direct Framed TCP (`stratum-local://`, port `3332`) and Unix Domain Socket IPC
+/// (`stratum-local+unix://`) over the identical single-segment Cap'n Proto framing.
+namespace btc.stone;
+
+pub const STRATUM_DEFAULT_REFRESH_NS: u64 = 25_000_000_000u64 // 25s in-tip refresh (BIP Section 2.2)
+priv const MAX_RETAINED_JOBS: u64 = 16u64
+
+pub struct StratumConfig {
+    pub server_identity: str,
+    pub server_agent: str,
+    pub network_magic: u32,
+    pub template_graffiti: Vec<u8>,
+    /// Optional server-managed payout scriptPubKey. When empty, `unallocated_sats = total_sats`
+    /// and miners supply their own `minerVouts`.
+    pub payout_script: Vec<u8>,
+    pub graffiti_budget: u8,
+    pub coinbase_weight_budget: u32,
+    /// Upper bound on share target (typically `pow_limit` on regtest or diff-1 on mainnet).
+    pub max_share_target: uint.U256,
+}
+
+pub fn StratumConfig.for_chain(params: btc.bloodline.ChainParams) -> StratumConfig {
+    let magic = params.magic[0u64].to_u32()
+        | (params.magic[1u64].to_u32() << 8u32)
+        | (params.magic[2u64].to_u32() << 16u32)
+        | (params.magic[3u64].to_u32() << 24u32)
+    let graf = std.bytes.of_str("/bloodmoney/")
+    StratumConfig {
+        server_identity: "bloodmoney",
+        server_agent: "bloodmoney/0.1.0",
+        network_magic: magic,
+        template_graffiti: move graf,
+        payout_script: Vec.new<u8>(),
+        graffiti_budget: 32u8,
+        coinbase_weight_budget: 8000u32,
+        max_share_target: params.pow_limit,
+    }
+}
+
+priv fn encode_txout(mut out: std.bytes.Bytes, value: i64, script_pubkey: [u8]) {
+    out.push_u64_le(value.to_u64())
+    btc.wire.write_var_bytes(mut out, script_pubkey)
+}
+
+/// Converts a `BlockTemplate` into a broadcast `MiningJob` (zero per-client state).
+pub fn build_mining_job(job_id: u32, tpl: BlockTemplate, cfg: StratumConfig) -> MiningJob {
+    // BIP34 height push + "SL\xff" sigop shield (OP_3 + OP_PUSHDATA1 255) per BIP Section 4.1.
+    let head = btc.bloodtest.encode_bip34_height(tpl.height)
+    head.push(0x53u8)
+    head.push(0x4cu8)
+    head.push(0xffu8)
+
+    let vouts = std.bytes.Bytes.new()
+    let vout_count = 0u16
+    let unallocated = tpl.coinbase_value.to_u64()
+    if !cfg.payout_script.is_empty() {
+        encode_txout(mut vouts, tpl.coinbase_value, cfg.payout_script.view_of())
+        vout_count = vout_count + 1u16
+        unallocated = 0u64
+    }
+    encode_txout(mut vouts, 0i64, tpl.default_witness_commitment.view_of())
+    vout_count = vout_count + 1u16
+
+    let txids = Vec.with_capacity<[u8; 32]>(tpl.txs.len())
+    for t in tpl.txs {
+        txids.push(t.txid)
+    }
+    let mpath = compute_coinbase_merkle_path(txids.view_of())
+
+    let prev = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 { prev.push(tpl.prev_block_hash[i]) }
+
+    MiningJob {
+        job_id,
+        version_rolling_mask: STRATUM_VERSION_ROLLING_MASK,
+        coinbase_version: 2u32,
+        coinbase_sequence: 0xffff_ffffu32,
+        coinbase_lock_time: 0u32,
+        script_sig_head: move head,
+        template_graffiti: cfg.template_graffiti.clone(),
+        script_sig_tail: Vec.new<u8>(),
+        template_vout_count: vout_count,
+        template_vouts: vouts.into_vec(),
+        merkle_path: move mpath,
+        version: tpl.version.to_u32(),
+        prev_hash: move prev,
+        ntime: tpl.cur_time,
+        nbits: tpl.bits,
+        height: tpl.height,
+        total_sats: tpl.coinbase_value.to_u64(),
+        unallocated_sats: unallocated,
+        tx_count: (tpl.txs.len() + 1u64).to_u16(),
+        coinbase_weight_budget: cfg.coinbase_weight_budget,
+        graffiti_budget: cfg.graffiti_budget,
+        script_sig_len: 0u8,
+    }
+}
+
+/// Computes an initial 32-byte LE share target from `nominal_hash_rate` (H/s) targeting ~15s
+/// share intervals, clamped to `[nbits_target, max_share_target]`.
+pub fn compute_initial_target(
+    nominal_hash_rate: u64,
+    nbits_target: uint.U256,
+    max_share_target: uint.U256,
+) -> uint.U256 {
+    if nominal_hash_rate == 0u64 {
+        return max_share_target
+    }
+    // target = 2^256 / (nominal_hash_rate * 15) ~= U256.MAX / (H * 15)
+    let denom_u64 = if nominal_hash_rate > 1_000_000_000_000_000_000u64 {
+        1_000_000_000_000_000_000u64
+    } else {
+        nominal_hash_rate * 15u64
+    }
+    let denom = uint.U256.from_u64(if denom_u64 == 0u64 { 1u64 } else { denom_u64 })
+    let t = uint.U256.MAX.div(denom) ?? uint.U256.ZERO
+    if t > max_share_target {
+        max_share_target
+    } else if t < nbits_target {
+        nbits_target
+    } else {
+        t
+    }
+}
+
+/// Retained job entry pairing a broadcast `MiningJob` with its full `BlockTemplate` so
+/// block-level shares can be assembled into complete `btc.wire.Block`s immediately.
+pub struct StratumJobRecord {
+    pub job: MiningJob,
+    pub tpl: BlockTemplate,
+}
+
+/// Single connected Stratum Local miner/proxy session.
+pub linear struct StratumClient {
+    pub fd: std.os.Fd,
+    pub rx_buf: Vec<u8>,
+    pub rx_off: u64,
+    pub tx_buf: Vec<u8>,
+    pub tx_off: u64,
+    pub registered: bool,
+    pub user_identity: str,
+    pub nominal_hash_rate: u64,
+    pub session_extranonce: Vec<u8>,
+    pub target_id: u8,
+    pub target: uint.U256,
+    pub shares_accepted: u64,
+    pub blocks_found: u64,
+    pub dead: bool,
+}
+
+priv fn StratumClient.new(move fd: std.os.Fd, default_target: uint.U256) -> StratumClient {
+    StratumClient {
+        fd,
+        rx_buf: Vec.new<u8>(),
+        rx_off: 0u64,
+        tx_buf: Vec.new<u8>(),
+        tx_off: 0u64,
+        registered: false,
+        user_identity: "",
+        nominal_hash_rate: 0u64,
+        session_extranonce: Vec.new<u8>(),
+        target_id: 0u8,
+        target: default_target,
+        shares_accepted: 0u64,
+        blocks_found: 0u64,
+        dead: false,
+    }
+}
+
+priv fn StratumClient.close_quiet(move c: StratumClient) needs { std.sys.Net } {
+    let StratumClient {
+        fd, rx_buf, rx_off, tx_buf, tx_off, registered, user_identity,
+        nominal_hash_rate, session_extranonce, target_id, target,
+        shares_accepted, blocks_found, dead,
+    } = c
+    let _ = rx_buf; let _ = rx_off; let _ = tx_buf; let _ = tx_off
+    let _ = registered; let _ = user_identity; let _ = nominal_hash_rate
+    let _ = session_extranonce; let _ = target_id; let _ = target
+    let _ = shares_accepted; let _ = blocks_found; let _ = dead
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn StratumClient.queue_msg(mut c: StratumClient, msg: StratumMessage) {
+    let raw = msg.encode()
+    for b in raw { c.tx_buf.push(b) }
+}
+
+priv fn StratumClient.flush_tx(mut c: StratumClient) needs { std.sys.Net } {
+    if c.tx_off < c.tx_buf.len() {
+        let slice = c.tx_buf.view_of()[c.tx_off..c.tx_buf.len()]
+        match try std.sys.Net.send(c.fd, slice) {
+            .Ok(_) => {
+                c.tx_buf.clear()
+                c.tx_off = 0u64
+            },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    c.dead = true
+                }
+            },
+        }
+    }
+}
+
+priv fn StratumClient.drain_rx(mut c: StratumClient) needs { std.sys.Net } {
+    let scratch = std.bytes.Bytes.with_capacity(16_384u64)
+    loop {
+        scratch.clear()
+        match try std.sys.Net.recv_upto(c.fd, mut scratch, 16_384u64) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    c.dead = true
+                    return
+                }
+                for b in scratch.view_of() {
+                    c.rx_buf.push(b)
+                }
+                if c.rx_buf.len() - c.rx_off > STRATUM_MAX_FRAME_SIZE * 2u64 {
+                    c.dead = true
+                    return
+                }
+            },
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    return
+                }
+                c.dead = true
+                return
+            },
+        }
+    }
+}
+
+/// Multi-client native Stratum Local server (Direct Framed TCP + Unix Domain Socket IPC).
+pub linear struct StratumServer {
+    pub cfg: StratumConfig,
+    pub tcp_listener: Option<std.os.Fd>,
+    pub unix_listener: Option<std.os.Fd>,
+    pub unix_path: str,
+    pub clients: Vec<StratumClient>,
+    pub jobs: Vec<StratumJobRecord>,
+    pub next_job_id: u32,
+    pub next_slot_id: u32,
+    pub last_broadcast_ns: u64,
+}
+
+pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
+    StratumServer {
+        cfg: cfg.clone(),
+        tcp_listener: .None,
+        unix_listener: .None,
+        unix_path: "",
+        clients: Vec.new_linear<StratumClient>(),
+        jobs: Vec.new<StratumJobRecord>(),
+        next_job_id: 1u32,
+        next_slot_id: 0u32,
+        last_broadcast_ns: 0u64,
+    }
+}
+
+pub fn StratumServer.close(move srv: StratumServer) needs { std.sys.Net, std.sys.Fs } {
+    let StratumServer {
+        cfg, tcp_listener, unix_listener, unix_path, clients, jobs,
+        next_job_id, next_slot_id, last_broadcast_ns,
+    } = srv
+    let _ = cfg; let _ = jobs; let _ = next_job_id; let _ = next_slot_id; let _ = last_broadcast_ns
+    if move tcp_listener is .Some(l) {
+        std.sys.Net.close_quiet(move l)
+    }
+    if move unix_listener is .Some(u) {
+        std.sys.Net.close_quiet(move u)
+    }
+    if unix_path.len > 0u64 {
+        let _ = try std.sys.Fs.remove(unix_path)
+    }
+    clients.drain_with { move c => c.close_quiet() }
+}
+
+/// Binds a non-blocking Direct Framed TCP listener (`stratum-local://`, default port `3332`).
+pub fn StratumServer.bind_tcp(
+    mut srv: StratumServer,
+    addr: std.sys.SocketAddr,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { backlog: 64i32, reuse_addr: true }
+    let l = std.sys.Net.listen(addr, opts)?
+    errdefer std.sys.Net.close_quiet(move l)
+    std.sys.Net.set_nonblocking(l, true)?
+    let old = std.mem.replace(mut srv.tcp_listener, .Some(move l))
+    if move old is .Some(prev) {
+        std.sys.Net.close_quiet(move prev)
+    }
+}
+
+/// Binds a non-blocking Unix Domain Socket IPC listener (`stratum-local+unix://`).
+pub fn StratumServer.bind_unix(
+    mut srv: StratumServer,
+    path: str,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.remove(path)
+    let u = std.sys.Unix.listen(path, 64i32)?
+    errdefer std.sys.Net.close_quiet(move u)
+    std.sys.Net.set_nonblocking(u, true)?
+    srv.unix_path = path.clone()
+    let old = std.mem.replace(mut srv.unix_listener, .Some(move u))
+    if move old is .Some(prev) {
+        std.sys.Net.close_quiet(move prev)
+    }
+}
+
+/// Attaches an already-connected non-blocking client socket (useful for `SimNet.pair()` tests).
+pub fn StratumServer.add_client_fd(mut srv: StratumServer, move fd: std.os.Fd) {
+    srv.clients.push_linear(StratumClient.new(move fd, srv.cfg.max_share_target))
+}
+
+/// Accepts any pending TCP or Unix IPC connections without blocking.
+pub fn StratumServer.accept_pending(mut srv: StratumServer) needs { std.sys.Net } {
+    let tcp = std.mem.replace(mut srv.tcp_listener, .None)
+    if move tcp is .Some(l) {
+        loop {
+            match try std.sys.Net.accept_nonblocking(l) {
+                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target)),
+                .Err(_) => break,
+            }
+        }
+        let prev = std.mem.replace(mut srv.tcp_listener, .Some(move l))
+        if move prev is .Some(p) { std.sys.Net.close_quiet(move p) }
+    }
+    let unix = std.mem.replace(mut srv.unix_listener, .None)
+    if move unix is .Some(u) {
+        loop {
+            match try std.sys.Net.accept_nonblocking(u) {
+                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target)),
+                .Err(_) => break,
+            }
+        }
+        let prev = std.mem.replace(mut srv.unix_listener, .Some(move u))
+        if move prev is .Some(p) { std.sys.Net.close_quiet(move p) }
+    }
+}
+
+/// Publishes a new `BlockTemplate`, converts it to a broadcast `MiningJob`, retains it for share
+/// validation, and pushes the byte-identical `MiningJob` frame to every registered client.
+pub fn StratumServer.update_template(
+    mut srv: StratumServer,
+    tpl: BlockTemplate,
+) needs { std.sys.Net, std.sys.Clock } {
+    let job_id = srv.next_job_id
+    srv.next_job_id = srv.next_job_id + 1u32
+    let job = build_mining_job(job_id, tpl, srv.cfg)
+    let frame = StratumMessage.MiningJob(job.clone()).encode()
+
+    // Drop jobs from older tips if we exceeded MAX_RETAINED_JOBS.
+    srv.jobs.push(StratumJobRecord { job: move job, tpl: tpl.clone() })
+    if srv.jobs.len() > MAX_RETAINED_JOBS {
+        let trimmed = Vec.with_capacity<StratumJobRecord>(MAX_RETAINED_JOBS)
+        let start = srv.jobs.len() - MAX_RETAINED_JOBS
+        for i in start..srv.jobs.len() {
+            trimmed.push(srv.jobs[i].clone())
+        }
+        srv.jobs = move trimmed
+    }
+
+    srv.last_broadcast_ns = std.sys.Clock.now()
+    for i in 0u64..srv.clients.len() {
+        if srv.clients[i].registered && !srv.clients[i].dead {
+            for b in frame { srv.clients[i].tx_buf.push(b) }
+            srv.clients[i].flush_tx()
+        }
+    }
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if haystack.len < prefix.len { return false }
+    for i in 0u64..prefix.len {
+        if haystack[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Reconstructs a full SegWit `btc.wire.Block` from a solved `StratumJobRecord` + `SubmitShare`.
+priv fn assemble_solved_block(
+    rec: StratumJobRecord,
+    share: SubmitShare,
+    hdr: btc.wire.Header,
+) -> Option<btc.wire.Block> {
+    let legacy_cb = build_share_legacy_coinbase(rec.job, share)
+    let cb_tx = match try btc.wire.Tx.decode_exact(legacy_cb.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    // Attach BIP141 32-byte zero witness nonce to the coinbase input.
+    if cb_tx.inputs.len() != 1u64 { return .None }
+    let wit_nonce = Vec.with_capacity<u8>(32u64)
+    for _ in 0u64..32u64 { wit_nonce.push(0u8) }
+    cb_tx.inputs[0u64].witness.push(move wit_nonce)
+
+    let all_txs = Vec.with_capacity<btc.wire.Tx>(rec.tpl.txs.len() + 1u64)
+    all_txs.push(move cb_tx)
+    for t in rec.tpl.txs {
+        all_txs.push(t.tx.clone())
+    }
+    .Some(btc.wire.Block { header: hdr.clone(), txs: move all_txs })
+}
+
+/// Validates a `SubmitShare`, sends `ShareResponse`, and if the share meets network `nbits`
+/// validates and connects the solved block on `chainstate` (returning `.Some(block)` for P2P relay).
+priv fn handle_submit_share(
+    mut srv: StratumServer,
+    c_idx: u64,
+    share: SubmitShare,
+    mut cs: btc.badblood.ChainState,
+    mut mp: btc.newblood.Mempool,
+    halving_interval: u32,
+    block_flags: btc.bloodtest.BlockFlags,
+) -> Option<btc.wire.Block> needs { std.sys.Fs, std.tasks.Tasks, btc.bloodtest.Sigs } {
+    if !srv.clients[c_idx].registered {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "not-registered",
+        }))
+        return .None
+    }
+
+    // Look up job by job_id.
+    let found_idx: Option<u64> = .None
+    for ji in 0u64..srv.jobs.len() {
+        if srv.jobs[ji].job.job_id == share.job_id {
+            found_idx = .Some(ji)
+            break
+        }
+    }
+    let .Some(ji) = found_idx else {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Stale,
+            block_found: false,
+            reason: "unknown-job",
+        }))
+        return .None
+    }
+
+    let rec = srv.jobs[ji]
+    // Stale if chain tip has moved past this job's prev_block_hash.
+    if rec.tpl.prev_block_hash != cs.tip_hash {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Stale,
+            block_found: false,
+            reason: "stale-tip",
+        }))
+        return .None
+    }
+
+    // Check assigned sessionExtranonce prefix.
+    if !bytes_starts_with(share.miner_extranonce.view_of(), srv.clients[c_idx].session_extranonce.view_of()) {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "invalid-extranonce",
+        }))
+        return .None
+    }
+
+    // Check version rolling mask.
+    let rolled_diff = share.version ^ rec.job.version
+    if (rolled_diff & (rec.job.version_rolling_mask ^ 0xffff_ffffu32)) != 0u32 {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "invalid-version",
+        }))
+        return .None
+    }
+
+    // Check graffiti budget & ntime floor.
+    if share.miner_graffiti.len() > rec.job.graffiti_budget.to_u64() {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "graffiti-too-long",
+        }))
+        return .None
+    }
+    if share.ntime < rec.tpl.min_time {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "ntime-out-of-range",
+        }))
+        return .None
+    }
+
+    // Derive candidate 80-byte header & PoW hash.
+    let (hdr, pow_hash) = derive_share_header(rec.job, share)
+    let pow_u256 = btc.bloodline.hash_to_u256(pow_hash)
+
+    // Compare against session share target.
+    if pow_u256 > srv.clients[c_idx].target {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "low-difficulty-share",
+        }))
+        return .None
+    }
+
+    srv.clients[c_idx].shares_accepted = srv.clients[c_idx].shares_accepted + 1u64
+
+    // Check if share ALSO meets full network difficulty (`nbits`)!
+    let block_found = false
+    let solved_block: Option<btc.wire.Block> = .None
+    if pow_u256 <= rec.tpl.target {
+        if assemble_solved_block(rec, share, hdr) is .Some(blk) {
+            let conn_ok = try {
+                let _ = cs.connect_block(blk, rec.tpl.height, halving_interval, block_flags, true)?
+                true
+            } catch {
+                _ => false,
+            }
+            if conn_ok {
+                mp.on_block_connected(blk)
+                block_found = true
+                srv.clients[c_idx].blocks_found = srv.clients[c_idx].blocks_found + 1u64
+                solved_block = .Some(move blk)
+            }
+        }
+    }
+
+    srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+        share_id: share.share_id,
+        job_id: share.job_id,
+        status: ShareStatus.Accepted,
+        block_found,
+        reason: "",
+    }))
+    solved_block
+}
+
+/// Polls all connected Stratum Local clients (accepts new connections, reads/handles frames,
+/// flushes replies, and prunes closed connections). Returns any solved blocks connected to `cs`.
+pub fn StratumServer.poll_once(
+    mut srv: StratumServer,
+    mut cs: btc.badblood.ChainState,
+    mut mp: btc.newblood.Mempool,
+    halving_interval: u32,
+    block_flags: btc.bloodtest.BlockFlags,
+) -> Vec<btc.wire.Block> needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, btc.bloodtest.Sigs } {
+    srv.accept_pending()
+    let solved = Vec.new<btc.wire.Block>()
+
+    for ci in 0u64..srv.clients.len() {
+        if srv.clients[ci].dead { continue }
+        srv.clients[ci].drain_rx()
+        if srv.clients[ci].dead { continue }
+
+        // Parse as many complete single-segment Cap'n Proto frames as available.
+        loop {
+            let avail = srv.clients[ci].rx_buf.len() - srv.clients[ci].rx_off
+            if avail < 8u64 { break }
+            let hdr_slice = srv.clients[ci].rx_buf.view_of()[srv.clients[ci].rx_off..srv.clients[ci].rx_off + 8u64]
+            let frame_len = match try parse_frame_length(hdr_slice) {
+                .Ok(n) => n,
+                .Err(_) => {
+                    srv.clients[ci].dead = true
+                    break
+                },
+            }
+            if avail < frame_len { break }
+            let frame = srv.clients[ci].rx_buf.view_of()[srv.clients[ci].rx_off..srv.clients[ci].rx_off + frame_len]
+            let msg = match try StratumMessage.decode(frame) {
+                .Ok(m) => m,
+                .Err(_) => {
+                    srv.clients[ci].dead = true
+                    break
+                },
+            }
+            srv.clients[ci].rx_off = srv.clients[ci].rx_off + frame_len
+
+            match msg {
+                StratumMessage.RegisterRequest(req) => {
+                    if srv.clients[ci].registered {
+                        // BIP Section 2.1: client MUST NOT send RegisterRequest mid-session.
+                        srv.clients[ci].dead = true
+                        break
+                    }
+                    let slot_opt = encode_extranonce_slot(srv.next_slot_id)
+                    let .Some(en) = move slot_opt else {
+                        srv.clients[ci].queue_msg(StratumMessage.RegisterResponse(RegisterResponse {
+                            status: RegisterStatus.Rejected,
+                            server_identity: srv.cfg.server_identity.clone(),
+                            server_agent: srv.cfg.server_agent.clone(),
+                            network_magic: srv.cfg.network_magic,
+                            session_extranonce: Vec.new<u8>(),
+                            reject_reason: "slots-exhausted",
+                        }))
+                        srv.clients[ci].flush_tx()
+                        srv.clients[ci].dead = true
+                        break
+                    }
+                    srv.next_slot_id = srv.next_slot_id + 1u32
+                    srv.clients[ci].registered = true
+                    srv.clients[ci].user_identity = req.user_identity.clone()
+                    srv.clients[ci].nominal_hash_rate = req.nominal_hash_rate
+                    srv.clients[ci].session_extranonce = en.clone()
+
+                    srv.clients[ci].queue_msg(StratumMessage.RegisterResponse(RegisterResponse {
+                        status: RegisterStatus.Accepted,
+                        server_identity: srv.cfg.server_identity.clone(),
+                        server_agent: srv.cfg.server_agent.clone(),
+                        network_magic: srv.cfg.network_magic,
+                        session_extranonce: move en,
+                        reject_reason: "",
+                    }))
+
+                    // BIP Section 2.1: if nominalHashRate > 0, send SetTarget then active MiningJob.
+                    if req.nominal_hash_rate > 0u64 {
+                        let nbits_t = if !srv.jobs.is_empty() {
+                            srv.jobs[srv.jobs.len() - 1u64].tpl.target
+                        } else {
+                            uint.U256.ONE
+                        }
+                        let t = compute_initial_target(req.nominal_hash_rate, nbits_t, srv.cfg.max_share_target)
+                        srv.clients[ci].target = t
+                        srv.clients[ci].target_id = 1u8
+                        let t_bytes = t.to_le_bytes()
+                        let tv = Vec.with_capacity<u8>(32u64)
+                        for k in 0u64..32u64 { tv.push(t_bytes[k]) }
+                        srv.clients[ci].queue_msg(StratumMessage.SetTarget(SetTarget {
+                            target: move tv,
+                            target_id: 1u8,
+                        }))
+                    }
+
+                    if !srv.jobs.is_empty() {
+                        let active = srv.jobs[srv.jobs.len() - 1u64].job.clone()
+                        srv.clients[ci].queue_msg(StratumMessage.MiningJob(move active))
+                    }
+                },
+                StratumMessage.SubmitShare(share) => {
+                    if handle_submit_share(mut srv, ci, share, mut cs, mut mp, halving_interval, block_flags) is .Some(blk) {
+                        solved.push(move blk)
+                    }
+                },
+                _ => {
+                    // BIP Section 1.2: unknown/unexpected client-to-server tag closes connection.
+                    srv.clients[ci].dead = true
+                    break
+                },
+            }
+        }
+
+        // Compact consumed rx_buf prefix.
+        if srv.clients[ci].rx_off >= srv.clients[ci].rx_buf.len() {
+            srv.clients[ci].rx_buf.clear()
+            srv.clients[ci].rx_off = 0u64
+        } else if srv.clients[ci].rx_off >= 65_536u64 {
+            let rem = srv.clients[ci].rx_buf.view_of()[srv.clients[ci].rx_off..srv.clients[ci].rx_buf.len()].to_vec()
+            srv.clients[ci].rx_buf = move rem
+            srv.clients[ci].rx_off = 0u64
+        }
+
+        if !srv.clients[ci].dead {
+            srv.clients[ci].flush_tx()
+        }
+    }
+
+    // Prune closed/dead clients.
+    let has_dead = false
+    for ci in 0u64..srv.clients.len() {
+        if srv.clients[ci].dead { has_dead = true; break }
+    }
+    if has_dead {
+        let old = std.mem.replace(mut srv.clients, Vec.new_linear<StratumClient>())
+        let kept = Vec.new_linear<StratumClient>()
+        old.drain_with { move c =>
+            if c.dead {
+                c.close_quiet()
+            } else {
+                kept.push_linear(move c)
+            }
+        }
+        let empty = std.mem.replace(mut srv.clients, move kept)
+        empty.drain_with { move c => c.close_quiet() }
+    }
+
+    solved
+}

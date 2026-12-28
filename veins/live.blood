@@ -16,6 +16,7 @@ pub struct LiveConfig {
 @derive(Copy, std.Eq, std.Show)
 pub struct LiveStats {
     pub blocks_connected: u64,
+    pub blocks_mined: u64,
     pub reorgs: u64,
     pub blocks_served: u64,
     pub headers_served: u64,
@@ -187,12 +188,45 @@ priv fn serve_getdata(
 /// Stays connected to peers after IBD to follow live tip blocks, execute automatic fork-choice
 /// reorgs via `ChainState.reorg_to_branch`, maintain the `newblood` mempool (with P2P tx relay),
 /// archive new blocks into `BlockArchive`, and serve `getdata` / `getheaders` to peers.
+/// Follows the live chain tip over already-connected peer sockets `fds` without Stratum Local.
 pub fn follow_tip_on_fds(
     move fds: Vec<std.os.Fd>,
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.badblood.ChainState,
     mut mempool: btc.newblood.Mempool,
     mut archive_opt: Option<btc.written.BlockArchive>,
+    cfg: LiveConfig,
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+    btc.badblood.ConnectError,
+    btc.written.StoreError,
+} {
+    let no_stratum: Option<btc.stone.StratumServer> = .None
+    defer {
+        if move no_stratum is .Some(s) { s.close() }
+    }
+    follow_tip_on_fds_with_stratum(
+        move fds,
+        mut header_chain,
+        mut chainstate,
+        mut mempool,
+        mut archive_opt,
+        mut no_stratum,
+        cfg,
+    )?
+}
+
+/// Follows the live chain tip over already-connected peer sockets `fds`, optionally serving
+/// native Stratum Local (`stratum-local://` TCP + `stratum-local+unix://` IPC) miners.
+pub fn follow_tip_on_fds_with_stratum(
+    move fds: Vec<std.os.Fd>,
+    mut header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.badblood.ChainState,
+    mut mempool: btc.newblood.Mempool,
+    mut archive_opt: Option<btc.written.BlockArchive>,
+    mut stratum_opt: Option<btc.stone.StratumServer>,
     cfg: LiveConfig,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
@@ -291,12 +325,16 @@ pub fn follow_tip_on_fds(
     let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
 
     let blocks_connected = 0u64
+    let blocks_mined = 0u64
     let reorgs = 0u64
     let blocks_served = 0u64
     let headers_served = 0u64
     let txs_accepted = 0u64
     let txs_served = 0u64
     let tip_updates = 0u64
+    let last_stratum_tip: [u8; 32] = [0u8; 32]
+    let has_stratum_tip = false
+    let last_stratum_ns = 0u64
 
     loop {
         if cfg.max_tip_updates > 0u64 && tip_updates >= cfg.max_tip_updates {
@@ -407,15 +445,90 @@ pub fn follow_tip_on_fds(
             }
         }
 
+        // Service native Stratum Local miners (TCP + Unix IPC): refresh template on tip change
+        // or 25s heartbeat, poll submitted shares, and broadcast any mined blocks to all P2P peers.
+        let stratum_active = false
+        let srv_cur = std.mem.replace(mut stratum_opt, .None)
+        if move srv_cur is .Some(srv) {
+            stratum_active = true
+            let now_ns = std.sys.Clock.now()
+            let need_tpl = !has_stratum_tip
+                || last_stratum_tip != chainstate.tip_hash
+                || (now_ns > last_stratum_ns && (now_ns - last_stratum_ns) >= btc.stone.STRATUM_DEFAULT_REFRESH_NS)
+            if need_tpl {
+                let tpl_time = if cfg.now_unix > 0u32 {
+                    cfg.now_unix
+                } else {
+                    (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
+                }
+                let tpl = btc.stone.build_block_template(
+                    header_chain,
+                    chainstate,
+                    mempool,
+                    tpl_time,
+                    btc.stone.TemplateConfig.default(),
+                )
+                srv.update_template(tpl)
+                last_stratum_tip = chainstate.tip_hash
+                has_stratum_tip = true
+                last_stratum_ns = now_ns
+            }
+
+            let next_bflags = block_flags_for_height(chain_id, chainstate.tip_height + 1u32)
+            let solved_blocks = srv.poll_once(mut chainstate, mut mempool, cfg.halving_interval, next_bflags)
+            for sb in solved_blocks {
+                let sbh = sb.header.block_hash()
+                let raw_b = std.bytes.Bytes.new()
+                sb.encode(mut raw_b)
+                let _ = try {
+                    archive_put_if_some(mut archive_opt, sbh, raw_b.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = try {
+                    let _ = header_chain.add_header(sb.header.clone(), cfg.now_unix)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if cfg.headers_path != "" {
+                    let _ = try {
+                        header_chain.save_to_file(cfg.headers_path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+                for pi in 0u64..peers.len() {
+                    if !peers[pi].alive { continue }
+                    let ann = Vec.with_capacity<InvVector>(1u64)
+                    ann.push(InvVector { kind: MSG_BLOCK, hash: sbh })
+                    let _ = try {
+                        send_msg(peers[pi].fd, magic, P2pMessage.Inv(move ann))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+                blocks_mined = blocks_mined + 1u64
+                blocks_connected = blocks_connected + 1u64
+                tip_updates = tip_updates + 1u64
+            }
+            let prev_srv = std.mem.replace(mut stratum_opt, .Some(move srv))
+            if move prev_srv is .Some(ps) { ps.close() }
+        }
+
         if cfg.max_tip_updates > 0u64 && tip_updates >= cfg.max_tip_updates {
             break
         }
 
-        // Poll readable peers.
+        // Poll readable peers (50ms timeout when Stratum Local is active for low share latency).
         let to_poll = Vec.new<u64>()
         if use_poller {
+            let poll_ns = if stratum_active { 50_000_000u64 } else { 250_000_000u64 }
             let _ = try {
-                std.sys.Poll.wait(mut poller, mut poll_events, .Some(250_000_000u64))?
+                std.sys.Poll.wait(mut poller, mut poll_events, .Some(poll_ns))?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
@@ -589,6 +702,7 @@ pub fn follow_tip_on_fds(
 
     LiveStats {
         blocks_connected,
+        blocks_mined,
         reorgs,
         blocks_served,
         headers_served,
@@ -607,6 +721,7 @@ pub fn follow_tip_multi_addrs(
     mut chainstate: btc.badblood.ChainState,
     mut mempool: btc.newblood.Mempool,
     mut archive_opt: Option<btc.written.BlockArchive>,
+    mut stratum_opt: Option<btc.stone.StratumServer>,
     cfg: LiveConfig,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
     std.sys.IoError,
@@ -619,6 +734,7 @@ pub fn follow_tip_multi_addrs(
     let dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
     let cursor = 0u64
     let total_blocks = 0u64
+    let total_mined = 0u64
     let total_reorgs = 0u64
     let total_served = 0u64
     let total_hdrs = 0u64
@@ -647,8 +763,17 @@ pub fn follow_tip_multi_addrs(
             break
         }
 
-        let st = follow_tip_on_fds(move fds, mut header_chain, mut chainstate, mut mempool, mut archive_opt, cfg.clone())?
+        let st = follow_tip_on_fds_with_stratum(
+            move fds,
+            mut header_chain,
+            mut chainstate,
+            mut mempool,
+            mut archive_opt,
+            mut stratum_opt,
+            cfg.clone(),
+        )?
         total_blocks = total_blocks + st.blocks_connected
+        total_mined = total_mined + st.blocks_mined
         total_reorgs = total_reorgs + st.reorgs
         total_served = total_served + st.blocks_served
         total_hdrs = total_hdrs + st.headers_served
@@ -661,6 +786,7 @@ pub fn follow_tip_multi_addrs(
 
     LiveStats {
         blocks_connected: total_blocks,
+        blocks_mined: total_mined,
         reorgs: total_reorgs,
         blocks_served: total_served,
         headers_served: total_hdrs,

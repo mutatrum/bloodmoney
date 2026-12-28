@@ -366,7 +366,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         header_chain.save_to_file(headers_path)?
                         let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
                         std.sys.Stdio.write_out("IBD complete: headers=${stats.headers_synced} blocks=${stats.blocks_connected} txs=${stats.total_txs} tip=${stats.tip_height} ($tip_hex)\n")?
-                        if follow_tip {
+                        let stratum_tcp_env = std.sys.Env.var("BLOODMONEY_STRATUM_TCP") ?? ""
+                        let stratum_unix_env = std.sys.Env.var("BLOODMONEY_STRATUM_UNIX") ?? ""
+                        let stratum_payout_hex = std.sys.Env.var("BLOODMONEY_STRATUM_PAYOUT") ?? ""
+                        let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
+                        if follow_tip || enable_stratum {
                             let mempool_path = "$datadir/mempool.dat"
                             let mp = btc.newblood.Mempool.new(0u64, 0u64)
                             let mp_flags = btc.veins.block_flags_for_height(chain_id, cs.tip_height + 1u32).script
@@ -375,7 +379,52 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } catch {
                                 _ => 0u64,
                             }
-                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, mempool_loaded=$loaded_txs)...\n")?
+                            let tcp_bound = false
+                            let unix_bound = false
+                            let stratum_opt: Option<btc.stone.StratumServer> = if enable_stratum {
+                                let scfg = btc.stone.StratumConfig.for_chain(params)
+                                if stratum_payout_hex.len > 0u64 {
+                                    if (try std.enc.hex_decode_vec(stratum_payout_hex)) is .Ok(spk) {
+                                        scfg.payout_script = move spk
+                                    }
+                                }
+                                let srv = btc.stone.StratumServer.new(scfg)
+                                if stratum_tcp_env.len > 0u64 {
+                                    let sl_addrs = Vec.new<std.sys.SocketAddr>()
+                                    parse_peer_list(stratum_tcp_env, mut sl_addrs)
+                                    if !sl_addrs.is_empty() {
+                                        tcp_bound = try {
+                                            srv.bind_tcp(sl_addrs[0u64])?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false,
+                                        }
+                                    }
+                                }
+                                if stratum_unix_env.len > 0u64 {
+                                    provide { std.sys.Unix.Live } {
+                                        unix_bound = try {
+                                            srv.bind_unix(stratum_unix_env)?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false,
+                                        }
+                                    }
+                                }
+                                .Some(move srv)
+                            } else {
+                                .None
+                            }
+                            defer {
+                                if move stratum_opt is .Some(s) { s.close() }
+                            }
+                            if tcp_bound {
+                                std.sys.Stdio.write_out("Stratum Local TCP listening on $stratum_tcp_env\n")?
+                            }
+                            if unix_bound {
+                                std.sys.Stdio.write_out("Stratum Local Unix IPC listening on $stratum_unix_env\n")?
+                            }
+                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, mempool_loaded=$loaded_txs, stratum=$enable_stratum)...\n")?
                             let live_arch: Option<btc.written.BlockArchive> = if enable_archive {
                                 try {
                                     .Some(btc.written.BlockArchive.open(archive_dir, params.magic, 0u64)?)
@@ -403,6 +452,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 mut cs,
                                 mut mp,
                                 mut live_arch,
+                                mut stratum_opt,
                                 live_cfg,
                             )?
                         }

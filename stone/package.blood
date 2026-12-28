@@ -3,7 +3,7 @@
 /// commitment, difficulty target) and miner interfaces.
 Package {
     name: "stone"
-    caps: [.Fs, .Scheduler]
+    caps: [.Fs, .Net, .Clock, .Scheduler]
     deps: [
         Dep { name: "wire" }
         Dep { name: "bloodline", caps: [.Fs] }

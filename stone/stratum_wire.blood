@@ -1,0 +1,735 @@
+/// Stratum Local (`bip-stratum-local`, schema `@0xbf812c39e2a4a701`) wire codec,
+/// High-Bit Extranonce PrefixSlicer, and candidate coinbase/merkle/header derivation.
+///
+/// Single-segment unpacked Cap'n Proto framing (zero external libraries):
+///   `[0x00000000 (u32 LE)] [seg0_words (u32 LE)] [seg0_words * 8 bytes]`
+namespace btc.stone;
+
+pub const STRATUM_MAX_FRAME_SIZE: u64 = 1_048_576u64 // 1 MiB
+pub const STRATUM_DEFAULT_TCP_PORT: u16 = 3332u16
+pub const STRATUM_VERSION_ROLLING_MASK: u32 = 0x1fff_ffe0u32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StratumWireError {
+    Truncated,
+    MultiSegmentForbidden,
+    EmptySegment,
+    FrameTooLarge,
+    InvalidPointer,
+    UnknownDiscriminant,
+    InvalidEnum,
+    InvalidText,
+    BoundsExceeded,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RegisterStatus {
+    Accepted,
+    Unauthorized,
+    Rejected,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShareStatus {
+    Accepted,
+    Stale,
+    Rejected,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RegisterRequest {
+    pub user_identity: str,
+    pub user_agent: str,
+    pub nominal_hash_rate: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RegisterResponse {
+    pub status: RegisterStatus,
+    pub server_identity: str,
+    pub server_agent: str,
+    pub network_magic: u32,
+    pub session_extranonce: Vec<u8>,
+    pub reject_reason: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MiningJob {
+    pub job_id: u32,
+    pub version_rolling_mask: u32,
+    pub coinbase_version: u32,
+    pub coinbase_sequence: u32,
+    pub coinbase_lock_time: u32,
+    pub script_sig_head: Vec<u8>,
+    pub template_graffiti: Vec<u8>,
+    pub script_sig_tail: Vec<u8>,
+    pub template_vout_count: u16,
+    pub template_vouts: Vec<u8>,
+    pub merkle_path: Vec<u8>,
+    pub version: u32,
+    pub prev_hash: Vec<u8>,
+    pub ntime: u32,
+    pub nbits: u32,
+    pub height: u32,
+    pub total_sats: u64,
+    pub unallocated_sats: u64,
+    pub tx_count: u16,
+    pub coinbase_weight_budget: u32,
+    pub graffiti_budget: u8,
+    pub script_sig_len: u8,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SubmitShare {
+    pub share_id: u8,
+    pub job_id: u32,
+    pub nonce: u32,
+    pub ntime: u32,
+    pub version: u32,
+    pub miner_extranonce: Vec<u8>,
+    pub miner_graffiti: Vec<u8>,
+    pub miner_vout_count: u16,
+    pub miner_vouts: Vec<u8>,
+    pub coinbase_weight_need: u32,
+    pub target_id: u8,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShareResponse {
+    pub share_id: u8,
+    pub job_id: u32,
+    pub status: ShareStatus,
+    pub block_found: bool,
+    pub reason: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SetTarget {
+    pub target: Vec<u8>,
+    pub target_id: u8,
+}
+
+@derive(std.Eq, std.Show)
+pub enum StratumMessage {
+    RegisterRequest(RegisterRequest),
+    RegisterResponse(RegisterResponse),
+    MiningJob(MiningJob),
+    SubmitShare(SubmitShare),
+    ShareResponse(ShareResponse),
+    SetTarget(SetTarget),
+}
+
+// --- Low-level LE readers/writers for single-segment Cap'n Proto ---
+
+priv fn rd_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_u64_le(b: [u8], off: u64) -> u64 {
+    rd_u32_le(b, off).to_u64() | (rd_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn wr_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xffu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+priv fn wr_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn wr_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    wr_u32_le(mut buf, off, (v & 0xffff_ffffu64).to_u32())
+    wr_u32_le(mut buf, off + 4u64, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn alloc_zero_words(mut buf: Vec<u8>, n_words: u64) -> u64 {
+    let start_word = buf.len() / 8u64
+    let n_bytes = n_words * 8u64
+    for _ in 0u64..n_bytes {
+        buf.push(0u8)
+    }
+    start_word
+}
+
+priv fn write_struct_ptr(mut buf: Vec<u8>, ptr_word: u64, target_word: u64, data_words: u16, ptr_words: u16) {
+    let rel = (target_word - (ptr_word + 1u64)).to_u32()
+    let lo = (rel << 2u32) // kind = 0 (struct)
+    let hi = data_words.to_u32() | (ptr_words.to_u32() << 16u32)
+    wr_u32_le(mut buf, ptr_word * 8u64, lo)
+    wr_u32_le(mut buf, ptr_word * 8u64 + 4u64, hi)
+}
+
+/// Appends a 1-byte-element List (`Data`) blob padded to 8 bytes and writes its list pointer at `ptr_word`.
+/// Empty slices leave a NULL pointer (`0x0000000000000000`) per BIP Section 1.1.
+priv fn write_data_ptr(mut buf: Vec<u8>, ptr_word: u64, data: [u8]) {
+    if data.len == 0u64 { return }
+    let target_word = buf.len() / 8u64
+    let rel = (target_word - (ptr_word + 1u64)).to_u32()
+    let lo = (rel << 2u32) | 1u32 // kind = 1 (list)
+    let hi = (data.len.to_u32() << 3u32) | 2u32 // elem_size = 2 (1-byte)
+    wr_u32_le(mut buf, ptr_word * 8u64, lo)
+    wr_u32_le(mut buf, ptr_word * 8u64 + 4u64, hi)
+    for b in data {
+        buf.push(b)
+    }
+    while (buf.len() % 8u64) != 0u64 {
+        buf.push(0u8)
+    }
+}
+
+/// Appends a NUL-terminated Cap'n Proto `Text` list padded to 8 bytes and writes its pointer at `ptr_word`.
+/// Empty strings leave a NULL pointer (`0x0000000000000000`) per BIP Section 1.1.
+priv fn write_text_ptr(mut buf: Vec<u8>, ptr_word: u64, s: str) {
+    if s.len == 0u64 { return }
+    let raw = std.bytes.of_str(s)
+    let total_len = raw.len() + 1u64
+    let target_word = buf.len() / 8u64
+    let rel = (target_word - (ptr_word + 1u64)).to_u32()
+    let lo = (rel << 2u32) | 1u32
+    let hi = (total_len.to_u32() << 3u32) | 2u32
+    wr_u32_le(mut buf, ptr_word * 8u64, lo)
+    wr_u32_le(mut buf, ptr_word * 8u64 + 4u64, hi)
+    for b in raw {
+        buf.push(b)
+    }
+    buf.push(0u8)
+    while (buf.len() % 8u64) != 0u64 {
+        buf.push(0u8)
+    }
+}
+
+/// Decodes a struct pointer at `ptr_word` (relative to segment 0 start = byte offset 8),
+/// returning `(target_word, data_words, ptr_words)` where `target_word` is in total-frame word coords.
+priv fn read_struct_ptr(buf: [u8], ptr_word: u64, total_words: u64) -> (u64, u64, u64) fails { StratumWireError } {
+    if ptr_word >= total_words { fail StratumWireError.InvalidPointer }
+    let raw = rd_u64_le(buf, ptr_word * 8u64)
+    if raw == 0u64 { return (0u64, 0u64, 0u64) }
+    let lo = (raw & 0xffff_ffffu64).to_u32()
+    if (lo & 3u32) != 0u32 { fail StratumWireError.InvalidPointer }
+    let off_i32 = lo.to_i32() >> 2i32
+    let target_i64 = (ptr_word + 1u64).to_i64() + off_i32.to_i64()
+    if target_i64 < 1i64 { fail StratumWireError.InvalidPointer }
+    let target_word = target_i64.to_u64()
+    let data_words = ((raw >> 32u64) & 0xffffu64)
+    let ptr_words = ((raw >> 48u64) & 0xffffu64)
+    if target_word + data_words + ptr_words > total_words {
+        fail StratumWireError.InvalidPointer
+    }
+    (target_word, data_words, ptr_words)
+}
+
+/// Reads a 1-byte-element `Data` pointer at slot `slot_idx` of a struct's pointer section.
+priv fn read_data_slot(
+    buf: [u8],
+    ptr_base_word: u64,
+    ptr_words: u64,
+    slot_idx: u64,
+    total_words: u64,
+) -> Vec<u8> fails { StratumWireError } {
+    if slot_idx >= ptr_words { return Vec.new<u8>() }
+    let ptr_word = ptr_base_word + slot_idx
+    if ptr_word >= total_words { fail StratumWireError.InvalidPointer }
+    let raw = rd_u64_le(buf, ptr_word * 8u64)
+    if raw == 0u64 { return Vec.new<u8>() }
+    let lo = (raw & 0xffff_ffffu64).to_u32()
+    if (lo & 3u32) != 1u32 { fail StratumWireError.InvalidPointer }
+    let hi = (raw >> 32u64).to_u32()
+    let elem_size = hi & 7u32
+    if elem_size != 2u32 { fail StratumWireError.InvalidPointer }
+    let byte_len = (hi >> 3u32).to_u64()
+    let off_i32 = lo.to_i32() >> 2i32
+    let target_i64 = (ptr_word + 1u64).to_i64() + off_i32.to_i64()
+    if target_i64 < 1i64 { fail StratumWireError.InvalidPointer }
+    let start_byte = target_i64.to_u64() * 8u64
+    if start_byte + byte_len > buf.len { fail StratumWireError.InvalidPointer }
+    buf[start_byte..start_byte + byte_len].to_vec()
+}
+
+/// Reads a NUL-terminated `Text` pointer at slot `slot_idx` of a struct's pointer section.
+priv fn read_text_slot(
+    buf: [u8],
+    ptr_base_word: u64,
+    ptr_words: u64,
+    slot_idx: u64,
+    total_words: u64,
+) -> str fails { StratumWireError } {
+    let raw = read_data_slot(buf, ptr_base_word, ptr_words, slot_idx, total_words)?
+    if raw.is_empty() { return "" }
+    if raw[raw.len() - 1u64] != 0u8 { fail StratumWireError.InvalidText }
+    let s_bytes = raw.view_of()[0u64..raw.len() - 1u64].to_vec()
+    match try std.text.from_utf8(s_bytes) {
+        .Ok(s) => s,
+        .Err(_) => fail StratumWireError.InvalidText,
+    }
+}
+
+/// Validates the 8-byte Cap'n Proto single-segment stream header and returns total frame byte length
+/// `L = 8 + 8 * seg0_words` (fail-closed per BIP Section 1.1).
+pub fn parse_frame_length(hdr8: [u8]) -> u64 fails { StratumWireError } {
+    if hdr8.len < 8u64 { fail StratumWireError.Truncated }
+    let seg_count_m1 = rd_u32_le(hdr8, 0u64)
+    if seg_count_m1 != 0u32 { fail StratumWireError.MultiSegmentForbidden }
+    let seg0_words = rd_u32_le(hdr8, 4u64).to_u64()
+    if seg0_words == 0u64 { fail StratumWireError.EmptySegment }
+    let total_len = 8u64 + seg0_words * 8u64
+    if total_len > STRATUM_MAX_FRAME_SIZE { fail StratumWireError.FrameTooLarge }
+    total_len
+}
+
+/// Serializes any `StratumMessage` as a canonical unpacked single-segment Cap'n Proto stream.
+pub fn StratumMessage.encode(msg: StratumMessage) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(128u64)
+    // Word 0: Stream header (patched at end)
+    // Word 1: Root struct pointer -> StratumMessage (Word 2, data=1, ptr=1)
+    // Word 2: StratumMessage union discriminant (u16 LE at byte 0)
+    // Word 3: StratumMessage payload struct pointer
+    let _ = alloc_zero_words(mut buf, 4u64)
+    write_struct_ptr(mut buf, 1u64, 2u64, 1u16, 1u16)
+
+    match msg {
+        StratumMessage.RegisterRequest(r) => {
+            wr_u16_le(mut buf, 2u64 * 8u64, 0u16)
+            let base = alloc_zero_words(mut buf, 3u64) // data=1, ptr=2
+            write_struct_ptr(mut buf, 3u64, base, 1u16, 2u16)
+            wr_u64_le(mut buf, base * 8u64, r.nominal_hash_rate)
+            write_text_ptr(mut buf, base + 1u64, r.user_identity)
+            write_text_ptr(mut buf, base + 2u64, r.user_agent)
+        },
+        StratumMessage.RegisterResponse(r) => {
+            wr_u16_le(mut buf, 2u64 * 8u64, 1u16)
+            let base = alloc_zero_words(mut buf, 5u64) // data=1, ptr=4
+            write_struct_ptr(mut buf, 3u64, base, 1u16, 4u16)
+            let st: u16 = match r.status {
+                RegisterStatus.Accepted => 0u16,
+                RegisterStatus.Unauthorized => 1u16,
+                RegisterStatus.Rejected => 2u16,
+            }
+            wr_u16_le(mut buf, base * 8u64, st)
+            wr_u32_le(mut buf, base * 8u64 + 4u64, r.network_magic)
+            write_text_ptr(mut buf, base + 1u64, r.server_identity)
+            write_text_ptr(mut buf, base + 2u64, r.server_agent)
+            write_data_ptr(mut buf, base + 3u64, r.session_extranonce.view_of())
+            write_text_ptr(mut buf, base + 4u64, r.reject_reason)
+        },
+        StratumMessage.MiningJob(j) => {
+            wr_u16_le(mut buf, 2u64 * 8u64, 2u16)
+            let base = alloc_zero_words(mut buf, 14u64) // data=8, ptr=6
+            write_struct_ptr(mut buf, 3u64, base, 8u16, 6u16)
+            let d = base * 8u64
+            // Data Word 0: jobId (0..3), versionRollingMask (4..7)
+            wr_u32_le(mut buf, d + 0u64, j.job_id)
+            wr_u32_le(mut buf, d + 4u64, j.version_rolling_mask)
+            // Data Word 1: coinbaseVersion (8..11), coinbaseSequence (12..15)
+            wr_u32_le(mut buf, d + 8u64, j.coinbase_version)
+            wr_u32_le(mut buf, d + 12u64, j.coinbase_sequence)
+            // Data Word 2: coinbaseLockTime (16..19), templateVoutCount (20..21), txCount (22..23)
+            wr_u32_le(mut buf, d + 16u64, j.coinbase_lock_time)
+            wr_u16_le(mut buf, d + 20u64, j.template_vout_count)
+            wr_u16_le(mut buf, d + 22u64, j.tx_count)
+            // Data Word 3: version (24..27), ntime (28..31)
+            wr_u32_le(mut buf, d + 24u64, j.version)
+            wr_u32_le(mut buf, d + 28u64, j.ntime)
+            // Data Word 4: nbits (32..35), height (36..39)
+            wr_u32_le(mut buf, d + 32u64, j.nbits)
+            wr_u32_le(mut buf, d + 36u64, j.height)
+            // Data Word 5: totalSats (40..47)
+            wr_u64_le(mut buf, d + 40u64, j.total_sats)
+            // Data Word 6: unallocatedSats (48..55)
+            wr_u64_le(mut buf, d + 48u64, j.unallocated_sats)
+            // Data Word 7: coinbaseWeightBudget (56..59), graffitiBudget (60), scriptSigLen (61)
+            wr_u32_le(mut buf, d + 56u64, j.coinbase_weight_budget)
+            buf[d + 60u64] = j.graffiti_budget
+            buf[d + 61u64] = j.script_sig_len
+            // Pointers (BIP Section 1.1 blob order: scriptSigHead, templateGraffiti, scriptSigTail,
+            // templateVouts, merklePath, prevHash)
+            write_data_ptr(mut buf, base + 8u64, j.script_sig_head.view_of())
+            write_data_ptr(mut buf, base + 9u64, j.template_graffiti.view_of())
+            write_data_ptr(mut buf, base + 10u64, j.script_sig_tail.view_of())
+            write_data_ptr(mut buf, base + 11u64, j.template_vouts.view_of())
+            write_data_ptr(mut buf, base + 12u64, j.merkle_path.view_of())
+            write_data_ptr(mut buf, base + 13u64, j.prev_hash.view_of())
+        },
+        StratumMessage.SubmitShare(s) => {
+            wr_u16_le(mut buf, 2u64 * 8u64, 3u16)
+            let base = alloc_zero_words(mut buf, 6u64) // data=3, ptr=3
+            write_struct_ptr(mut buf, 3u64, base, 3u16, 3u16)
+            let d = base * 8u64
+            // Data Word 0: shareId (0), targetId (1), minerVoutCount (2..3), jobId (4..7)
+            buf[d + 0u64] = s.share_id
+            buf[d + 1u64] = s.target_id
+            wr_u16_le(mut buf, d + 2u64, s.miner_vout_count)
+            wr_u32_le(mut buf, d + 4u64, s.job_id)
+            // Data Word 1: nonce (8..11), ntime (12..15)
+            wr_u32_le(mut buf, d + 8u64, s.nonce)
+            wr_u32_le(mut buf, d + 12u64, s.ntime)
+            // Data Word 2: version (16..19), coinbaseWeightNeed (20..23)
+            wr_u32_le(mut buf, d + 16u64, s.version)
+            wr_u32_le(mut buf, d + 20u64, s.coinbase_weight_need)
+            // Pointers: minerExtranonce (0), minerGraffiti (1), minerVouts (2)
+            write_data_ptr(mut buf, base + 3u64, s.miner_extranonce.view_of())
+            write_data_ptr(mut buf, base + 4u64, s.miner_graffiti.view_of())
+            write_data_ptr(mut buf, base + 5u64, s.miner_vouts.view_of())
+        },
+        StratumMessage.ShareResponse(r) => {
+            wr_u16_le(mut buf, 2u64 * 8u64, 4u16)
+            let base = alloc_zero_words(mut buf, 2u64) // data=1, ptr=1
+            write_struct_ptr(mut buf, 3u64, base, 1u16, 1u16)
+            let d = base * 8u64
+            // Data Word 0: shareId (0), blockFound (1 bit 0), status (2..3), jobId (4..7)
+            buf[d + 0u64] = r.share_id
+            buf[d + 1u64] = if r.block_found { 1u8 } else { 0u8 }
+            let st: u16 = match r.status {
+                ShareStatus.Accepted => 0u16,
+                ShareStatus.Stale => 1u16,
+                ShareStatus.Rejected => 2u16,
+            }
+            wr_u16_le(mut buf, d + 2u64, st)
+            wr_u32_le(mut buf, d + 4u64, r.job_id)
+            write_text_ptr(mut buf, base + 1u64, r.reason)
+        },
+        StratumMessage.SetTarget(t) => {
+            wr_u16_le(mut buf, 2u64 * 8u64, 5u16)
+            let base = alloc_zero_words(mut buf, 2u64) // data=1, ptr=1
+            write_struct_ptr(mut buf, 3u64, base, 1u16, 1u16)
+            buf[base * 8u64] = t.target_id
+            write_data_ptr(mut buf, base + 1u64, t.target.view_of())
+        },
+    }
+
+    let seg0_words = (buf.len() / 8u64) - 1u64
+    wr_u32_le(mut buf, 0u64, 0u32)
+    wr_u32_le(mut buf, 4u64, seg0_words.to_u32())
+    buf
+}
+
+/// Decodes a complete unpacked single-segment Cap'n Proto `StratumMessage` frame (fail-closed).
+pub fn StratumMessage.decode(frame: [u8]) -> StratumMessage fails { StratumWireError } {
+    let expected_len = parse_frame_length(frame)?
+    if frame.len < expected_len { fail StratumWireError.Truncated }
+    let buf = frame[0u64..expected_len]
+    let total_words = expected_len / 8u64
+
+    let (root_w, root_dw, root_pw) = read_struct_ptr(buf, 1u64, total_words)?
+    if root_w == 0u64 || root_dw < 1u64 || root_pw < 1u64 {
+        fail StratumWireError.InvalidPointer
+    }
+    let disc = rd_u16_le(buf, root_w * 8u64)
+    let (pw, dw, npw) = read_struct_ptr(buf, root_w + root_dw, total_words)?
+    if pw == 0u64 { fail StratumWireError.InvalidPointer }
+    let d = pw * 8u64
+    let pb = pw + dw
+
+    if disc == 0u16 {
+        let nominal_hash_rate = if dw >= 1u64 { rd_u64_le(buf, d) } else { 0u64 }
+        let user_identity = read_text_slot(buf, pb, npw, 0u64, total_words)?
+        let user_agent = read_text_slot(buf, pb, npw, 1u64, total_words)?
+        StratumMessage.RegisterRequest(RegisterRequest {
+            user_identity,
+            user_agent,
+            nominal_hash_rate,
+        })
+    } else if disc == 1u16 {
+        let st_raw = if dw >= 1u64 { rd_u16_le(buf, d) } else { 0u16 }
+        let status = if st_raw == 0u16 {
+            RegisterStatus.Accepted
+        } else if st_raw == 1u16 {
+            RegisterStatus.Unauthorized
+        } else if st_raw == 2u16 {
+            RegisterStatus.Rejected
+        } else {
+            fail StratumWireError.InvalidEnum
+        }
+        let network_magic = if dw >= 1u64 { rd_u32_le(buf, d + 4u64) } else { 0u32 }
+        let server_identity = read_text_slot(buf, pb, npw, 0u64, total_words)?
+        let server_agent = read_text_slot(buf, pb, npw, 1u64, total_words)?
+        let session_extranonce = read_data_slot(buf, pb, npw, 2u64, total_words)?
+        let reject_reason = read_text_slot(buf, pb, npw, 3u64, total_words)?
+        StratumMessage.RegisterResponse(RegisterResponse {
+            status,
+            server_identity,
+            server_agent,
+            network_magic,
+            session_extranonce,
+            reject_reason,
+        })
+    } else if disc == 2u16 {
+        let job_id = if dw >= 1u64 { rd_u32_le(buf, d + 0u64) } else { 0u32 }
+        let version_rolling_mask = if dw >= 1u64 { rd_u32_le(buf, d + 4u64) } else { 0u32 }
+        let coinbase_version = if dw >= 2u64 { rd_u32_le(buf, d + 8u64) } else { 0u32 }
+        let coinbase_sequence = if dw >= 2u64 { rd_u32_le(buf, d + 12u64) } else { 0u32 }
+        let coinbase_lock_time = if dw >= 3u64 { rd_u32_le(buf, d + 16u64) } else { 0u32 }
+        let template_vout_count = if dw >= 3u64 { rd_u16_le(buf, d + 20u64) } else { 0u16 }
+        let tx_count = if dw >= 3u64 { rd_u16_le(buf, d + 22u64) } else { 0u16 }
+        let version = if dw >= 4u64 { rd_u32_le(buf, d + 24u64) } else { 0u32 }
+        let ntime = if dw >= 4u64 { rd_u32_le(buf, d + 28u64) } else { 0u32 }
+        let nbits = if dw >= 5u64 { rd_u32_le(buf, d + 32u64) } else { 0u32 }
+        let height = if dw >= 5u64 { rd_u32_le(buf, d + 36u64) } else { 0u32 }
+        let total_sats = if dw >= 6u64 { rd_u64_le(buf, d + 40u64) } else { 0u64 }
+        let unallocated_sats = if dw >= 7u64 { rd_u64_le(buf, d + 48u64) } else { 0u64 }
+        let coinbase_weight_budget = if dw >= 8u64 { rd_u32_le(buf, d + 56u64) } else { 0u32 }
+        let graffiti_budget = if dw >= 8u64 { buf[d + 60u64] } else { 0u8 }
+        let script_sig_len = if dw >= 8u64 { buf[d + 61u64] } else { 0u8 }
+        let script_sig_head = read_data_slot(buf, pb, npw, 0u64, total_words)?
+        let template_graffiti = read_data_slot(buf, pb, npw, 1u64, total_words)?
+        let script_sig_tail = read_data_slot(buf, pb, npw, 2u64, total_words)?
+        let template_vouts = read_data_slot(buf, pb, npw, 3u64, total_words)?
+        let merkle_path = read_data_slot(buf, pb, npw, 4u64, total_words)?
+        let prev_hash = read_data_slot(buf, pb, npw, 5u64, total_words)?
+        StratumMessage.MiningJob(MiningJob {
+            job_id,
+            version_rolling_mask,
+            coinbase_version,
+            coinbase_sequence,
+            coinbase_lock_time,
+            script_sig_head,
+            template_graffiti,
+            script_sig_tail,
+            template_vout_count,
+            template_vouts,
+            merkle_path,
+            version,
+            prev_hash,
+            ntime,
+            nbits,
+            height,
+            total_sats,
+            unallocated_sats,
+            tx_count,
+            coinbase_weight_budget,
+            graffiti_budget,
+            script_sig_len,
+        })
+    } else if disc == 3u16 {
+        let share_id = if dw >= 1u64 { buf[d + 0u64] } else { 0u8 }
+        let target_id = if dw >= 1u64 { buf[d + 1u64] } else { 0u8 }
+        let miner_vout_count = if dw >= 1u64 { rd_u16_le(buf, d + 2u64) } else { 0u16 }
+        let job_id = if dw >= 1u64 { rd_u32_le(buf, d + 4u64) } else { 0u32 }
+        let nonce = if dw >= 2u64 { rd_u32_le(buf, d + 8u64) } else { 0u32 }
+        let ntime = if dw >= 2u64 { rd_u32_le(buf, d + 12u64) } else { 0u32 }
+        let version = if dw >= 3u64 { rd_u32_le(buf, d + 16u64) } else { 0u32 }
+        let coinbase_weight_need = if dw >= 3u64 { rd_u32_le(buf, d + 20u64) } else { 0u32 }
+        let miner_extranonce = read_data_slot(buf, pb, npw, 0u64, total_words)?
+        let miner_graffiti = read_data_slot(buf, pb, npw, 1u64, total_words)?
+        let miner_vouts = read_data_slot(buf, pb, npw, 2u64, total_words)?
+        StratumMessage.SubmitShare(SubmitShare {
+            share_id,
+            job_id,
+            nonce,
+            ntime,
+            version,
+            miner_extranonce,
+            miner_graffiti,
+            miner_vout_count,
+            miner_vouts,
+            coinbase_weight_need,
+            target_id,
+        })
+    } else if disc == 4u16 {
+        let share_id = if dw >= 1u64 { buf[d + 0u64] } else { 0u8 }
+        let block_found = if dw >= 1u64 { (buf[d + 1u64] & 1u8) != 0u8 } else { false }
+        let st_raw = if dw >= 1u64 { rd_u16_le(buf, d + 2u64) } else { 0u16 }
+        let status = if st_raw == 0u16 {
+            ShareStatus.Accepted
+        } else if st_raw == 1u16 {
+            ShareStatus.Stale
+        } else if st_raw == 2u16 {
+            ShareStatus.Rejected
+        } else {
+            fail StratumWireError.InvalidEnum
+        }
+        let job_id = if dw >= 1u64 { rd_u32_le(buf, d + 4u64) } else { 0u32 }
+        let reason = read_text_slot(buf, pb, npw, 0u64, total_words)?
+        StratumMessage.ShareResponse(ShareResponse {
+            share_id,
+            job_id,
+            status,
+            block_found,
+            reason,
+        })
+    } else if disc == 5u16 {
+        let target_id = if dw >= 1u64 { buf[d + 0u64] } else { 0u8 }
+        let target = read_data_slot(buf, pb, npw, 0u64, total_words)?
+        StratumMessage.SetTarget(SetTarget { target, target_id })
+    } else {
+        fail StratumWireError.UnknownDiscriminant
+    }
+}
+
+// --- High-Bit Variable-Length Extranonce Partitioning (BIP Section 4.2) ---
+
+/// Encodes a 0-based worker slot ID into a self-describing, prefix-free extranonce prefix:
+///   - Tier 0 (0..127):             1 byte  `0xxxxxxx`
+///   - Tier 1 (128..16511):         2 bytes `10xxxxxx xxxxxxxx`
+///   - Tier 2 (16512..2113663):     3 bytes `110xxxxx xxxxxxxx xxxxxxxx`
+///   - Tier 3 (2113664..270549119): 4 bytes `1110xxxx xxxxxxxx xxxxxxxx xxxxxxxx`
+pub fn encode_extranonce_slot(slot_id: u32) -> Option<Vec<u8>> {
+    let out = Vec.new<u8>()
+    if slot_id < 128u32 {
+        out.push(slot_id.to_u8())
+        return .Some(move out)
+    }
+    let s1 = slot_id - 128u32
+    if s1 < 16_384u32 {
+        out.push((0x80u32 | (s1 >> 8u32)).to_u8())
+        out.push((s1 & 0xffu32).to_u8())
+        return .Some(move out)
+    }
+    let s2 = s1 - 16_384u32
+    if s2 < 2_097_152u32 {
+        out.push((0xc0u32 | (s2 >> 16u32)).to_u8())
+        out.push(((s2 >> 8u32) & 0xffu32).to_u8())
+        out.push((s2 & 0xffu32).to_u8())
+        return .Some(move out)
+    }
+    let s3 = s2 - 2_097_152u32
+    if s3 < 268_435_456u32 {
+        out.push((0xe0u32 | (s3 >> 24u32)).to_u8())
+        out.push(((s3 >> 16u32) & 0xffu32).to_u8())
+        out.push(((s3 >> 8u32) & 0xffu32).to_u8())
+        out.push((s3 & 0xffu32).to_u8())
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Returns the expected prefix byte length (1..4) from the leading byte, or `0` if invalid (`>= 0xF0`).
+pub fn extranonce_prefix_length(lead: u8) -> u64 {
+    if (lead & 0x80u8) == 0u8 {
+        1u64
+    } else if (lead & 0xc0u8) == 0x80u8 {
+        2u64
+    } else if (lead & 0xe0u8) == 0xc0u8 {
+        3u64
+    } else if (lead & 0xf0u8) == 0xe0u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+/// Validates that `prefix` is a complete, well-formed High-Bit extranonce prefix.
+pub fn is_valid_extranonce_prefix(prefix: [u8]) -> bool {
+    if prefix.len == 0u64 { return false }
+    let need = extranonce_prefix_length(prefix[0u64])
+    need > 0u64 && prefix.len == need
+}
+
+// --- Candidate Coinbase, Merkle Root & Block Header Derivation (BIP Section 8) ---
+
+/// Computes the coinbase Merkle branch path (contiguous 32-byte sibling digests from leaf 0 upward)
+/// for a candidate block whose non-coinbase transactions have `txids`.
+pub fn compute_coinbase_merkle_path(non_coinbase_txids: [[u8; 32]]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if non_coinbase_txids.len == 0u64 {
+        return out
+    }
+    // Level 0: [coinbase_placeholder, txids[0], txids[1], ...]
+    let level = Vec.with_capacity<[u8; 32]>(non_coinbase_txids.len + 1u64)
+    level.push([0u8; 32])
+    for h in non_coinbase_txids {
+        level.push(h)
+    }
+    while level.len() > 1u64 {
+        // Sibling of index 0 is always index 1 (or index 0 if len == 1, impossible here).
+        let sib = level[1u64]
+        for i in 0u64..32u64 { out.push(sib[i]) }
+        let next = Vec.with_capacity<[u8; 32]>((level.len() + 1u64) / 2u64)
+        next.push([0u8; 32]) // Placeholder for folded coinbase subtree
+        let idx = 2u64
+        while idx < level.len() {
+            let left = level[idx]
+            let right = if idx + 1u64 < level.len() { level[idx + 1u64] } else { left }
+            let pair: [u8; 64] = [0u8; 64]
+            for j in 0u64..32u64 {
+                pair[j] = left[j]
+                pair[32u64 + j] = right[j]
+            }
+            next.push(btc.wire.sha256d(pair))
+            idx = idx + 2u64
+        }
+        level = move next
+    }
+    out
+}
+
+/// Folds `coinbase_txid` upward through `merkle_path` (contiguous 32-byte sibling hashes)
+/// to derive the candidate block Merkle root.
+pub fn fold_merkle_path(coinbase_txid: [u8; 32], merkle_path: [u8]) -> [u8; 32] {
+    let cur = coinbase_txid
+    let off = 0u64
+    while off + 32u64 <= merkle_path.len {
+        let pair: [u8; 64] = [0u8; 64]
+        for i in 0u64..32u64 {
+            pair[i] = cur[i]
+            pair[32u64 + i] = merkle_path[off + i]
+        }
+        cur = btc.wire.sha256d(pair)
+        off = off + 32u64
+    }
+    cur
+}
+
+/// Serializes the candidate legacy (non-witness) coinbase transaction from `job` + `share`
+/// per BIP Section 8 (`minerVouts` precede `templateVouts`; `scriptSig` =
+/// `scriptSigHead || minerExtranonce || templateGraffiti || minerGraffiti || scriptSigTail`).
+pub fn build_share_legacy_coinbase(job: MiningJob, share: SubmitShare) -> Vec<u8> {
+    let script_sig = Vec.with_capacity<u8>(
+        job.script_sig_head.len()
+            + share.miner_extranonce.len()
+            + job.template_graffiti.len()
+            + share.miner_graffiti.len()
+            + job.script_sig_tail.len()
+    )
+    for b in job.script_sig_head { script_sig.push(b) }
+    for b in share.miner_extranonce { script_sig.push(b) }
+    for b in job.template_graffiti { script_sig.push(b) }
+    for b in share.miner_graffiti { script_sig.push(b) }
+    for b in job.script_sig_tail { script_sig.push(b) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(job.coinbase_version)
+    btc.wire.write_compact_size(mut out, 1u64) // vinCount = 1
+    btc.wire.write_hash32(mut out, [0u8; 32])  // prevout.hash
+    out.push_u32_le(0xffff_ffffu32)            // prevout.n
+    btc.wire.write_var_bytes(mut out, script_sig.view_of())
+    out.push_u32_le(job.coinbase_sequence)
+    let total_vouts = share.miner_vout_count.to_u64() + job.template_vout_count.to_u64()
+    btc.wire.write_compact_size(mut out, total_vouts)
+    // BIP Section 8.2: minerVouts precede templateVouts.
+    out.push_bytes(share.miner_vouts.view_of())
+    out.push_bytes(job.template_vouts.view_of())
+    out.push_u32_le(job.coinbase_lock_time)
+    out.into_vec()
+}
+
+/// Derives the 80-byte candidate `btc.wire.Header` and its PoW hash (`SHA256d(header)`)
+/// from a `MiningJob` and `SubmitShare`.
+pub fn derive_share_header(job: MiningJob, share: SubmitShare) -> (btc.wire.Header, [u8; 32]) {
+    let legacy_cb = build_share_legacy_coinbase(job, share)
+    let cb_txid = btc.wire.sha256d(legacy_cb.view_of())
+    let mroot = fold_merkle_path(cb_txid, job.merkle_path.view_of())
+    let prev: [u8; 32] = [0u8; 32]
+    let plen = if job.prev_hash.len() < 32u64 { job.prev_hash.len() } else { 32u64 }
+    for i in 0u64..plen { prev[i] = job.prev_hash[i] }
+    let hdr = btc.wire.Header {
+        version: share.version.to_i32(),
+        prev_block: prev,
+        merkle_root: mroot,
+        time: share.ntime,
+        bits: job.nbits,
+        nonce: share.nonce,
+    }
+    let pow_hash = hdr.block_hash()
+    (hdr, pow_hash)
+}

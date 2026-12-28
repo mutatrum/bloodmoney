@@ -1,0 +1,200 @@
+namespace btc.stone;
+
+priv fn read_one_stratum_msg(fd: std.os.Fd) -> StratumMessage needs { std.sys.Net } fails { std.sys.IoError, StratumWireError } {
+    let hdr = std.bytes.Bytes.with_capacity(8u64)
+    while hdr.len() < 8u64 {
+        let _ = std.sys.Net.recv_upto(fd, mut hdr, 8u64 - hdr.len())?
+    }
+    let total_len = parse_frame_length(hdr.view_of())?
+    let full = std.bytes.Bytes.with_capacity(total_len)
+    full.push_bytes(hdr.view_of())
+    while full.len() < total_len {
+        let _ = std.sys.Net.recv_upto(fd, mut full, total_len - full.len())?
+    }
+    StratumMessage.decode(full.view_of())?
+}
+
+test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, and block solution over SimNet" {
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let cs = btc.badblood.ChainState.open("sl_srv_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_hash = hc.tip_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+
+        // Seed 1 UTXO and admit 1 mempool tx so the candidate block has 2 txs (coinbase + 1).
+        let op = btc.wire.OutPoint { txid: [0x44u8; 32], vout: 0u32 }
+        let spk_op1 = Vec.new<u8>()
+        spk_op1.push(0x51u8)
+        cs.utxo.put(op, btc.written.UtxoEntry {
+            value: 100_000i64,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: btc.written.ScriptBuf.from_slice(spk_op1.view_of()),
+        })
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        let ss = Vec.new<u8>()
+        ss.push(0x51u8)
+        let ins = Vec.new<btc.wire.TxIn>()
+        ins.push(btc.wire.TxIn { prevout: op, script_sig: move ss, sequence: 0xffff_ffffu32, witness: Vec.new<Vec<u8>>() })
+        let outs = Vec.new<btc.wire.TxOut>()
+        outs.push(btc.wire.TxOut { value: 95_000i64, script_pubkey: spk_op1.clone() })
+        let tx = btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time: 0u32 }
+        let _ = mp.accept_tx(tx, cs, btc.bloodtest.ScriptFlags.genesis(), (params.genesis.time + 10u32).to_u64())?
+        assert mp.len() == 1u64
+
+        // Build template and start StratumServer.
+        let tpl = build_block_template(hc, cs, mp, params.genesis.time + 60u32, TemplateConfig.default())
+        let cfg = StratumConfig.for_chain(params)
+        let srv = StratumServer.new(cfg)
+        defer srv.close()
+        srv.update_template(tpl)
+
+        // Connect a simulated miner over SimNet.pair().
+        let (miner_fd, srv_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move miner_fd)
+        let _ = try std.sys.Net.set_nonblocking(srv_fd, true)
+        srv.add_client_fd(move srv_fd)
+
+        // 1. Miner sends RegisterRequest.
+        let reg_bytes = StratumMessage.RegisterRequest(RegisterRequest {
+            user_identity: "axe01",
+            user_agent: "ESP-Miner/2.15.0",
+            nominal_hash_rate: 1_000u64,
+        }).encode()
+        let _ = std.sys.Net.send(miner_fd, reg_bytes.view_of())?
+
+        let bflags = btc.bloodtest.BlockFlags.consensus_all()
+        let solved0 = srv.poll_once(mut cs, mut mp, 150u32, bflags)
+        assert solved0.is_empty()
+
+        // 2. Miner receives RegisterResponse, SetTarget, and active MiningJob.
+        let m1 = read_one_stratum_msg(miner_fd)?
+        let session_en = match m1 {
+            StratumMessage.RegisterResponse(r) => {
+                assert r.status == RegisterStatus.Accepted
+                assert r.network_magic == 0xdab5_bffau32 // Regtest magic
+                assert r.session_extranonce.len() == 1u64
+                assert r.session_extranonce[0u64] == 0x00u8
+                r.session_extranonce
+            },
+            _ => { assert false; Vec.new<u8>() },
+        }
+
+        let m2 = read_one_stratum_msg(miner_fd)?
+        let target_id = match m2 {
+            StratumMessage.SetTarget(t) => {
+                assert t.target.len() == 32u64
+                assert t.target_id == 1u8
+                t.target_id
+            },
+            _ => { assert false; 0u8 },
+        }
+
+        let m3 = read_one_stratum_msg(miner_fd)?
+        let job = match m3 {
+            StratumMessage.MiningJob(j) => {
+                assert j.job_id == 1u32
+                assert j.height == 1u32
+                assert j.tx_count == 2u16
+                assert j.unallocated_sats == 5_000_005_000u64
+                j
+            },
+            _ => { assert false; return },
+        }
+
+        // 3. Miner builds a minerVout claiming totalSats and grinds a real Regtest PoW nonce!
+        let mv_buf = std.bytes.Bytes.new()
+        mv_buf.push_u64_le(job.unallocated_sats)
+        btc.wire.write_var_bytes(mut mv_buf, spk_op1.view_of())
+        let miner_vouts = mv_buf.into_vec()
+        let miner_en = session_en.clone()
+        miner_en.push(0x01u8)
+        miner_en.push(0x00u8)
+
+        let nbits_target = btc.bloodline.compact_to_target(job.nbits).target
+        let winning_nonce = 0u32
+        let found_pow = false
+        for n in 0u32..1000u32 {
+            let cand_share = SubmitShare {
+                share_id: 7u8,
+                job_id: job.job_id,
+                nonce: n,
+                ntime: job.ntime,
+                version: job.version,
+                miner_extranonce: miner_en.clone(),
+                miner_graffiti: std.bytes.of_str("axe01"),
+                miner_vout_count: 1u16,
+                miner_vouts: miner_vouts.clone(),
+                coinbase_weight_need: 600u32,
+                target_id,
+            }
+            let (_hdr, pow) = derive_share_header(job.clone(), cand_share)
+            if btc.bloodline.hash_to_u256(pow) <= nbits_target {
+                winning_nonce = n
+                found_pow = true
+                break
+            }
+        }
+        assert found_pow
+
+        // 4. Miner submits the winning share!
+        let share = SubmitShare {
+            share_id: 7u8,
+            job_id: job.job_id,
+            nonce: winning_nonce,
+            ntime: job.ntime,
+            version: job.version,
+            miner_extranonce: miner_en.clone(),
+            miner_graffiti: std.bytes.of_str("axe01"),
+            miner_vout_count: 1u16,
+            miner_vouts: miner_vouts.clone(),
+            coinbase_weight_need: 600u32,
+            target_id,
+        }
+        let share_bytes = StratumMessage.SubmitShare(share.clone()).encode()
+        let _ = std.sys.Net.send(miner_fd, share_bytes.view_of())?
+
+        let solved1 = srv.poll_once(mut cs, mut mp, 150u32, bflags)
+        assert solved1.len() == 1u64
+        assert cs.tip_height == 1u32
+        assert mp.len() == 0u64
+
+        let m4 = read_one_stratum_msg(miner_fd)?
+        match m4 {
+            StratumMessage.ShareResponse(sr) => {
+                assert sr.share_id == 7u8
+                assert sr.job_id == 1u32
+                assert sr.status == ShareStatus.Accepted
+                assert sr.block_found
+            },
+            _ => assert false,
+        }
+
+        // 5. Re-submitting against the superseded tip returns ShareStatus.Stale!
+        let stale_bytes = StratumMessage.SubmitShare(share).encode()
+        let _ = std.sys.Net.send(miner_fd, stale_bytes.view_of())?
+        let solved2 = srv.poll_once(mut cs, mut mp, 150u32, bflags)
+        assert solved2.is_empty()
+        let m5 = read_one_stratum_msg(miner_fd)?
+        match m5 {
+            StratumMessage.ShareResponse(sr) => {
+                assert sr.status == ShareStatus.Stale
+                assert !sr.block_found
+                assert sr.reason == "stale-tip"
+            },
+            _ => assert false,
+        }
+    }
+}
