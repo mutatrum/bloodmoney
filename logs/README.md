@@ -30,6 +30,20 @@ All runs on `akhenaten` (Linux x86_64, 8 vCPUs, 15 GiB RAM, Clang 18.1.8, `--opt
 | 24 | [bench-24-to-tip.log](bench-24-to-tip.log) | 872,497 -> 877,200 | 13,363,951 | 1 -> 2 | 6,355 (8,934 interval) | 5.15 GiB / 5.32 GiB (1.37 GiB anon, 44 KiB swap) | 19.1 GiB @ 877k (186.58M UTXOs) | Added graceful `SIGINT`/`SIGTERM` flush (`std.sys.Signals.Live`) + dynamic `/proc/meminfo` `MemAvailable` hot-limit throttling (`<18%` -> 100 MiB). Cleanly flushed `seg_5225.bin` on `Ctrl-C` swap to `WSEG0004`. |
 | 25 | [bench-25-wseg4.log](bench-25-wseg4.log) | 877,200 -> running | - | - | - | - | 19.1 GiB @ start | `WSEG0004` (`base_slot` per txid + Bitcoin Core `CompressAmount` + exact `written_txs` hash-table sizing) + `--symbols` build cruising toward mainnet tip. |
 
+## Cold-segment format evolution (`WSEG0001` -> `WSEG0004`)
+
+Measured from live mainnet segment headers at ~186M live UTXOs:
+
+| Format | Measured B/UTXO | Data B/UTXO | Index B/UTXO | Lookup | Est. @ 186M UTXOs | Key changes |
+|---|---|---|---|---|---|---|
+| `WSEG0001` | ~98-102 B | ~88-92 B | ~10 B (offset + sparse) | O(log N) | ~18.5 GB | Sorted array, uncompressed scripts and values |
+| `WSEG0002` | ~98-104 B | ~74-78 B | ~24-26 B (per-output hash) | O(1) | ~18.8 GB | O(1) partitioned hash index + Core compressed scripts |
+| `WSEG0003` (`seg_5056`, pre-`3ecdfc1`) | 88.0 B | 63.0 B | 25.0 B (`live_total` buckets) | O(1) | ~16.4 GB | Per-`txid` grouped records + per-`txid` hash keys |
+| `WSEG0004` (`seg_5231`, live) | **71.6 B** | **54.8 B** | **16.8 B** (`written_txs` buckets) | O(1) | **~13.3 GB** | Per-`txid` `base_slot` + `CompressAmount` + exact `written_txs` hash sizing |
+
+- `WSEG0004` vs `WSEG0003` (`seg_5056`): **~18.6% smaller** (`-16.4 B/UTXO`, ~3.1 GB saved at 186M UTXOs).
+- `WSEG0004` vs `WSEG0001` / `WSEG0002`: **~28-30% smaller** (~5.5 GB saved at 186M UTXOs) while retaining O(1) single-probe lookups.
+
 ## Running a benchmark (logging live to `logs/`)
 
 ```sh
