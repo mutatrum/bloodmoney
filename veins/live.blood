@@ -518,8 +518,29 @@ pub fn follow_tip_on_fds_with_stratum(
                         std.sys.IoError { .. } => false,
                     }
                 }
+                let _ = try {
+                    chainstate.flush()?
+                    true
+                } catch {
+                    _ => false,
+                }
+                let bh_hex = btc.wire.hash_to_display_hex(sbh)
+                let _ = try {
+                    std.sys.Stdio.write_out("[stratum] MINED BLOCK height=${chainstate.tip_height} hash=$bh_hex txs=${sb.txs.len()} peers=${peers.len()}\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
                 for pi in 0u64..peers.len() {
                     if !peers[pi].alive { continue }
+                    // Push full block directly (works in pruned mode without waiting for GetData)
+                    // and also announce Inv(MSG_BLOCK) for peers that track block announcements.
+                    let _ = try {
+                        send_msg(peers[pi].fd, magic, P2pMessage.Block(sb.clone()))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
                     let ann = Vec.with_capacity<InvVector>(1u64)
                     ann.push(InvVector { kind: MSG_BLOCK, hash: sbh })
                     let _ = try {
