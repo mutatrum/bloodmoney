@@ -1,6 +1,6 @@
 # Blood Language Feedback Log
 
-Running notes of real-world friction, compiler gaps, and doc mismatches encountered while building `bloodmoney` on `blood 0.0.23` (`#304e45c1`, Linux x86_64, Clang 18.1.8).
+Running notes of real-world friction, compiler gaps, and doc mismatches encountered while building `bloodmoney` on `blood 0.0.23` through `0.0.25` (Linux x86_64, Clang 18.1.8).
 
 ## 1. `layer` with `let` + `defer` rejected (`unsupported construct: layer_step`)
 - **Where:** `bloodtest/sigs.blood`
@@ -52,6 +52,16 @@ Running notes of real-world friction, compiler gaps, and doc mismatches encounte
 - **Issue:** Making `service Sigs` `shareable` so it can be called inside `std.tasks.par_map` failed on `layer Sigs.Secp(ctx: SecpContext)` with a generic `layer_service_mismatch` error, without pointing out that the parameter `SecpContext` (a `linear` FFI handle) does not satisfy `Shareable`.
 - **Workaround:** Expose `SecpContext.handle(ctx) -> u64` and pass `ctx_raw: u64` to `Sigs.Secp(ctx_raw)` while keeping `SecpContext` linear with `defer ctx.close()` in the caller.
 - **Suggestion:** Have `layer_service_mismatch` call out which layer parameter or captured binding fails the `Shareable` bound.
+
+## 9. Upstream Issues Filed (`anomalyco/blood`)
+- **Open:**
+  - `#9705`: Move captures in `fork {}` (needed for ergonomic channel/owned-value handoff into background tasks).
+  - `#9708`: `Map.get_mut` / `mut` pattern bindings for in-place map value mutation without remove/re-insert.
+  - `#9753`: `pkg/secp256k1` missing `extrakeys` (`XOnlyPublicKey`, tweak/tweak-check), `schnorrsig` (`secp256k1_schnorrsig_verify`), and shareable read-only verifier ergonomics (once landed, `bloodmoney` can drop its custom `libsecp256k1` FFI shim).
+- **Closed (already implemented in `blood 0.0.25`, verified and adopted in `bloodmoney`):**
+  - `#9706`: `std.ReadMap.advise(m, std.MmapAdvice)` already exists (`Sequential`/`Random`/`DontNeed` now used in `bloodbank/store.blood`).
+  - `#9707`: AVX2 SHA-256 (`__blood_sha256_avx2*`) is already built into the Blood runtime (confirmed via `perf` at ~8.5% total IBD cycles).
+  - `#9709`: `blood build --symbols` already exists and preserves full Blood function names + DWARF line tables at `--opt 3`.
 
 
 
