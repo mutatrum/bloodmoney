@@ -505,6 +505,7 @@ pub fn follow_tip_on_fds_with_stratum(
                     }
                 }
                 if !want_invs.is_empty() {
+                    let sent_any = false
                     for pi in 0u64..peers.len() {
                         if !peers[pi].alive { continue }
                         let ok = try {
@@ -513,7 +514,15 @@ pub fn follow_tip_on_fds_with_stratum(
                         } catch {
                             std.sys.IoError { .. } => false,
                         }
-                        if ok { break }
+                        if ok {
+                            sent_any = true
+                            break
+                        }
+                    }
+                    if !sent_any {
+                        for inv in want_invs {
+                            let _ = requested.remove(uint.U256.from_le_bytes(inv.hash))
+                        }
                     }
                 }
             }
@@ -611,6 +620,23 @@ pub fn follow_tip_on_fds_with_stratum(
                 blocks_connected = blocks_connected + 1u64
                 tip_updates = tip_updates + 1u64
             }
+            // Register Stratum Local listener and client FDs in epoll so share submissions
+            // wake `Poll.wait` immediately (< 1ms latency, zero busy-polling).
+            if use_poller {
+                let sl_tok = std.sys.Token { raw: 0x8000_0000_0000_0000u64 }
+                let sl_int = std.sys.Interest.of(.Readable)
+                if srv.tcp_listener is .Some(tfd) {
+                    let _ = try { std.sys.Poll.register_fd(mut poller, tfd.borrow(), sl_tok, sl_int)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                if srv.unix_listener is .Some(ufd) {
+                    let _ = try { std.sys.Poll.register_fd(mut poller, ufd.borrow(), sl_tok, sl_int)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                for sci in 0u64..srv.clients.len() {
+                    if !srv.clients[sci].dead {
+                        let _ = try { std.sys.Poll.register_fd(mut poller, srv.clients[sci].fd.borrow(), sl_tok, sl_int)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+            }
             let prev_srv = std.mem.replace(mut stratum_opt, .Some(move srv))
             if move prev_srv is .Some(ps) { ps.close() }
         }
@@ -666,6 +692,19 @@ pub fn follow_tip_on_fds_with_stratum(
                 }
                 let .Some(frame) = frame_opt else { break }
                 if frame.command == "block" {
+                    if frame.payload.len() < 80u64 {
+                        parse_failed = true
+                        break
+                    }
+                    let hdr_hash = btc.wire.sha256d(frame.payload.view_of()[0u64..80u64])
+                    let bkey = uint.U256.from_le_bytes(hdr_hash)
+                    // Only accept blocks we requested or whose PoW-validated header is in header_chain,
+                    // capped at 64 pending blocks to prevent OOM DoS in live mode.
+                    let known_blk = (requested.get_view(bkey) is .Some(_))
+                        || (header_chain.index.get_view(bkey) is .Some(_))
+                    if !known_blk || pending_blocks.len() >= 64u64 {
+                        continue
+                    }
                     let raw_copy = frame.payload.clone()
                     let blk_opt: Option<btc.wire.Block> = try {
                         .Some(decode_raw_block_frame(frame)?)
@@ -676,9 +715,8 @@ pub fn follow_tip_on_fds_with_stratum(
                         },
                     }
                     if blk_opt is .Some(blk) {
-                        let bhash = blk.header.block_hash()
                         let _ = pending_blocks.insert(
-                            uint.U256.from_le_bytes(bhash),
+                            bkey,
                             PendingBlockEntry { block: move blk, raw: move raw_copy },
                         )
                     } else {

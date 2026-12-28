@@ -59,29 +59,53 @@ pub fn BlockArchive.open(
 
     let raw = std.bytes.Bytes.new()
     let read_res = try std.sys.Fs.read_into(blk_index_path(dir), mut raw)
-    if read_res is .Ok(_) {
-        let buf = raw.view_of()
-        if (buf.len % BLK_INDEX_REC_LEN) != 0u64 {
-            fail ArchiveError.CorruptIndex
+    match read_res {
+        .Err(e) => {
+            if !(e.kind is std.sys.IoKind.NotFound) { fail e }
+        },
+        .Ok(_) => {
+            let buf = raw.view_of()
+            if (buf.len % BLK_INDEX_REC_LEN) != 0u64 {
+                fail ArchiveError.CorruptIndex
+            }
+            let count = buf.len / BLK_INDEX_REC_LEN
+            for i in 0u64..count {
+                let base = i * BLK_INDEX_REC_LEN
+                let h: [u8; 32] = [0u8; 32]
+                for b in 0u64..32u64 { h[b] = buf[base + b] }
+                let fnum = read_u32_at(buf, base + 32u64)
+                let doff = read_u64_at(buf, base + 36u64)
+                let dlen = read_u32_at(buf, base + 44u64)
+                let _ = index.insert(
+                    uint.U256.from_le_bytes(h),
+                    BlockLoc { file_num: fnum, data_offset: doff, data_len: dlen },
+                )
+                let end_off = doff + dlen.to_u64()
+                if fnum > cur_file_num {
+                    cur_file_num = fnum
+                    cur_file_size = end_off
+                } else if fnum == cur_file_num && end_off > cur_file_size {
+                    cur_file_size = end_off
+                }
+            }
+        },
+    }
+
+    // If the active blkNNNNN.dat on disk has trailing crash data or Core zero-padding beyond
+    // `cur_file_size`, roll over to `cur_file_num + 1` so future appends never skew offsets.
+    if cur_file_size > 0u64 {
+        let active_path = format_blk_filename(dir, cur_file_num)
+        let stat_size: Option<u64> = try {
+            let fd = std.sys.Fs.open(active_path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            .Some(std.sys.Fs.size(fd)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
         }
-        let count = buf.len / BLK_INDEX_REC_LEN
-        for i in 0u64..count {
-            let base = i * BLK_INDEX_REC_LEN
-            let h: [u8; 32] = [0u8; 32]
-            for b in 0u64..32u64 { h[b] = buf[base + b] }
-            let fnum = read_u32_at(buf, base + 32u64)
-            let doff = read_u64_at(buf, base + 36u64)
-            let dlen = read_u32_at(buf, base + 44u64)
-            let _ = index.insert(
-                uint.U256.from_le_bytes(h),
-                BlockLoc { file_num: fnum, data_offset: doff, data_len: dlen },
-            )
-            let end_off = doff + dlen.to_u64()
-            if fnum > cur_file_num {
-                cur_file_num = fnum
-                cur_file_size = end_off
-            } else if fnum == cur_file_num && end_off > cur_file_size {
-                cur_file_size = end_off
+        if stat_size is .Some(actual_sz) {
+            if actual_sz != cur_file_size {
+                cur_file_num = cur_file_num + 1u32
+                cur_file_size = 0u64
             }
         }
     }
@@ -117,24 +141,27 @@ pub fn BlockArchive.put_raw_block(
     }
 
     let rec_total = 8u64 + raw_block.len
-    if a.cur_file_size > 0u64 && a.cur_file_size + rec_total > a.max_file_size {
-        a.cur_file_num = a.cur_file_num + 1u32
-        a.cur_file_size = 0u64
+    let next_fnum = a.cur_file_num
+    let next_fsize = a.cur_file_size
+    if next_fsize > 0u64 && next_fsize + rec_total > a.max_file_size {
+        next_fnum = next_fnum + 1u32
+        next_fsize = 0u64
     }
 
-    let path = format_blk_filename(a.dir, a.cur_file_num)
-    let data_offset = a.cur_file_size + 8u64
+    let path = format_blk_filename(a.dir, next_fnum)
+    let data_offset = next_fsize + 8u64
     {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        let hdr = std.bytes.Bytes.with_capacity(8u64)
+        let framed = std.bytes.Bytes.with_capacity(rec_total)
         let mag: [u8] = a.magic
-        hdr.push_bytes(mag)
-        hdr.push_u32_le(raw_block.len.to_u32())
-        std.sys.Fs.write_all(fd, hdr.view_of())?
-        std.sys.Fs.write_all(fd, raw_block)?
+        framed.push_bytes(mag)
+        framed.push_u32_le(raw_block.len.to_u32())
+        framed.push_bytes(raw_block)
+        std.sys.Fs.write_all(fd, framed.view_of())?
     }
-    a.cur_file_size = a.cur_file_size + rec_total
+    a.cur_file_num = next_fnum
+    a.cur_file_size = next_fsize + rec_total
 
     let loc = BlockLoc {
         file_num: a.cur_file_num,
@@ -192,12 +219,14 @@ pub fn BlockArchive.reindex_from_blk_files(
 
     loop {
         let path = format_blk_filename(dir, fnum)
-        let fd_opt: Option<std.os.Fd> = try {
-            .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
+        let fd_res = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+        let fd = match move fd_res {
+            .Ok(f) => f,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.NotFound { break }
+                fail e
+            },
         }
-        let .Some(fd) = move fd_opt else { break }
         defer std.sys.Fs.close_quiet(move fd)
 
         let fsize = std.sys.Fs.size(fd)?

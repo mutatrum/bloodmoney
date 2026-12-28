@@ -302,6 +302,16 @@ priv fn remove_with_descendants(mut mp: Mempool, root_key: uint.U256) {
     }
 }
 
+priv fn feerate_lt(fee_a: i64, vsize_a: u64, fee_b: i64, vsize_b: u64) -> bool {
+    let va = if vsize_a == 0u64 { 1u64 } else { vsize_a }
+    let vb = if vsize_b == 0u64 { 1u64 } else { vsize_b }
+    let fa = if fee_a < 0i64 { 0u64 } else { fee_a.to_u64() }
+    let fb = if fee_b < 0i64 { 0u64 } else { fee_b.to_u64() }
+    let lhs = uint.U256.from_u64(fa).wrapping_mul(uint.U256.from_u64(vb))
+    let rhs = uint.U256.from_u64(fb).wrapping_mul(uint.U256.from_u64(va))
+    lhs < rhs
+}
+
 /// Evicts the lowest descendant-feerate packages until `mp.total_bytes <= mp.max_bytes`,
 /// raising `mempool_min_feerate` above the evicted package fee-rate.
 priv fn evict_to_limit(mut mp: Mempool) {
@@ -318,8 +328,7 @@ priv fn evict_to_limit(mut mp: Mempool) {
                 },
                 .Some(_) => {
                     let ev = if e.descendant_vsize == 0u64 { 1u64 } else { e.descendant_vsize }
-                    // Compare e.descendant_fee / ev < worst_fee / worst_vsize via cross-multiply.
-                    if (e.descendant_fee * worst_vsize.to_i64()) < (worst_fee * ev.to_i64()) {
+                    if feerate_lt(e.descendant_fee, ev, worst_fee, worst_vsize) {
                         worst_key = .Some(k)
                         worst_fee = e.descendant_fee
                         worst_vsize = ev
@@ -485,17 +494,25 @@ pub fn Mempool.accept_tx(
         fail MempoolError.FeeBelowMin { fee, min_fee }
     }
     if !replaced_keys.is_empty() {
-        let min_rbf_fee = replaced_fee + min_fee_for_vsize(vsize, mp.min_relay_feerate)
+        // BIP125 Rule #5: at most 100 evicted transactions per replacement.
+        if replaced_keys.len() > 100u64 {
+            fail MempoolError.TooManyDescendants
+        }
+        let min_rbf_fee = replaced_fee + min_fee_for_vsize(vsize, eff_min_rate)
         if fee < min_rbf_fee {
             fail MempoolError.RbfInsufficientFee
         }
     }
 
-    // Check ancestor/descendant limits before mutating mempool.
+    // Check ancestor/descendant limits before mutating mempool (excluding RBF-replaced keys).
     let anc_seen = Map.new<uint.U256, bool>()
     let anc_list = Vec.new<uint.U256>()
+    let any_parent_replaceable = false
     for p in parents {
         let pk = uint.U256.from_le_bytes(p)
+        if mp.entries.get_view(pk) is .Some(pe) {
+            if pe.bip125_replaceable { any_parent_replaceable = true }
+        }
         for ak in collect_ancestors(mp, pk) {
             if anc_seen.get_view(ak) is .None {
                 let _ = anc_seen.insert(ak, true)
@@ -507,7 +524,12 @@ pub fn Mempool.accept_tx(
         fail MempoolError.TooManyAncestors
     }
     for ak in anc_list {
-        let d_count = collect_descendants(mp, ak).len()
+        let d_count = 0u64
+        for dk in collect_descendants(mp, ak) {
+            if replaced_set.get_view(dk) is .None {
+                d_count = d_count + 1u64
+            }
+        }
         if d_count + 1u64 > MAX_DESCENDANT_COUNT {
             fail MempoolError.TooManyDescendants
         }
@@ -539,7 +561,7 @@ pub fn Mempool.accept_tx(
         sigop_cost,
         added_height: chainstate.tip_height,
         added_time: now_unix,
-        bip125_replaceable: signals_bip125(tx),
+        bip125_replaceable: signals_bip125(tx) || any_parent_replaceable,
         parents: parents.clone(),
         children: Vec.new<[u8; 32]>(),
         ancestor_fee: fee,
@@ -589,6 +611,9 @@ pub fn Mempool.accept_tx(
 
     // Enforce bounded RAM cap via lowest descendant-feerate eviction.
     evict_to_limit(mut mp)
+    if mp.entries.get_view(key) is .None {
+        fail MempoolError.FeeBelowMin { fee, min_fee: min_fee_for_vsize(vsize, mp.mempool_min_feerate) }
+    }
     txid
 }
 
@@ -659,7 +684,7 @@ pub fn Mempool.top_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolEntry> {
         while j > 0u64 {
             let prev = out[j - 1u64]
             let prev_v = if prev.ancestor_vsize == 0u64 { 1u64 } else { prev.ancestor_vsize }
-            if (cur.ancestor_fee * prev_v.to_i64()) > (prev.ancestor_fee * cur_v.to_i64()) {
+            if feerate_lt(prev.ancestor_fee, prev_v, cur.ancestor_fee, cur_v) {
                 out[j] = out[j - 1u64].clone()
                 j = j - 1u64
             } else {
@@ -729,8 +754,12 @@ pub fn Mempool.load_from_file(
 ) -> u64 needs { std.sys.Fs, btc.bloodtest.Sigs } fails { std.sys.IoError, MempoolError } {
     let raw = std.bytes.Bytes.new()
     let read_res = try std.sys.Fs.read_into(path, mut raw)
-    if read_res is .Err(_) {
-        return 0u64
+    match read_res {
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound { return 0u64 }
+            fail e
+        },
+        .Ok(_) => {},
     }
     let buf = raw.view_of()
     if buf.len < 16u64 { fail MempoolError.CorruptSnapshot }

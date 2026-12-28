@@ -560,10 +560,26 @@ priv fn ibd_sync_multi_core(
                 .Some(msg) => match msg {
                     P2pMessage.Headers(hs) => {
                         batch_len = hs.len()
+                        let bad_hdr = false
                         for h in hs {
-                            if header_chain.add_header(h, cfg.now_unix)? {
-                                headers_synced = headers_synced + 1u64
+                            let added_opt: Option<bool> = try {
+                                .Some(header_chain.add_header(h, cfg.now_unix)?)
+                            } catch {
+                                _ => .None,
                             }
+                            match added_opt {
+                                .Some(true) => headers_synced = headers_synced + 1u64,
+                                .Some(false) => {},
+                                .None => {
+                                    bad_hdr = true
+                                    break
+                                },
+                            }
+                        }
+                        if bad_hdr {
+                            peers[hdr_peer_idx].alive = false
+                            peers[hdr_peer_idx].buf = PeerBuf.new()
+                            break
                         }
                         got_headers = true
                     },
@@ -1188,15 +1204,26 @@ priv fn ibd_sync_multi_core(
                 }
                 let .Some(frame) = frame_opt else { break }
                 if frame.command == "block" {
-                    peers[pi].last_recv_ns = std.sys.Clock.now()
-                    peers[pi].blocks_delivered = peers[pi].blocks_delivered + 1u64
                     if frame.payload.len() < 80u64 {
+                        parse_failed = true
+                        break
+                    }
+                    // Verify 4-byte P2P checksum BEFORE removing from `hash_to_height` so a
+                    // poisoned frame from a malicious peer cannot crash IBD or block honest retries.
+                    let csum = btc.wire.sha256d(frame.payload.view_of())
+                    if csum[0u64] != frame.checksum[0u64]
+                        || csum[1u64] != frame.checksum[1u64]
+                        || csum[2u64] != frame.checksum[2u64]
+                        || csum[3u64] != frame.checksum[3u64]
+                    {
                         parse_failed = true
                         break
                     }
                     let hdr_hash = btc.wire.sha256d(frame.payload.view_of()[0u64..80u64])
                     let bkey = uint.U256.from_le_bytes(hdr_hash)
                     if hash_to_height.remove(bkey) is .Some(bh) {
+                        peers[pi].last_recv_ns = std.sys.Clock.now()
+                        peers[pi].blocks_delivered = peers[pi].blocks_delivered + 1u64
                         remove_in_flight(mut peers[pi].in_flight, bh)
                         if bh >= target_connect {
                             let add_len = frame.payload.len()
