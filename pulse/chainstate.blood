@@ -14,14 +14,31 @@ pub enum ConnectError {
     EmptyReorg,
 }
 
+/// Tracks where a spent coin lived before `spend_known` so failed-block rollback restores
+/// the exact prior `HotDelta` state (`Put` vs `Restore` vs cold segment).
+@derive(Copy, std.Eq, std.Show)
+pub enum PriorCoinSource {
+    FromPut,
+    FromRestore,
+    FromCold,
+}
+
+/// Ordered per-block UTXO mutation journal entry (replayed strictly in reverse execution order
+/// on `disconnect_tip` and `rollback_block_utxo` so intra-block create-then-spend is exact).
+@derive(std.Eq, std.Show)
+pub enum UndoOp {
+    Created { op: btc.wire.OutPoint, entry: btc.bloodbank.UtxoEntry },
+    Spent { op: btc.wire.OutPoint, entry: btc.bloodbank.UtxoEntry, prior: PriorCoinSource },
+}
+
 /// Undo record for one connected block, allowing O(block size) disconnect on reorg.
 @derive(std.Eq, std.Show)
 pub struct BlockUndo {
     pub block_hash: [u8; 32],
     pub prev_hash: [u8; 32],
     pub height: u32,
-    pub created: Vec<btc.wire.OutPoint>,
-    pub spent: Vec<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry)>,
+    pub block_time: u32,
+    pub ops: Vec<UndoOp>,
 }
 
 /// Typed chain events emitted on every block connect/disconnect for future consumers
@@ -97,27 +114,25 @@ pub fn ChainState.apply_compaction(
 
 priv fn rollback_block_utxo(
     mut utxo: btc.bloodbank.GenUtxoStore,
-    created: [btc.wire.OutPoint],
-    spent: [(btc.wire.OutPoint, btc.bloodbank.UtxoEntry)],
-    spent_from_cold: [bool],
+    ops: [UndoOp],
 ) {
-    // 1. Remove every created output in reverse order (all were staged in `hot` only).
-    let ci = created.len
-    while ci > 0u64 {
-        ci = ci - 1u64
-        utxo.spend_known(created[ci], .None)
-    }
-    // 2. Restore every spent input in reverse order:
-    //    - if it came from a cold segment, simply remove the `HotDelta.Spent` tombstone from `hot`;
-    //    - if it came from `hot`, put the original `UtxoEntry` back into `hot`.
-    let si = spent.len
-    while si > 0u64 {
-        si = si - 1u64
-        let (op, entry) = spent[si].clone()
-        if spent_from_cold[si] {
-            utxo.spend_known(op, .None)
-        } else {
-            utxo.put(op, move entry)
+    // Replay strictly in reverse chronological order so intra-block create-then-spend
+    // (tx1 creates X, tx2 spends X) restores X then removes X, and PriorCoinSource.FromRestore
+    // restores `HotDelta.Restore` instead of deleting the entry from `hot`.
+    let i = ops.len
+    while i > 0u64 {
+        i = i - 1u64
+        match ops[i].clone() {
+            UndoOp.Created { op, .. } => {
+                utxo.spend_known(op, .None)
+            },
+            UndoOp.Spent { op, entry, prior } => {
+                match prior {
+                    PriorCoinSource.FromCold => utxo.spend_known(op, .None),
+                    PriorCoinSource.FromPut => utxo.put(op, move entry),
+                    PriorCoinSource.FromRestore => utxo.restore(op, move entry),
+                }
+            },
         }
     }
 }
@@ -246,10 +261,7 @@ pub fn ChainState.connect_block_prechecked_deferred(
     }
 
     let record_undo = cs.max_undo > 0u64
-    let created = Vec.new<btc.wire.OutPoint>()
-    let spent = Vec.new<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry)>()
-    let spent_from_cold = Vec.new<bool>()
-    let committed = false
+    let ops = Vec.new<UndoOp>()
     let total_fees = 0i64
     let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
     if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
@@ -289,150 +301,146 @@ pub fn ChainState.connect_block_prechecked_deferred(
         }
     }
 
-    let tx_idx = 1u64
-    while tx_idx < block.txs.len() {
-        let tx = block.txs[tx_idx]
-        let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
-        let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry, Option<(u64, u64)>)>(tx.inputs.len())
+    let connect_res = try {
+        let tx_idx = 1u64
+        while tx_idx < block.txs.len() {
+            let tx = block.txs[tx_idx]
+            let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
+            let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry, Option<(u64, u64)>, PriorCoinSource)>(tx.inputs.len())
 
-        for inp in tx.inputs {
-            let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
-            let resolved: Option<(btc.bloodbank.UtxoEntry, Option<(u64, u64)>)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
-                match delta {
-                    btc.bloodbank.HotDelta.Put(e) => .Some((e.clone(), .None)),
-                    btc.bloodbank.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)))),
-                    btc.bloodbank.HotDelta.Spent { .. } => .None,
+            for inp in tx.inputs {
+                let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+                let resolved: Option<(btc.bloodbank.UtxoEntry, Option<(u64, u64)>, PriorCoinSource)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
+                    match delta {
+                        btc.bloodbank.HotDelta.Put(e) => .Some((e.clone(), .None, PriorCoinSource.FromPut)),
+                        btc.bloodbank.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)), PriorCoinSource.FromRestore)),
+                        btc.bloodbank.HotDelta.Spent { .. } => .None,
+                    }
+                } else if prefetched.remove(key) is .Some(hit) {
+                    .Some((move hit.entry, .Some((hit.seg_id, hit.slot)), PriorCoinSource.FromCold))
+                } else {
+                    let fallback = match try cs.utxo.get_cold_only_loc(key) {
+                        .Ok(v) => v,
+                        .Err(e) => fail ConnectError.Store(e),
+                    }
+                    match move fallback {
+                        .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)), PriorCoinSource.FromCold)),
+                        .None => .None,
+                    }
                 }
-            } else if prefetched.remove(key) is .Some(hit) {
-                .Some((move hit.entry, .Some((hit.seg_id, hit.slot))))
-            } else {
-                let fallback = match try cs.utxo.get_cold_only_loc(key) {
-                    .Ok(v) => v,
-                    .Err(e) => fail ConnectError.Store(e),
+                let .Some((entry, cold_loc, prior)) = move resolved else {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
                 }
-                match move fallback {
-                    .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)))),
-                    .None => .None,
-                }
+                spent_coins.push(entry.to_spent_coin())
+                tx_spent_entries.push((inp.prevout, move entry, cold_loc, prior))
             }
-            let .Some((entry, cold_loc)) = move resolved else {
-                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+
+            let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
+                .Ok(f) => f,
+                .Err(e) => fail ConnectError.BlockRule(e),
             }
-            spent_coins.push(entry.to_spent_coin())
-            tx_spent_entries.push((inp.prevout, move entry, cold_loc))
-        }
-
-        let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
-            .Ok(f) => f,
-            .Err(e) => fail ConnectError.BlockRule(e),
-        }
-        total_fees = total_fees + fee
-
-        match try btc.bloodtest.check_sequence_locks(
-            tx,
-            height,
-            spent_coins.view_of(),
-            cs.block_times.view_of(),
-            flags.csv,
-        ) {
-            .Ok(_) => {},
-            .Err(e) => fail ConnectError.BlockRule(e),
-        }
-
-        total_sigops = total_sigops + btc.bloodtest.tx_sigop_cost_with_legacy(
-            tx,
-            prechecks[tx_idx].legacy_sigops,
-            spent_coins.view_of(),
-            flags,
-        )
-        if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
-            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
-        }
-
-        if verify_scripts {
-            out_jobs.push(BatchScriptJob { blk_idx, tx_idx, spent_coins: move spent_coins, flags })
-        }
-
-        for (op, entry, cold_loc) in move tx_spent_entries {
-            let from_cold = cold_loc is .Some(_)
-            cs.utxo.spend_known(op, cold_loc)
-            if record_undo {
-                spent.push((op, move entry))
-                spent_from_cold.push(from_cold)
+            total_fees = total_fees + fee
+            if total_fees > btc.bloodtest.MAX_MONEY {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.TotalOutputsOverflow)
             }
-        }
 
-        let txid = prechecks[tx_idx].txid
-        for vout_i in 0u64..tx.outputs.len() {
-            let outp = tx.outputs[vout_i]
-            if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
-            let op = btc.wire.OutPoint { txid, vout: vout_i.to_u32() }
-            if block_flags.bip30 {
-                let exists_opt = match try cs.utxo.get(op) {
-                    .Ok(v) => v,
-                    .Err(e) => fail ConnectError.Store(e),
+            match try btc.bloodtest.check_sequence_locks(
+                tx,
+                height,
+                spent_coins.view_of(),
+                cs.block_times.view_of(),
+                flags.csv,
+            ) {
+                .Ok(_) => {},
+                .Err(e) => fail ConnectError.BlockRule(e),
+            }
+
+            total_sigops = total_sigops + btc.bloodtest.tx_sigop_cost_with_legacy(
+                tx,
+                prechecks[tx_idx].legacy_sigops,
+                spent_coins.view_of(),
+                flags,
+            )
+            if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+            }
+
+            if verify_scripts {
+                out_jobs.push(BatchScriptJob { blk_idx, tx_idx, spent_coins: move spent_coins, flags })
+            }
+
+            for (op, entry, cold_loc, prior) in move tx_spent_entries {
+                cs.utxo.spend_known(op, cold_loc)
+                ops.push(UndoOp.Spent { op, entry: move entry, prior })
+            }
+
+            let txid = prechecks[tx_idx].txid
+            for vout_i in 0u64..tx.outputs.len() {
+                let outp = tx.outputs[vout_i]
+                if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+                let op = btc.wire.OutPoint { txid, vout: vout_i.to_u32() }
+                if block_flags.bip30 {
+                    let exists_opt = match try cs.utxo.get(op) {
+                        .Ok(v) => v,
+                        .Err(e) => fail ConnectError.Store(e),
+                    }
+                    if exists_opt is .Some(_) {
+                        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
+                    }
                 }
-                if exists_opt is .Some(_) {
-                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
-                }
-            }
-            cs.utxo.put(
-                op,
-                btc.bloodbank.UtxoEntry {
+                let new_entry = btc.bloodbank.UtxoEntry {
                     value: outp.value,
                     height,
                     is_coinbase: false,
                     script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
-                },
-            )
-            if record_undo {
-                created.push(op)
+                }
+                cs.utxo.put(op, new_entry.clone())
+                ops.push(UndoOp.Created { op, entry: move new_entry })
             }
+            tx_idx = tx_idx + 1u64
         }
-        tx_idx = tx_idx + 1u64
-    }
 
-    let cb = block.txs[0u64]
-    let cb_out_sum = 0i64
-    for outp in cb.outputs {
-        cb_out_sum = cb_out_sum + outp.value
-    }
-    let max_reward = btc.bloodtest.block_subsidy(height, halving_interval) + total_fees
-    if cb_out_sum > max_reward {
-        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SubsidyExceeded)
-    }
+        let cb = block.txs[0u64]
+        let cb_out_sum = 0i64
+        for outp in cb.outputs {
+            cb_out_sum = cb_out_sum + outp.value
+        }
+        let max_reward = btc.bloodtest.block_subsidy(height, halving_interval) + total_fees
+        if cb_out_sum > max_reward {
+            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SubsidyExceeded)
+        }
 
-    if height > 0u32 {
-        let cb_txid = prechecks[0u64].txid
-        for vout_i in 0u64..cb.outputs.len() {
-            let outp = cb.outputs[vout_i]
-            if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
-            let op = btc.wire.OutPoint { txid: cb_txid, vout: vout_i.to_u32() }
-            if block_flags.bip30 {
-                let exists_opt = match try cs.utxo.get(op) {
-                    .Ok(v) => v,
-                    .Err(e) => fail ConnectError.Store(e),
+        if height > 0u32 {
+            let cb_txid = prechecks[0u64].txid
+            for vout_i in 0u64..cb.outputs.len() {
+                let outp = cb.outputs[vout_i]
+                if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+                let op = btc.wire.OutPoint { txid: cb_txid, vout: vout_i.to_u32() }
+                if block_flags.bip30 {
+                    let exists_opt = match try cs.utxo.get(op) {
+                        .Ok(v) => v,
+                        .Err(e) => fail ConnectError.Store(e),
+                    }
+                    if exists_opt is .Some(_) {
+                        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
+                    }
                 }
-                if exists_opt is .Some(_) {
-                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
-                }
-            }
-            cs.utxo.put(
-                op,
-                btc.bloodbank.UtxoEntry {
+                let new_entry = btc.bloodbank.UtxoEntry {
                     value: outp.value,
                     height,
                     is_coinbase: true,
                     script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
-                },
-            )
-            if record_undo {
-                created.push(op)
+                }
+                cs.utxo.put(op, new_entry.clone())
+                ops.push(UndoOp.Created { op, entry: move new_entry })
             }
         }
     }
+    if connect_res is .Err(e) {
+        rollback_block_utxo(mut cs.utxo, ops.view_of())
+        fail e
+    }
 
-    committed = true
     cs.tip_hash = block_hash
     cs.tip_height = height
     cs.has_genesis = true
@@ -443,8 +451,8 @@ pub fn ChainState.connect_block_prechecked_deferred(
             block_hash,
             prev_hash,
             height,
-            created,
-            spent,
+            block_time: block.header.time,
+            ops,
         })
         while cs.undo_log.len() > cs.max_undo {
             let _ = match try cs.undo_log.remove(0u64) {
@@ -529,9 +537,7 @@ pub fn ChainState.connect_block(
         }
     }
 
-    let created = Vec.new<btc.wire.OutPoint>()
-    let spent = Vec.new<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry)>()
-    let spent_from_cold = Vec.new<bool>()
+    let ops = Vec.new<UndoOp>()
     let script_jobs = Vec.new<TxScriptJob>()
     let total_fees = 0i64
     let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
@@ -578,33 +584,33 @@ pub fn ChainState.connect_block(
         while tx_idx < block.txs.len() {
             let tx = block.txs[tx_idx]
             let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
-            let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry, Option<(u64, u64)>)>(tx.inputs.len())
+            let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry, Option<(u64, u64)>, PriorCoinSource)>(tx.inputs.len())
 
             for inp in tx.inputs {
                 let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
-                let resolved: Option<(btc.bloodbank.UtxoEntry, Option<(u64, u64)>)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
+                let resolved: Option<(btc.bloodbank.UtxoEntry, Option<(u64, u64)>, PriorCoinSource)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
                     match delta {
-                        btc.bloodbank.HotDelta.Put(e) => .Some((e.clone(), .None)),
-                        btc.bloodbank.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)))),
+                        btc.bloodbank.HotDelta.Put(e) => .Some((e.clone(), .None, PriorCoinSource.FromPut)),
+                        btc.bloodbank.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)), PriorCoinSource.FromRestore)),
                         btc.bloodbank.HotDelta.Spent { .. } => .None,
                     }
                 } else if prefetched.remove(key) is .Some(hit) {
-                    .Some((move hit.entry, .Some((hit.seg_id, hit.slot))))
+                    .Some((move hit.entry, .Some((hit.seg_id, hit.slot)), PriorCoinSource.FromCold))
                 } else {
                     let fallback = match try cs.utxo.get_cold_only_loc(key) {
                         .Ok(v) => v,
                         .Err(e) => fail ConnectError.Store(e),
                     }
                     match move fallback {
-                        .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)))),
+                        .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)), PriorCoinSource.FromCold)),
                         .None => .None,
                     }
                 }
-                let .Some((entry, cold_loc)) = move resolved else {
+                let .Some((entry, cold_loc, prior)) = move resolved else {
                     fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
                 }
                 spent_coins.push(entry.to_spent_coin())
-                tx_spent_entries.push((inp.prevout, move entry, cold_loc))
+                tx_spent_entries.push((inp.prevout, move entry, cold_loc, prior))
             }
 
             let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
@@ -612,6 +618,9 @@ pub fn ChainState.connect_block(
                 .Err(e) => fail ConnectError.BlockRule(e),
             }
             total_fees = total_fees + fee
+            if total_fees > btc.bloodtest.MAX_MONEY {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.TotalOutputsOverflow)
+            }
 
             // BIP68 relative locktimes (enforced once CSV activates for tx.version >= 2).
             match try btc.bloodtest.check_sequence_locks(
@@ -640,12 +649,10 @@ pub fn ChainState.connect_block(
                 script_jobs.push(TxScriptJob { tx_idx, spent_coins: move spent_coins })
             }
 
-            // Apply spends to UTXO set in O(1) RAM (no redundant cold lookups) and record undo.
-            for (op, entry, cold_loc) in move tx_spent_entries {
-                let from_cold = cold_loc is .Some(_)
+            // Apply spends to UTXO set in O(1) RAM (no redundant cold lookups) and record ordered undo.
+            for (op, entry, cold_loc, prior) in move tx_spent_entries {
                 cs.utxo.spend_known(op, cold_loc)
-                spent.push((op, move entry))
-                spent_from_cold.push(from_cold)
+                ops.push(UndoOp.Spent { op, entry: move entry, prior })
             }
 
             // Insert new spendable outputs (reusing precomputed txid; optional BIP30 guard).
@@ -663,16 +670,14 @@ pub fn ChainState.connect_block(
                         fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
                     }
                 }
-                cs.utxo.put(
-                    op,
-                    btc.bloodbank.UtxoEntry {
-                        value: outp.value,
-                        height,
-                        is_coinbase: false,
-                        script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
-                    },
-                )
-                created.push(op)
+                let new_entry = btc.bloodbank.UtxoEntry {
+                    value: outp.value,
+                    height,
+                    is_coinbase: false,
+                    script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
+                }
+                cs.utxo.put(op, new_entry.clone())
+                ops.push(UndoOp.Created { op, entry: move new_entry })
             }
             tx_idx = tx_idx + 1u64
         }
@@ -741,21 +746,19 @@ pub fn ChainState.connect_block(
                         fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.DuplicateTxId)
                     }
                 }
-                cs.utxo.put(
-                    op,
-                    btc.bloodbank.UtxoEntry {
-                        value: outp.value,
-                        height,
-                        is_coinbase: true,
-                        script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
-                    },
-                )
-                created.push(op)
+                let new_entry = btc.bloodbank.UtxoEntry {
+                    value: outp.value,
+                    height,
+                    is_coinbase: true,
+                    script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
+                }
+                cs.utxo.put(op, new_entry.clone())
+                ops.push(UndoOp.Created { op, entry: move new_entry })
             }
         }
     }
     if connect_res is .Err(e) {
-        rollback_block_utxo(mut cs.utxo, created.view_of(), spent.view_of(), spent_from_cold.view_of())
+        rollback_block_utxo(mut cs.utxo, ops.view_of())
         fail e
     }
 
@@ -769,8 +772,8 @@ pub fn ChainState.connect_block(
             block_hash,
             prev_hash,
             height,
-            created,
-            spent,
+            block_time: block.header.time,
+            ops,
         })
         while cs.undo_log.len() > cs.max_undo {
             let _ = match try cs.undo_log.remove(0u64) {
@@ -809,22 +812,22 @@ pub fn ChainState.disconnect_tip(mut cs: ChainState) -> BlockUndo fails { Connec
         .Err(_) => fail ConnectError.MissingUndo,
     }
 
-    // Remove created outputs in reverse order.
-    let i = undo.created.len()
+    // Replay UTXO mutations strictly in reverse execution order so intra-block
+    // create-then-spend (tx1 creates X, tx2 spends X) never resurrects X.
+    let i = undo.ops.len()
     while i > 0u64 {
         i = i - 1u64
-        let _ = match try cs.utxo.spend(undo.created[i]) {
-            .Ok(v) => v,
-            .Err(e) => fail ConnectError.Store(e),
+        match undo.ops[i].clone() {
+            UndoOp.Created { op, .. } => {
+                let _ = match try cs.utxo.spend(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+            },
+            UndoOp.Spent { op, entry, .. } => {
+                cs.utxo.restore(op, move entry)
+            },
         }
-    }
-
-    // Restore spent outputs in reverse order.
-    let j = undo.spent.len()
-    while j > 0u64 {
-        j = j - 1u64
-        let (op, entry) = undo.spent[j].clone()
-        cs.utxo.restore(op, move entry)
     }
 
     cs.tip_hash = undo.prev_hash
@@ -846,11 +849,35 @@ pub fn ChainState.disconnect_tip(mut cs: ChainState) -> BlockUndo fails { Connec
     undo
 }
 
+/// Re-applies a previously disconnected `BlockUndo` forward to restore the original branch
+/// if a competing branch fails mid-reorg.
+priv fn ChainState.reattach_undo(mut cs: ChainState, undo: BlockUndo) fails { ConnectError } {
+    for op_ev in undo.ops {
+        match op_ev {
+            UndoOp.Spent { op, .. } => {
+                let _ = match try cs.utxo.spend(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+            },
+            UndoOp.Created { op, entry } => {
+                cs.utxo.put(op, entry.clone())
+            },
+        }
+    }
+    cs.tip_hash = undo.block_hash
+    cs.tip_height = undo.height
+    cs.has_genesis = true
+    cs.block_times.push(undo.block_time)
+    cs.undo_log.push(undo.clone())
+}
+
 /// Switches the active chain tip from the current branch to a competing branch starting
 /// at `fork_height` (the height of the common ancestor):
 /// 1. Verifies undo depth before mutating state (`MissingUndo` if insufficient).
-/// 2. Disconnects blocks down to `fork_height` via `disconnect_tip`.
-/// 3. Connects every block in `new_branch` transactionally via `connect_block`.
+/// 2. Disconnects blocks down to `fork_height` via `disconnect_tip`, retaining their `BlockUndo`s.
+/// 3. Connects every block in `new_branch`; if any fails, disconnects partial new blocks and
+///    re-attaches the original branch so the node is never stranded.
 /// Returns the number of disconnected blocks.
 pub fn ChainState.reorg_to_branch(
     mut cs: ChainState,
@@ -871,10 +898,25 @@ pub fn ChainState.reorg_to_branch(
         fail ConnectError.MissingUndo
     }
 
+    let disconnected = Vec.with_capacity<BlockUndo>(to_disconnect)
     for _ in 0u64..to_disconnect {
-        let _ = cs.disconnect_tip()?
+        disconnected.push(cs.disconnect_tip()?)
     }
 
+    let connected_new = 0u64
+    let reorg_ok = false
+    errdefer {
+        if !reorg_ok {
+            for _ in 0u64..connected_new {
+                let _ = try cs.disconnect_tip()
+            }
+            let di = disconnected.len()
+            while di > 0u64 {
+                di = di - 1u64
+                let _ = try cs.reattach_undo(disconnected[di].clone())
+            }
+        }
+    }
     for i in 0u64..new_branch.len {
         let h = fork_height + 1u32 + i.to_u32()
         cs.connect_block(
@@ -884,6 +926,8 @@ pub fn ChainState.reorg_to_branch(
             flags_for(h),
             verify_scripts,
         )?
+        connected_new = connected_new + 1u64
     }
+    reorg_ok = true
     to_disconnect
 }

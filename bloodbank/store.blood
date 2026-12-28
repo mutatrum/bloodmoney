@@ -429,6 +429,7 @@ priv fn read_uvarint(buf: [u8], mut cur: btc.wire.Cursor) -> u64 fails { StoreEr
         if cur.offset >= buf.len || shift >= 64u64 { fail StoreError.CorruptSegment }
         let byte = buf[cur.offset]
         cur.offset = cur.offset + 1u64
+        if shift == 63u64 && (byte & 0x7fu8) > 1u8 { fail StoreError.CorruptSegment }
         result = result | ((byte & 0x7fu8).to_u64() << shift)
         if (byte & 0x80u8) == 0u8 { return result }
         shift = shift + 7u64
@@ -627,7 +628,9 @@ priv fn ColdSegment.lookup_v3_or_v4(seg: ColdSegment, key: OutPointKey) -> Optio
                             for out_i in 0u64..n_out {
                                 let vout_u64 = read_uvarint(buf, mut cur)?
                                 if vout_u64 == want_vout {
-                                    found = .Some((base_slot + out_i, hc, cur.offset))
+                                    let slot = base_slot + out_i
+                                    if slot >= seg.count { fail StoreError.CorruptSegment }
+                                    found = .Some((slot, hc, cur.offset))
                                     break
                                 }
                                 let _ = read_uvarint(buf, mut cur)?
@@ -644,6 +647,7 @@ priv fn ColdSegment.lookup_v3_or_v4(seg: ColdSegment, key: OutPointKey) -> Optio
                                 let slot_idx = read_u32_at(buf, cur.offset).to_u64()
                                 cur.offset = cur.offset + 4u64
                                 if vout_u64 == want_vout {
+                                    if slot_idx >= seg.count { fail StoreError.CorruptSegment }
                                     found = .Some((slot_idx, hc, cur.offset))
                                     break
                                 }
@@ -865,7 +869,7 @@ priv fn choose_hash_params(count: u64) -> (u64, u64) {
     (nb, np)
 }
 
-priv fn insert_bucket_entry(mut buckets: Vec<u64>, part_size: u64, h: u64, rec_off: u64) {
+priv fn insert_bucket_entry(mut buckets: Vec<u64>, part_size: u64, h: u64, rec_off: u64) -> bool {
     let mask = part_size - 1u64
     let tag24 = (h >> 36u64) & 0x00ff_ffffu64
     let packed = (tag24 << 40u64) | ((rec_off + 1u64) & 0x0000_00ff_ffff_ffffu64)
@@ -875,10 +879,11 @@ priv fn insert_bucket_entry(mut buckets: Vec<u64>, part_size: u64, h: u64, rec_o
         let idx = (local + step) & mask
         if buckets[idx] == 0u64 {
             buckets[idx] = packed
-            return
+            return true
         }
         step = step + 1u64
     }
+    false
 }
 
 priv fn write_buckets_chunked(dst_fd: std.os.Fd, buckets: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -981,7 +986,9 @@ priv fn write_cold_segment(
                 }
                 let h = hash_txid_v3(first.key.txid)
                 if build_bloom { bloom_insert(mut bloom, bloom_mask, h) }
-                insert_bucket_entry(mut buckets, num_buckets, h, rec_off)
+                if !insert_bucket_entry(mut buckets, num_buckets, h, rec_off) {
+                    fail StoreError.CompactionIo
+                }
             }
             bin_written = bin_written + bin_buf.len()
             flush_stream_buf(bin_fd, mut bin_buf)?
@@ -1057,7 +1064,9 @@ priv fn write_cold_segment(
                         for r in 0u64..pairs {
                             let h = read_u64_at(cb, r * 16u64)
                             let ro = read_u64_at(cb, r * 16u64 + 8u64)
-                            insert_bucket_entry(mut buckets, part_size, h, ro)
+                            if !insert_bucket_entry(mut buckets, part_size, h, ro) {
+                                fail StoreError.CompactionIo
+                            }
                         }
                         pos = pos + n
                     }
@@ -1436,14 +1445,15 @@ pub fn GenUtxoStore.spend(
     let existing = store.get(outpoint)?
     if existing is .None { return .None }
     let key = OutPointKey.from_outpoint(outpoint)
-    // If it existed ONLY in hot (not in any cold segment), we can remove it from hot directly;
-    // otherwise stage a `Spent` tombstone so flush flips the cold spent bit.
-    let cold_loc: Option<(u64, u64)> = for i in 0u64..store.segments.len() {
-        if store.segments[i].find_slot(key) is .Some(slot) {
-            break .Some((store.segments[i].id, slot))
+    // Scan newest-to-oldest (matching get_cold_only_loc and flush_defer_compact).
+    let cold_loc: Option<(u64, u64)> = .None
+    let si = store.segments.len()
+    while si > 0u64 {
+        si = si - 1u64
+        if store.segments[si].find_slot(key) is .Some(slot) {
+            cold_loc = .Some((store.segments[si].id, slot))
+            break
         }
-    } else {
-        .None
     }
     match cold_loc {
         .Some((seg_id, slot)) => {
@@ -1493,12 +1503,14 @@ priv fn merge_cold_segments_to_disk(
         let part_fds = Vec.new_linear<std.os.Fd>()
         defer { part_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) } }
         let part_bufs = Vec.new<std.bytes.Bytes>()
+        let part_counts = Vec.new<u64>()
         if num_parts > 1u64 {
             for p in 0u64..num_parts {
                 let ppath = "$dir/seg_${new_id}.p${p}.tmp"
                 let pfd = std.sys.Fs.open(ppath, std.sys.OpenHow.Truncate)?
                 part_fds.push_linear(move pfd)
                 part_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
+                part_counts.push(0u64)
             }
         }
 
@@ -1554,6 +1566,7 @@ priv fn merge_cold_segments_to_disk(
                             single_pairs.push((h, rec_off))
                         } else {
                             let p = (h >> 60u64) & (num_parts - 1u64)
+                            part_counts[p] = part_counts[p] + 1u64
                             part_bufs[p].push_u64_le(h)
                             part_bufs[p].push_u64_le(rec_off)
                             if part_bufs[p].len() >= 65_536u64 {
@@ -1600,6 +1613,7 @@ priv fn merge_cold_segments_to_disk(
                             single_pairs.push((h, rec_off))
                         } else {
                             let p = (h >> 60u64) & (num_parts - 1u64)
+                            part_counts[p] = part_counts[p] + 1u64
                             part_bufs[p].push_u64_le(h)
                             part_bufs[p].push_u64_le(rec_off)
                             if part_bufs[p].len() >= 65_536u64 {
@@ -1615,16 +1629,29 @@ priv fn merge_cold_segments_to_disk(
         flush_stream_buf(bin_fd, mut bin_buf)?
         let buckets_offset = bin_written
 
-        // Size the hash table for exact distinct `written_txs` (not `live_total` outputs):
-        // halves hash-table disk and page-cache size (~2 GiB saved at 188M UTXOs) with zero extra scans!
+        // Size the hash table for exact distinct `written_txs` AND guaranteed per-partition
+        // headroom (`<= 60%` load factor on the fullest partition so no partition can ever overflow).
         let (final_buckets, _) = choose_hash_params(written_txs)
         let eff_buckets = if final_buckets < num_parts { num_parts } else { final_buckets }
+        if num_parts > 1u64 {
+            let max_pc = 0u64
+            for pc in part_counts {
+                if pc > max_pc { max_pc = pc }
+            }
+            let min_ps = (max_pc * 10u64) / 6u64 + 16u64
+            let need_ps = 16u64
+            while need_ps < min_ps { need_ps = need_ps * 2u64 }
+            let min_total = need_ps * num_parts
+            if eff_buckets < min_total { eff_buckets = min_total }
+        }
 
         if num_parts == 1u64 {
             let buckets_single = Vec.with_capacity<u64>(eff_buckets)
             for _ in 0u64..eff_buckets { buckets_single.push(0u64) }
             for (h, ro) in single_pairs {
-                insert_bucket_entry(mut buckets_single, eff_buckets, h, ro)
+                if !insert_bucket_entry(mut buckets_single, eff_buckets, h, ro) {
+                    fail StoreError.CompactionIo
+                }
             }
             write_buckets_chunked(bin_fd, buckets_single.view_of())?
         } else {
@@ -1654,7 +1681,9 @@ priv fn merge_cold_segments_to_disk(
                         for r in 0u64..pairs {
                             let h = read_u64_at(cb, r * 16u64)
                             let ro = read_u64_at(cb, r * 16u64 + 8u64)
-                            insert_bucket_entry(mut buckets, part_size, h, ro)
+                            if !insert_bucket_entry(mut buckets, part_size, h, ro) {
+                                fail StoreError.CompactionIo
+                            }
                         }
                         pos = pos + n
                     }
@@ -1958,12 +1987,16 @@ pub fn GenUtxoStore.flush_defer_compact(
                 while i > 0u64 {
                     i = i - 1u64
                     if store.segments[i].find_slot(key) is .Some(slot) {
+                        // Never clear in-place on a segment currently being compacted in the
+                        // background (the worker already omitted the spent coin from seg_new);
+                        // instead write the restored entry into `new_puts` so it lands safely in
+                        // a fresh delta segment outside `compacting_ids`.
+                        if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
+                            break
+                        }
                         if clear_bit(mut store.segments[i].spent_bits, slot) {
                             store.segments[i].spent_count = store.segments[i].spent_count - 1u64
                             dirty_seg[i] = true
-                            if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
-                                store.compaction_delta_log.push((key, false))
-                            }
                         }
                         restored_in_place = true
                         break

@@ -89,19 +89,7 @@ pub fn check_tx_context_free(tx: btc.wire.Tx) fails { BlockRuleError } {
         }
     }
 
-    // Check duplicate inputs (O(n^2) for small tx, or sorted/set for large; here check pairs via Map<u64> or scan).
-    let n_in = tx.inputs.len()
-    let i = 0u64
-    while i < n_in {
-        let j = i + 1u64
-        while j < n_in {
-            if tx.inputs[i].prevout == tx.inputs[j].prevout {
-                fail BlockRuleError.DuplicateInputs
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
+    check_duplicate_inputs(tx.inputs.view_of())?
 
     if tx.is_coinbase() {
         let slen = tx.inputs[0u64].script_sig.len()
@@ -114,6 +102,32 @@ pub fn check_tx_context_free(tx: btc.wire.Tx) fails { BlockRuleError } {
                 fail BlockRuleError.NullPrevoutInNonCoinbase
             }
         }
+    }
+}
+
+priv fn check_duplicate_inputs(inputs: [btc.wire.TxIn]) fails { BlockRuleError } {
+    let n_in = inputs.len
+    if n_in <= 16u64 {
+        let i = 0u64
+        while i < n_in {
+            let j = i + 1u64
+            while j < n_in {
+                if inputs[i].prevout == inputs[j].prevout {
+                    fail BlockRuleError.DuplicateInputs
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        return
+    }
+    let seen = Map.new<(uint.U256, u32), bool>()
+    for inp in inputs {
+        let k = (uint.U256.from_le_bytes(inp.prevout.txid), inp.prevout.vout)
+        if seen.get_view(k) is .Some(_) {
+            fail BlockRuleError.DuplicateInputs
+        }
+        let _ = seen.insert(k, true)
     }
 }
 
@@ -163,7 +177,7 @@ pub fn check_block_context_free(block: btc.wire.Block, check_witness: bool) fail
 
     if check_witness {
         let any_wit = false
-        let k = 1u64
+        let k = 0u64
         while k < block.txs.len() {
             if block.txs[k].has_witness() {
                 any_wit = true
@@ -465,18 +479,7 @@ pub fn precheck_tx(tx: btc.wire.Tx) -> TxPrecheck fails { BlockRuleError } {
         }
     }
 
-    let n_in = tx.inputs.len()
-    let i = 0u64
-    while i < n_in {
-        let j = i + 1u64
-        while j < n_in {
-            if tx.inputs[i].prevout == tx.inputs[j].prevout {
-                fail BlockRuleError.DuplicateInputs
-            }
-            j = j + 1u64
-        }
-        i = i + 1u64
-    }
+    check_duplicate_inputs(tx.inputs.view_of())?
 
     if tx.is_coinbase() {
         let slen = tx.inputs[0u64].script_sig.len()
@@ -555,7 +558,7 @@ pub fn check_block_with_prechecks(
 
     if check_witness {
         let any_wit = false
-        let k = 1u64
+        let k = 0u64
         while k < prechecks.len {
             if prechecks[k].has_witness {
                 any_wit = true
@@ -671,7 +674,7 @@ pub fn check_sequence_locks(
     block_times: [u32],
     enforce_bip68: bool,
 ) fails { BlockRuleError } {
-    if !enforce_bip68 || tx.version < 2i32 { return }
+    if !enforce_bip68 || tx.version.to_u32() < 2u32 { return }
     let prev_h = if spend_height > 0u32 { spend_height - 1u32 } else { 0u32 }
     let prev_mtp = mtp_at_height(block_times, prev_h).to_i64()
     for i in 0u64..tx.inputs.len() {

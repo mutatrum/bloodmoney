@@ -499,6 +499,7 @@ priv fn eval_script_cached(
 
     let altstack = Vec.new<Vec<u8>>()
     let vf_exec = Vec.new<bool>()
+    let vf_false_count = 0u64
     let op_count = 0u64
     let codesep_offset = 0u64
     let codesep_pos = 0xffff_ffffu32
@@ -511,11 +512,7 @@ priv fn eval_script_cached(
     }
 
     while pc < script.len {
-        let exec = for b in vf_exec {
-            if !b { break false }
-        } else {
-            true
-        }
+        let exec = vf_false_count == 0u64
 
         let op = script[pc]
         pc = pc + 1u64
@@ -584,6 +581,7 @@ priv fn eval_script_cached(
                 if op == 0x64u8 { val = !val }
             }
             vf_exec.push(val)
+            if !val { vf_false_count = vf_false_count + 1u64 }
             opcode_idx = opcode_idx + 1u32
             continue
         }
@@ -591,14 +589,21 @@ priv fn eval_script_cached(
             // OP_ELSE
             if vf_exec.is_empty() { fail ScriptError.UnbalancedConditional }
             let last = vf_exec.len() - 1u64
-            vf_exec[last] = !vf_exec[last]
+            let was_true = vf_exec[last]
+            vf_exec[last] = !was_true
+            if was_true {
+                vf_false_count = vf_false_count + 1u64
+            } else {
+                vf_false_count = vf_false_count - 1u64
+            }
             opcode_idx = opcode_idx + 1u32
             continue
         }
         if op == 0x68u8 {
             // OP_ENDIF
             if vf_exec.is_empty() { fail ScriptError.UnbalancedConditional }
-            let _ = vf_exec.pop() ?? false
+            let popped = vf_exec.pop() ?? false
+            if !popped { vf_false_count = vf_false_count - 1u64 }
             opcode_idx = opcode_idx + 1u32
             continue
         }
@@ -1304,7 +1309,10 @@ pub fn verify_script_cached(
         let redeem = pop_stack(mut stack)?
         if flags.witness && (witness_program(redeem.view_of()) is .Some((ver, prog))) {
             had_witness = true
-            if !stack.is_empty() { fail ScriptError.WitnessMalleatedP2sh }
+            let expected_ss = encode_push_for_find_and_delete(redeem.view_of())
+            if !stack.is_empty() || script_sig != expected_ss.view_of() {
+                fail ScriptError.WitnessMalleatedP2sh
+            }
             if ver == 0u8 {
                 verify_witness_v0(prog.view_of(), witness, tx, input_idx, spent_coins, flags, mut cache)?
             }

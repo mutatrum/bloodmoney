@@ -361,6 +361,16 @@ pub fn HeaderChain.add_header(
         fail HeaderError.TimeTooOld { time: header.time, mtp }
     }
 
+    // BIP94 (Testnet4) time-warp prevention on retarget boundaries:
+    // header.time must be >= parent.time - 600 at height % 2016 == 0.
+    let next_h = c.nodes[parent_idx].height + 1u32
+    if c.params.enforce_bip94 && (next_h % DIFFICULTY_ADJUSTMENT_INTERVAL) == 0u32 {
+        let parent_time = c.nodes[parent_idx].header.time
+        if header.time.to_u64() + 600u64 < parent_time.to_u64() {
+            fail HeaderError.TimeTooOld { time: header.time, mtp: parent_time.saturating_sub(600u32) }
+        }
+    }
+
     if now_unix > 0u32 {
         let max_time = now_unix.saturating_add(7200u32)
         if header.time > max_time {
