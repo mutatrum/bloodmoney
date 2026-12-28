@@ -470,6 +470,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         let stratum_tcp_env = std.sys.Env.var("BLOODMONEY_STRATUM_TCP") ?? ""
                         let stratum_unix_env = std.sys.Env.var("BLOODMONEY_STRATUM_UNIX") ?? ""
                         let stratum_payout_hex = std.sys.Env.var("BLOODMONEY_STRATUM_PAYOUT") ?? ""
+                        let stratum_graffiti_env = std.sys.Env.var("BLOODMONEY_STRATUM_GRAFFITI") ?? ""
+                        let stratum_graffiti_budget_env = std.sys.Env.var("BLOODMONEY_STRATUM_GRAFFITI_BUDGET") ?? ""
                         let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
                         if (follow_tip || enable_stratum) && (btc.veins.ShutdownSignal.requested() is .None) {
                             let mempool_path = "$datadir/mempool.dat"
@@ -488,6 +490,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                     if (try std.enc.hex_decode_vec(stratum_payout_hex)) is .Ok(spk) {
                                         scfg.payout_script = move spk
                                     }
+                                }
+                                if stratum_graffiti_env.len > 0u64 {
+                                    scfg.template_graffiti = std.bytes.of_str(stratum_graffiti_env)
+                                }
+                                if stratum_graffiti_budget_env.len > 0u64 {
+                                    let gb = std.num.parse_u64(stratum_graffiti_budget_env) ?? 0u64
+                                    if gb <= 255u64 { scfg.graffiti_budget = gb.to_u8() }
                                 }
                                 let srv = btc.stone.StratumServer.new(scfg)
                                 if stratum_tcp_env.len > 0u64 {

@@ -4,7 +4,111 @@
 namespace btc.stone;
 
 pub const STRATUM_DEFAULT_REFRESH_NS: u64 = 25_000_000_000u64 // 25s in-tip refresh (BIP Section 2.2)
+pub const STRATUM_MAX_COINBASE_RESERVE_WEIGHT: u64 = 80_000u64 // 80k WU cap (matching rbitcoin-sl)
 priv const MAX_RETAINED_JOBS: u64 = 16u64
+priv const DUP_GEN_CAP: u64 = 4_096u64
+priv const EXTRANONCE_QUARANTINE_NS: u64 = 120_000_000_000u64 // 120s release quarantine
+priv const MAX_FUTURE_BLOCK_TIME_SECS: u32 = 7_200u32
+priv const VARDIFF_TARGET_INTERVAL_NS: u64 = 10_000_000_000u64 // 10s target share interval
+priv const VARDIFF_LOW_INTERVAL_NS: u64 = 5_000_000_000u64     // 0.5x target -> step up diff
+priv const VARDIFF_HIGH_INTERVAL_NS: u64 = 17_500_000_000u64   // 1.75x target -> step down diff
+priv const VARDIFF_RETARGET_COOLDOWN_NS: u64 = 30_000_000_000u64 // 30s cooldown
+priv const VARDIFF_DROUGHT_NS: u64 = 60_000_000_000u64         // 60s silence lifeline
+priv const VARDIFF_MIN_SHARES: u64 = 4u64
+priv const MAX_ACTIVE_TARGETS: u64 = 8u64
+
+/// Bounded two-generation duplicate share filter (O(1) RAM cap even under floods, matching Core/rbitcoin-sl).
+pub struct DuplicateShareFilter {
+    cur: Map<uint.U256, bool>,
+    prev: Map<uint.U256, bool>,
+}
+
+pub fn DuplicateShareFilter.new() -> DuplicateShareFilter {
+    DuplicateShareFilter {
+        cur: Map.new<uint.U256, bool>(),
+        prev: Map.new<uint.U256, bool>(),
+    }
+}
+
+pub fn DuplicateShareFilter.clear(mut f: DuplicateShareFilter) {
+    f.cur.clear()
+    f.prev.clear()
+}
+
+/// Returns `true` if `h` is new (and records it), or `false` if already seen in either generation.
+pub fn DuplicateShareFilter.check_and_insert(mut f: DuplicateShareFilter, h: uint.U256) -> bool {
+    if f.cur.get_view(h) is .Some(_) { return false }
+    if f.prev.get_view(h) is .Some(_) { return false }
+    if f.cur.len() >= DUP_GEN_CAP {
+        let old_cur = std.mem.replace(mut f.cur, Map.new<uint.U256, bool>())
+        f.prev = move old_cur
+    }
+    let _ = f.cur.insert(h, true)
+    true
+}
+
+/// Validates serialized `SubmitShare.miner_vouts` strictly: exact count, exact byte length,
+/// valid output values, and total value `<= max_sats`.
+pub fn validate_miner_vouts(raw: [u8], expected_count: u16, max_sats: u64) -> Result<(), str> {
+    if expected_count == 0u16 {
+        if raw.len != 0u64 { return .Err("invalid-miner-vouts") }
+        return .Ok(())
+    }
+    let cur = btc.wire.Cursor.at(0u64)
+    let sum = 0u64
+    for _ in 0u64..expected_count.to_u64() {
+        let val = match try btc.wire.read_u64_le(raw, mut cur) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("invalid-miner-vouts"),
+        }
+        if val > 2_100_000_000_000_000u64 {
+            return .Err("coinbase-value-exceeded")
+        }
+        let spk = match try btc.wire.read_var_bytes(raw, mut cur, 10_000u64) {
+            .Ok(s) => s,
+            .Err(_) => return .Err("invalid-miner-vouts"),
+        }
+        let _ = spk
+        sum = sum + val
+        if sum > max_sats {
+            return .Err("coinbase-value-exceeded")
+        }
+    }
+    if cur.offset != raw.len {
+        return .Err("invalid-miner-vouts")
+    }
+    .Ok(())
+}
+
+priv fn clamp_target(t: uint.U256, min_t: uint.U256, max_t: uint.U256) -> uint.U256 {
+    if t < min_t {
+        min_t
+    } else if t > max_t {
+        max_t
+    } else {
+        t
+    }
+}
+
+/// Scales a 256-bit target by `num / den` without overflowing `U256` (clamping to `U256.MAX`).
+pub fn scale_target(t: uint.U256, num: u64, den: u64) -> uint.U256 {
+    if den == 0u64 { return uint.U256.MAX }
+    let q = t.div(uint.U256.from_u64(den)) ?? uint.U256.ZERO
+    let n256 = uint.U256.from_u64(num)
+    let max_q = if num > 0u64 { uint.U256.MAX.div(n256) ?? uint.U256.MAX } else { uint.U256.MAX }
+    if q > max_q {
+        uint.U256.MAX
+    } else {
+        q.wrapping_mul(n256)
+    }
+}
+
+priv fn avg_target(a: uint.U256, b: uint.U256) -> uint.U256 {
+    let two = uint.U256.from_u64(2u64)
+    let ha = a.div(two) ?? uint.U256.ZERO
+    let hb = b.div(two) ?? uint.U256.ZERO
+    ha.wrapping_add(hb)
+}
 
 pub struct StratumConfig {
     pub server_identity: str,
@@ -168,17 +272,25 @@ pub linear struct StratumClient {
     pub tx_buf: Vec<u8>,
     pub tx_off: u64,
     pub registered: bool,
+    pub slot_id: u32,
     pub user_identity: str,
     pub nominal_hash_rate: u64,
     pub session_extranonce: Vec<u8>,
     pub target_id: u8,
     pub target: uint.U256,
+    pub active_targets: Vec<(u8, uint.U256)>,
+    pub window_start_ns: u64,
+    pub last_share_ns: u64,
+    pub last_retarget_ns: u64,
+    pub window_shares: u64,
+    pub window_max_hash: uint.U256,
+    pub coinbase_weight_need: u32,
     pub shares_accepted: u64,
     pub blocks_found: u64,
     pub dead: bool,
 }
 
-priv fn StratumClient.new(move fd: std.os.Fd, default_target: uint.U256) -> StratumClient {
+priv fn StratumClient.new(move fd: std.os.Fd, default_target: uint.U256, now_ns: u64) -> StratumClient {
     StratumClient {
         fd,
         rx_buf: Vec.new<u8>(),
@@ -186,11 +298,19 @@ priv fn StratumClient.new(move fd: std.os.Fd, default_target: uint.U256) -> Stra
         tx_buf: Vec.new<u8>(),
         tx_off: 0u64,
         registered: false,
+        slot_id: 0u32,
         user_identity: "",
         nominal_hash_rate: 0u64,
         session_extranonce: Vec.new<u8>(),
         target_id: 0u8,
         target: default_target,
+        active_targets: Vec.new<(u8, uint.U256)>(),
+        window_start_ns: now_ns,
+        last_share_ns: now_ns,
+        last_retarget_ns: now_ns,
+        window_shares: 0u64,
+        window_max_hash: uint.U256.ZERO,
+        coinbase_weight_need: 0u32,
         shares_accepted: 0u64,
         blocks_found: 0u64,
         dead: false,
@@ -199,15 +319,40 @@ priv fn StratumClient.new(move fd: std.os.Fd, default_target: uint.U256) -> Stra
 
 priv fn StratumClient.close_quiet(move c: StratumClient) needs { std.sys.Net } {
     let StratumClient {
-        fd, rx_buf, rx_off, tx_buf, tx_off, registered, user_identity,
-        nominal_hash_rate, session_extranonce, target_id, target,
-        shares_accepted, blocks_found, dead,
+        fd, rx_buf, rx_off, tx_buf, tx_off, registered, slot_id, user_identity,
+        nominal_hash_rate, session_extranonce, target_id, target, active_targets,
+        window_start_ns, last_share_ns, last_retarget_ns, window_shares, window_max_hash,
+        coinbase_weight_need, shares_accepted, blocks_found, dead,
     } = c
     let _ = rx_buf; let _ = rx_off; let _ = tx_buf; let _ = tx_off
-    let _ = registered; let _ = user_identity; let _ = nominal_hash_rate
-    let _ = session_extranonce; let _ = target_id; let _ = target
+    let _ = registered; let _ = slot_id; let _ = user_identity; let _ = nominal_hash_rate
+    let _ = session_extranonce; let _ = target_id; let _ = target; let _ = active_targets
+    let _ = window_start_ns; let _ = last_share_ns; let _ = last_retarget_ns
+    let _ = window_shares; let _ = window_max_hash; let _ = coinbase_weight_need
     let _ = shares_accepted; let _ = blocks_found; let _ = dead
     std.sys.Net.close_quiet(move fd)
+}
+
+priv fn StratumClient.issue_target(mut c: StratumClient, new_target: uint.U256) {
+    let next_tid = if c.target_id == 255u8 { 1u8 } else { c.target_id + 1u8 }
+    c.target = new_target
+    c.target_id = next_tid
+    c.active_targets.push((next_tid, new_target))
+    if c.active_targets.len() > MAX_ACTIVE_TARGETS {
+        let trimmed = Vec.with_capacity<(u8, uint.U256)>(MAX_ACTIVE_TARGETS)
+        let start = c.active_targets.len() - MAX_ACTIVE_TARGETS
+        for i in start..c.active_targets.len() {
+            trimmed.push(c.active_targets[i])
+        }
+        c.active_targets = move trimmed
+    }
+    let t_bytes = new_target.to_le_bytes()
+    let tv = Vec.with_capacity<u8>(32u64)
+    for k in 0u64..32u64 { tv.push(t_bytes[k]) }
+    c.queue_msg(StratumMessage.SetTarget(SetTarget {
+        target: move tv,
+        target_id: next_tid,
+    }))
 }
 
 priv fn StratumClient.queue_msg(mut c: StratumClient, msg: StratumMessage) {
@@ -271,6 +416,9 @@ pub linear struct StratumServer {
     pub jobs: Vec<StratumJobRecord>,
     pub next_job_id: u32,
     pub next_slot_id: u32,
+    pub released_slots: Vec<(u32, u64)>,
+    pub dup_filter: DuplicateShareFilter,
+    pub seen_tip_hash: [u8; 32],
     pub last_broadcast_ns: u64,
 }
 
@@ -284,6 +432,9 @@ pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
         jobs: Vec.new<StratumJobRecord>(),
         next_job_id: 1u32,
         next_slot_id: 0u32,
+        released_slots: Vec.new<(u32, u64)>(),
+        dup_filter: DuplicateShareFilter.new(),
+        seen_tip_hash: [0u8; 32],
         last_broadcast_ns: 0u64,
     }
 }
@@ -291,9 +442,10 @@ pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
 pub fn StratumServer.close(move srv: StratumServer) needs { std.sys.Net, std.sys.Fs } {
     let StratumServer {
         cfg, tcp_listener, unix_listener, unix_path, clients, jobs,
-        next_job_id, next_slot_id, last_broadcast_ns,
+        next_job_id, next_slot_id, released_slots, dup_filter, seen_tip_hash, last_broadcast_ns,
     } = srv
-    let _ = cfg; let _ = jobs; let _ = next_job_id; let _ = next_slot_id; let _ = last_broadcast_ns
+    let _ = cfg; let _ = jobs; let _ = next_job_id; let _ = next_slot_id
+    let _ = released_slots; let _ = dup_filter; let _ = seen_tip_hash; let _ = last_broadcast_ns
     if move tcp_listener is .Some(l) {
         std.sys.Net.close_quiet(move l)
     }
@@ -304,6 +456,61 @@ pub fn StratumServer.close(move srv: StratumServer) needs { std.sys.Net, std.sys
         let _ = try std.sys.Fs.remove(unix_path)
     }
     clients.drain_with { move c => c.close_quiet() }
+}
+
+/// Computes the required block coinbase weight reservation based on connected clients'
+/// `SubmitShare.coinbase_weight_need` reports (clamped to `[cfg.coinbase_weight_budget, 80_000]` WU).
+pub fn StratumServer.required_coinbase_reserve_weight(srv: StratumServer) -> u64 {
+    let need = srv.cfg.coinbase_weight_budget.to_u64()
+    let max_client_need = 0u64
+    for i in 0u64..srv.clients.len() {
+        if srv.clients[i].registered && !srv.clients[i].dead {
+            let cn = srv.clients[i].coinbase_weight_need.to_u64()
+            if cn > max_client_need { max_client_need = cn }
+        }
+    }
+    let eff = if max_client_need > 0u64 {
+        let with_headroom = max_client_need + 1_024u64
+        if with_headroom > need { with_headroom } else { need }
+    } else {
+        need
+    }
+    if eff > STRATUM_MAX_COINBASE_RESERVE_WEIGHT {
+        STRATUM_MAX_COINBASE_RESERVE_WEIGHT
+    } else {
+        eff
+    }
+}
+
+pub fn StratumServer.alloc_extranonce_slot(mut srv: StratumServer, now_ns: u64) -> Option<(u32, Vec<u8>)> {
+    // Reuse the oldest released slot whose 120s quarantine has expired before advancing next_slot_id.
+    let reuse_idx: Option<u64> = .None
+    for i in 0u64..srv.released_slots.len() {
+        let (_, rel_ns) = srv.released_slots[i]
+        if now_ns >= rel_ns && (now_ns - rel_ns) >= EXTRANONCE_QUARANTINE_NS {
+            reuse_idx = .Some(i)
+            break
+        }
+    }
+    if reuse_idx is .Some(ri) {
+        let (sid, _) = srv.released_slots[ri]
+        let kept = Vec.with_capacity<(u32, u64)>(srv.released_slots.len() - 1u64)
+        for i in 0u64..srv.released_slots.len() {
+            if i != ri { kept.push(srv.released_slots[i]) }
+        }
+        srv.released_slots = move kept
+        if encode_extranonce_slot(sid) is .Some(en) {
+            return .Some((sid, move en))
+        }
+    }
+    let sid = srv.next_slot_id
+    match encode_extranonce_slot(sid) {
+        .Some(en) => {
+            srv.next_slot_id = srv.next_slot_id + 1u32
+            .Some((sid, move en))
+        },
+        .None => .None,
+    }
 }
 
 /// Binds a non-blocking Direct Framed TCP listener (`stratum-local://`, default port `3332`).
@@ -338,17 +545,19 @@ pub fn StratumServer.bind_unix(
 }
 
 /// Attaches an already-connected non-blocking client socket (useful for `SimNet.pair()` tests).
-pub fn StratumServer.add_client_fd(mut srv: StratumServer, move fd: std.os.Fd) {
-    srv.clients.push_linear(StratumClient.new(move fd, srv.cfg.max_share_target))
+pub fn StratumServer.add_client_fd(mut srv: StratumServer, move fd: std.os.Fd) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    srv.clients.push_linear(StratumClient.new(move fd, srv.cfg.max_share_target, now_ns))
 }
 
 /// Accepts any pending TCP or Unix IPC connections without blocking.
-pub fn StratumServer.accept_pending(mut srv: StratumServer) needs { std.sys.Net } {
+pub fn StratumServer.accept_pending(mut srv: StratumServer) needs { std.sys.Net, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
     let tcp = std.mem.replace(mut srv.tcp_listener, .None)
     if move tcp is .Some(l) {
         loop {
             match try std.sys.Net.accept_nonblocking(l) {
-                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target)),
+                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target, now_ns)),
                 .Err(_) => break,
             }
         }
@@ -359,7 +568,7 @@ pub fn StratumServer.accept_pending(mut srv: StratumServer) needs { std.sys.Net 
     if move unix is .Some(u) {
         loop {
             match try std.sys.Net.accept_nonblocking(u) {
-                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target)),
+                .Ok(cfd) => srv.clients.push_linear(StratumClient.new(move cfd, srv.cfg.max_share_target, now_ns)),
                 .Err(_) => break,
             }
         }
@@ -376,8 +585,15 @@ pub fn StratumServer.update_template(
 ) needs { std.sys.Net, std.sys.Clock } {
     let job_id = srv.next_job_id
     srv.next_job_id = srv.next_job_id + 1u32
-    let job = build_mining_job(job_id, tpl, srv.cfg)
+    let eff_cfg = srv.cfg.clone()
+    eff_cfg.coinbase_weight_budget = srv.required_coinbase_reserve_weight().to_u32()
+    let job = build_mining_job(job_id, tpl, eff_cfg)
     let frame = StratumMessage.MiningJob(job.clone()).encode()
+
+    if srv.seen_tip_hash != tpl.prev_block_hash {
+        srv.seen_tip_hash = tpl.prev_block_hash
+        srv.dup_filter.clear()
+    }
 
     // Drop jobs from older tips if we exceeded MAX_RETAINED_JOBS.
     srv.jobs.push(StratumJobRecord { job: move job, tpl: tpl.clone() })
@@ -432,12 +648,82 @@ priv fn assemble_solved_block(
     .Some(btc.wire.Block { header: hdr.clone(), txs: move all_txs })
 }
 
+/// Evaluates cadence + Pareto observed-diff floor ramp vardiff after an accepted share.
+pub fn maybe_retarget_on_share(
+    mut c: StratumClient,
+    pow_u256: uint.U256,
+    now_ns: u64,
+    nbits_target: uint.U256,
+    max_share_target: uint.U256,
+) {
+    c.window_shares = c.window_shares + 1u64
+    c.last_share_ns = now_ns
+    if c.window_shares == 1u64 || pow_u256 > c.window_max_hash {
+        c.window_max_hash = pow_u256
+    }
+    if c.window_shares < VARDIFF_MIN_SHARES {
+        return
+    }
+    if now_ns < c.last_retarget_ns || (now_ns - c.last_retarget_ns) < VARDIFF_RETARGET_COOLDOWN_NS {
+        return
+    }
+
+    let elapsed_ns = if now_ns > c.window_start_ns { now_ns - c.window_start_ns } else { 1u64 }
+    let avg_ns = elapsed_ns / c.window_shares
+    let new_t = c.target
+    let should_update = false
+
+    if avg_ns < VARDIFF_LOW_INTERVAL_NS {
+        // Shares arriving too fast -> make target smaller (harder), damped 50%, max 4x harder.
+        let ideal = scale_target(c.target, avg_ns, VARDIFF_TARGET_INTERVAL_NS)
+        let damped = avg_target(c.target, ideal)
+        let min_step = scale_target(c.target, 1u64, 4u64)
+        new_t = clamp_target(damped, min_step, c.target)
+        should_update = true
+    } else if avg_ns > VARDIFF_HIGH_INTERVAL_NS {
+        // Shares arriving too slow -> make target larger (easier), damped 50%, max 4x easier.
+        let capped_avg = if avg_ns > VARDIFF_TARGET_INTERVAL_NS * 4u64 {
+            VARDIFF_TARGET_INTERVAL_NS * 4u64
+        } else {
+            avg_ns
+        }
+        let ideal = scale_target(c.target, capped_avg, VARDIFF_TARGET_INTERVAL_NS)
+        let damped = avg_target(c.target, ideal)
+        let max_step = scale_target(c.target, 4u64, 1u64)
+        new_t = clamp_target(damped, c.target, max_step)
+        should_update = true
+    } else if c.window_max_hash > uint.U256.ZERO {
+        // BIP Section 6.1 Pareto observed-diff floor ramp:
+        // If downstream intermediary filters shares far above D_up, ramp D_up toward
+        // ((N - 1) / N) * min(H_i) (in target space: window_max_hash * N / (N - 1)).
+        let pareto_t = scale_target(c.window_max_hash, c.window_shares, c.window_shares - 1u64)
+        let half_cur = scale_target(c.target, 1u64, 2u64)
+        if pareto_t < half_cur {
+            new_t = pareto_t
+            should_update = true
+        }
+    }
+
+    if should_update {
+        let clamped = clamp_target(new_t, nbits_target, max_share_target)
+        if clamped != c.target {
+            c.issue_target(clamped)
+            c.window_shares = 0u64
+            c.window_start_ns = now_ns
+            c.last_retarget_ns = now_ns
+            c.window_max_hash = uint.U256.ZERO
+        }
+    }
+}
+
 /// Validates a `SubmitShare`, sends `ShareResponse`, and if the share meets network `nbits`
 /// validates and connects the solved block on `chainstate` (returning `.Some(block)` for P2P relay).
 priv fn handle_submit_share(
     mut srv: StratumServer,
     c_idx: u64,
     share: SubmitShare,
+    now_ns: u64,
+    wall_secs: u32,
     mut cs: btc.pulse.ChainState,
     mut mp: btc.newblood.Mempool,
     halving_interval: u32,
@@ -486,8 +772,10 @@ priv fn handle_submit_share(
         return .None
     }
 
-    // Check assigned sessionExtranonce prefix.
-    if !bytes_starts_with(share.miner_extranonce.view_of(), srv.clients[c_idx].session_extranonce.view_of()) {
+    // Check assigned sessionExtranonce prefix and 16-byte max extranonce length.
+    if share.miner_extranonce.len() > 16u64
+        || !bytes_starts_with(share.miner_extranonce.view_of(), srv.clients[c_idx].session_extranonce.view_of())
+    {
         srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
             share_id: share.share_id,
             job_id: share.job_id,
@@ -511,7 +799,7 @@ priv fn handle_submit_share(
         return .None
     }
 
-    // Check graffiti budget, coinbase weight budget, & ntime floor.
+    // Check graffiti budget, coinbase weight budget, minerVouts validity, & ntime bounds.
     if share.miner_graffiti.len() > rec.job.graffiti_budget.to_u64() {
         srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
             share_id: share.share_id,
@@ -533,7 +821,27 @@ priv fn handle_submit_share(
         }))
         return .None
     }
-    if share.ntime < rec.tpl.min_time {
+    if rec.job.template_vout_count.to_u64() + share.miner_vout_count.to_u64() == 0u64 {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: "invalid-miner-vouts",
+        }))
+        return .None
+    }
+    if validate_miner_vouts(share.miner_vouts.view_of(), share.miner_vout_count, rec.job.unallocated_sats) is .Err(vout_err) {
+        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+            share_id: share.share_id,
+            job_id: share.job_id,
+            status: ShareStatus.Rejected,
+            block_found: false,
+            reason: vout_err,
+        }))
+        return .None
+    }
+    if share.ntime < rec.tpl.min_time || (wall_secs > 0u32 && share.ntime > wall_secs + MAX_FUTURE_BLOCK_TIME_SECS) {
         srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
             share_id: share.share_id,
             job_id: share.job_id,
@@ -544,18 +852,63 @@ priv fn handle_submit_share(
         return .None
     }
 
+    // Track dynamic coinbaseWeightNeed reported by pool intermediaries.
+    srv.clients[c_idx].coinbase_weight_need = share.coinbase_weight_need
+
     // Derive candidate 80-byte header & PoW hash.
     let (hdr, pow_hash) = derive_share_header(rec.job, share)
     let pow_u256 = btc.bloodline.hash_to_u256(pow_hash)
 
-    // Compare against session share target.
-    if pow_u256 > srv.clients[c_idx].target {
+    // Session-scoped targetId resolution & older-target purge (network blocks always pass).
+    let meets_network = pow_u256 <= rec.tpl.target
+    if !meets_network {
+        let matched_idx: Option<u64> = .None
+        for ti in 0u64..srv.clients[c_idx].active_targets.len() {
+            let (tid, _) = srv.clients[c_idx].active_targets[ti]
+            if tid == share.target_id {
+                matched_idx = .Some(ti)
+                break
+            }
+        }
+        let .Some(ti) = matched_idx else {
+            srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+                share_id: share.share_id,
+                job_id: share.job_id,
+                status: ShareStatus.Stale,
+                block_found: false,
+                reason: "stale-target",
+            }))
+            return .None
+        }
+        let (_, eff_target) = srv.clients[c_idx].active_targets[ti]
+        if pow_u256 > eff_target {
+            srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+                share_id: share.share_id,
+                job_id: share.job_id,
+                status: ShareStatus.Rejected,
+                block_found: false,
+                reason: "low-difficulty-share",
+            }))
+            return .None
+        }
+        // Purge strictly older active targets once client advances to a newer targetId.
+        if ti > 0u64 {
+            let kept_t = Vec.with_capacity<(u8, uint.U256)>(srv.clients[c_idx].active_targets.len() - ti)
+            for k in ti..srv.clients[c_idx].active_targets.len() {
+                kept_t.push(srv.clients[c_idx].active_targets[k])
+            }
+            srv.clients[c_idx].active_targets = move kept_t
+        }
+    }
+
+    // Bounded 2-generation duplicate share filter.
+    if !srv.dup_filter.check_and_insert(pow_u256) {
         srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
             share_id: share.share_id,
             job_id: share.job_id,
             status: ShareStatus.Rejected,
             block_found: false,
-            reason: "low-difficulty-share",
+            reason: "duplicate-share",
         }))
         return .None
     }
@@ -565,7 +918,7 @@ priv fn handle_submit_share(
     // Check if share ALSO meets full network difficulty (`nbits`)!
     let block_found = false
     let solved_block: Option<btc.wire.Block> = .None
-    if pow_u256 <= rec.tpl.target {
+    if meets_network {
         if assemble_solved_block(rec, share, hdr) is .Some(blk) {
             let conn_ok = try {
                 let _ = cs.connect_block(blk, rec.tpl.height, halving_interval, block_flags, true)?
@@ -589,19 +942,26 @@ priv fn handle_submit_share(
         block_found,
         reason: "",
     }))
+
+    // Evaluate cadence + Pareto floor-ramp vardiff retargeting.
+    maybe_retarget_on_share(mut srv.clients[c_idx], pow_u256, now_ns, rec.tpl.target, srv.cfg.max_share_target)
     solved_block
 }
 
 /// Polls all connected Stratum Local clients (accepts new connections, reads/handles frames,
-/// flushes replies, and prunes closed connections). Returns any solved blocks connected to `cs`.
+/// checks 60s vardiff drought lifelines, flushes replies, and prunes closed connections).
+/// Returns any solved blocks connected to `cs`.
 pub fn StratumServer.poll_once(
     mut srv: StratumServer,
     mut cs: btc.pulse.ChainState,
     mut mp: btc.newblood.Mempool,
     halving_interval: u32,
     block_flags: btc.bloodtest.BlockFlags,
-) -> Vec<btc.wire.Block> needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, btc.bloodtest.Sigs } {
+) -> Vec<btc.wire.Block> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, btc.bloodtest.Sigs } {
     srv.accept_pending()
+    let now_ns = std.sys.Clock.now()
+    let wall_ns = std.sys.Clock.wall().ns
+    let wall_secs = if wall_ns > 0i64 { (wall_ns / 1_000_000_000i64).to_u32() } else { 0u32 }
     let solved = Vec.new<btc.wire.Block>()
 
     for ci in 0u64..srv.clients.len() {
@@ -639,8 +999,8 @@ pub fn StratumServer.poll_once(
                         srv.clients[ci].dead = true
                         break
                     }
-                    let slot_opt = encode_extranonce_slot(srv.next_slot_id)
-                    let .Some(en) = move slot_opt else {
+                    let slot_opt = srv.alloc_extranonce_slot(now_ns)
+                    let .Some((sid, en)) = move slot_opt else {
                         srv.clients[ci].queue_msg(StratumMessage.RegisterResponse(RegisterResponse {
                             status: RegisterStatus.Rejected,
                             server_identity: srv.cfg.server_identity.clone(),
@@ -653,11 +1013,14 @@ pub fn StratumServer.poll_once(
                         srv.clients[ci].dead = true
                         break
                     }
-                    srv.next_slot_id = srv.next_slot_id + 1u32
                     srv.clients[ci].registered = true
+                    srv.clients[ci].slot_id = sid
                     srv.clients[ci].user_identity = req.user_identity.clone()
                     srv.clients[ci].nominal_hash_rate = req.nominal_hash_rate
                     srv.clients[ci].session_extranonce = en.clone()
+                    srv.clients[ci].window_start_ns = now_ns
+                    srv.clients[ci].last_share_ns = now_ns
+                    srv.clients[ci].last_retarget_ns = now_ns
 
                     srv.clients[ci].queue_msg(StratumMessage.RegisterResponse(RegisterResponse {
                         status: RegisterStatus.Accepted,
@@ -675,15 +1038,7 @@ pub fn StratumServer.poll_once(
                         uint.U256.ONE
                     }
                     let t = compute_initial_target(req.nominal_hash_rate, nbits_t, srv.cfg.max_share_target)
-                    srv.clients[ci].target = t
-                    srv.clients[ci].target_id = 1u8
-                    let t_bytes = t.to_le_bytes()
-                    let tv = Vec.with_capacity<u8>(32u64)
-                    for k in 0u64..32u64 { tv.push(t_bytes[k]) }
-                    srv.clients[ci].queue_msg(StratumMessage.SetTarget(SetTarget {
-                        target: move tv,
-                        target_id: 1u8,
-                    }))
+                    srv.clients[ci].issue_target(t)
 
                     if !srv.jobs.is_empty() {
                         let active = srv.jobs[srv.jobs.len() - 1u64].job.clone()
@@ -691,7 +1046,7 @@ pub fn StratumServer.poll_once(
                     }
                 },
                 StratumMessage.SubmitShare(share) => {
-                    if handle_submit_share(mut srv, ci, share, mut cs, mut mp, halving_interval, block_flags) is .Some(blk) {
+                    if handle_submit_share(mut srv, ci, share, now_ns, wall_secs, mut cs, mut mp, halving_interval, block_flags) is .Some(blk) {
                         solved.push(move blk)
                     }
                 },
@@ -701,6 +1056,28 @@ pub fn StratumServer.poll_once(
                     break
                 },
             }
+        }
+
+        // 60s vardiff drought lifeline: step target easier by 2x if silent and above min difficulty.
+        if srv.clients[ci].registered && !srv.clients[ci].dead
+            && now_ns >= srv.clients[ci].last_share_ns
+            && (now_ns - srv.clients[ci].last_share_ns) >= VARDIFF_DROUGHT_NS
+            && srv.clients[ci].target < srv.cfg.max_share_target
+        {
+            let nbits_t = if !srv.jobs.is_empty() {
+                srv.jobs[srv.jobs.len() - 1u64].tpl.target
+            } else {
+                uint.U256.ONE
+            }
+            let easier = clamp_target(scale_target(srv.clients[ci].target, 2u64, 1u64), nbits_t, srv.cfg.max_share_target)
+            if easier != srv.clients[ci].target {
+                srv.clients[ci].issue_target(easier)
+            }
+            srv.clients[ci].last_share_ns = now_ns
+            srv.clients[ci].last_retarget_ns = now_ns
+            srv.clients[ci].window_shares = 0u64
+            srv.clients[ci].window_start_ns = now_ns
+            srv.clients[ci].window_max_hash = uint.U256.ZERO
         }
 
         // Compact consumed rx_buf prefix.
@@ -718,7 +1095,7 @@ pub fn StratumServer.poll_once(
         }
     }
 
-    // Prune closed/dead clients.
+    // Prune closed/dead clients and quarantine their released extranonce slots for 120s.
     let has_dead = false
     for ci in 0u64..srv.clients.len() {
         if srv.clients[ci].dead { has_dead = true; break }
@@ -728,6 +1105,9 @@ pub fn StratumServer.poll_once(
         let kept = Vec.new_linear<StratumClient>()
         old.drain_with { move c =>
             if c.dead {
+                if c.registered {
+                    srv.released_slots.push((c.slot_id, now_ns))
+                }
                 c.close_quiet()
             } else {
                 kept.push_linear(move c)

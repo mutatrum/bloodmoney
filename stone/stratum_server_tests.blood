@@ -198,3 +198,75 @@ test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, 
         }
     }
 }
+
+test "StratumServer parity: duplicate filter, minerVouts validation, coinbaseWeightNeed, quarantine, and Pareto vardiff" {
+    // 1. Bounded 2-generation DuplicateShareFilter.
+    let df = DuplicateShareFilter.new()
+    let h1 = uint.U256.from_u64(111u64)
+    let h2 = uint.U256.from_u64(222u64)
+    assert df.check_and_insert(h1)
+    assert !df.check_and_insert(h1)
+    assert df.check_and_insert(h2)
+    df.clear()
+    assert df.check_and_insert(h1)
+
+    // 2. validate_miner_vouts strict checks.
+    let spk = Vec.new<u8>()
+    spk.push(0x51u8)
+    let mv_ok = std.bytes.Bytes.new()
+    mv_ok.push_u64_le(1_000u64)
+    btc.wire.write_var_bytes(mut mv_ok, spk.view_of())
+    assert validate_miner_vouts(mv_ok.view_of(), 1u16, 1_000u64) is .Ok(())
+    assert validate_miner_vouts(mv_ok.view_of(), 1u16, 999u64) is .Err("coinbase-value-exceeded")
+    assert validate_miner_vouts(mv_ok.view_of(), 2u16, 5_000u64) is .Err("invalid-miner-vouts")
+    assert validate_miner_vouts(mv_ok.view_of(), 0u16, 5_000u64) is .Err("invalid-miner-vouts")
+
+    // 3. Dynamic coinbaseWeightNeed, extranonce quarantine recycling, and Pareto floor ramp.
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+    } {
+        let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Mainnet)
+        let cfg = StratumConfig.for_chain(params)
+        let srv = StratumServer.new(cfg)
+        defer srv.close()
+
+        // Default reserve = 8,000 WU; expands with client coinbase_weight_need up to 80,000 WU.
+        assert srv.required_coinbase_reserve_weight() == 8_000u64
+        let (cfd, sfd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move cfd)
+        srv.add_client_fd(move sfd)
+        srv.clients[0u64].registered = true
+        srv.clients[0u64].coinbase_weight_need = 20_000u32
+        assert srv.required_coinbase_reserve_weight() == 21_024u64
+        srv.clients[0u64].coinbase_weight_need = 999_999u32
+        assert srv.required_coinbase_reserve_weight() == STRATUM_MAX_COINBASE_RESERVE_WEIGHT
+
+        // Extranonce slot quarantine (120s): released slot 0 is held during quarantine, reused after 120s.
+        let s0 = srv.alloc_extranonce_slot(1_000_000_000u64)
+        assert s0 is .Some((0u32, _))
+        srv.released_slots.push((0u32, 1_000_000_000u64))
+        let s1 = srv.alloc_extranonce_slot(50_000_000_000u64) // only 49s elapsed -> allocates slot 1
+        assert s1 is .Some((1u32, _))
+        let s2 = srv.alloc_extranonce_slot(130_000_000_000u64) // 129s elapsed -> reuses slot 0!
+        assert s2 is .Some((0u32, _))
+
+        // Pareto floor ramp: 4 shares with hashes 100x harder than current target inside cadence deadband.
+        let diff1 = btc.bloodline.compact_to_target(0x1d00_ffffu32).target
+        let hard_hash = scale_target(diff1, 1u64, 100u64)
+        let nbits_floor = scale_target(diff1, 1u64, 10_000u64)
+        srv.clients[0u64].target = diff1
+        srv.clients[0u64].target_id = 1u8
+        srv.clients[0u64].window_start_ns = 0u64
+        srv.clients[0u64].last_retarget_ns = 0u64
+        for i in 1u64..=4u64 {
+            // 10s apart (right on target cadence -> triggers Pareto ramp on 4th share at t=40s).
+            maybe_retarget_on_share(mut srv.clients[0u64], hard_hash, i * 10_000_000_000u64, nbits_floor, diff1)
+        }
+        assert srv.clients[0u64].target_id == 2u8
+        assert srv.clients[0u64].target < scale_target(diff1, 1u64, 50u64)
+    }
+}

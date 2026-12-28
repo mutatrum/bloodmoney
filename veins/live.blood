@@ -479,12 +479,14 @@ pub fn follow_tip_on_fds_with_stratum(
                 } else {
                     (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                 }
+                let tcfg = btc.stone.TemplateConfig.default()
+                tcfg.coinbase_reserve_weight = srv.required_coinbase_reserve_weight()
                 let tpl = btc.stone.build_block_template(
                     header_chain,
                     chainstate,
                     mempool,
                     tpl_time,
-                    btc.stone.TemplateConfig.default(),
+                    tcfg,
                 )
                 srv.update_template(tpl)
                 last_stratum_tip = chainstate.tip_hash
