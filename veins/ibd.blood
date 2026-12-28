@@ -198,6 +198,17 @@ pub fn ibd_sync_on_fd(
     }
     let blocks_connected = 0u64
     let total_txs = 0u64
+    let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
+        try {
+            .Some(btc.bloodbank.BlockArchive.open(cfg.archive_dir, magic, 0u64)?)
+        } catch {
+            btc.bloodbank.ArchiveError.CorruptIndex => .None,
+            btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
+            _ => ?,
+        }
+    } else {
+        .None
+    }
     let reorder = Map.new<uint.U256, btc.wire.Block>()
     let win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
     let refill_at = win / 2u64
@@ -236,6 +247,13 @@ pub fn ibd_sync_on_fd(
                 block_flags_for_height(chain_id, h_u32),
                 cfg.verify_scripts,
             )?
+            if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+                let raw_b = std.bytes.Bytes.new()
+                blk.encode(mut raw_b)
+                let res = try arch.put_raw_block(active_path[target_connect], raw_b.view_of())
+                archive_opt = .Some(move arch)
+                if res is .Err(e) { fail e }
+            }
             chainstate.events.clear()
             blocks_connected = blocks_connected + 1u64
             total_txs = total_txs + ntx
@@ -260,6 +278,13 @@ pub fn ibd_sync_on_fd(
                         block_flags_for_height(chain_id, h_u32),
                         cfg.verify_scripts,
                     )?
+                    if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+                        let raw_b = std.bytes.Bytes.new()
+                        blk.encode(mut raw_b)
+                        let res = try arch.put_raw_block(active_path[target_connect], raw_b.view_of())
+                        archive_opt = .Some(move arch)
+                        if res is .Err(e) { fail e }
+                    }
                     chainstate.events.clear()
                     blocks_connected = blocks_connected + 1u64
                     total_txs = total_txs + ntx
