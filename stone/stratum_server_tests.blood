@@ -216,7 +216,7 @@ test "StratumServer parity: duplicate filter, minerVouts validation, coinbaseWei
     let mv_ok = std.bytes.Bytes.new()
     mv_ok.push_u64_le(1_000u64)
     btc.wire.write_var_bytes(mut mv_ok, spk.view_of())
-    assert validate_miner_vouts(mv_ok.view_of(), 1u16, 1_000u64) is .Ok(())
+    assert validate_miner_vouts(mv_ok.view_of(), 1u16, 1_000u64) is .Ok(0u64)
     assert validate_miner_vouts(mv_ok.view_of(), 1u16, 999u64) is .Err("coinbase-value-exceeded")
     assert validate_miner_vouts(mv_ok.view_of(), 2u16, 5_000u64) is .Err("invalid-miner-vouts")
     assert validate_miner_vouts(mv_ok.view_of(), 0u16, 5_000u64) is .Err("invalid-miner-vouts")

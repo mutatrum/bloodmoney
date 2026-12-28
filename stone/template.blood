@@ -7,6 +7,7 @@ namespace btc.stone;
 pub const DEFAULT_BLOCK_MAX_WEIGHT: u64 = 4_000_000u64
 pub const DEFAULT_COINBASE_RESERVE_WEIGHT: u64 = 8_000u64
 pub const DEFAULT_BLOCK_MAX_SIGOPS: u64 = 80_000u64
+pub const DEFAULT_COINBASE_RESERVE_SIGOPS: u64 = 400u64
 pub const DEFAULT_BLOCK_VERSION: i32 = 0x2000_0000i32
 pub const DEFAULT_MIN_TEMPLATE_FEERATE: u64 = 1_000u64 // 1,000 sat/kvB (1 sat/vB)
 
@@ -135,7 +136,12 @@ pub fn build_block_template(
     let min_time = mtp + 1u32
     let cur_time = if cur_time_sec < min_time { min_time } else { cur_time_sec }
     let bits = if !header_chain.nodes.is_empty() {
-        header_chain.expected_bits(header_chain.best_idx, cur_time)
+        let tip_key = uint.U256.from_le_bytes(chainstate.tip_hash)
+        let parent_idx = match header_chain.index.get_view(tip_key) {
+            .Some(idx_v) => idx_v.to_owned(),
+            .None => header_chain.best_idx,
+        }
+        header_chain.expected_bits(parent_idx, cur_time)
     } else {
         header_chain.params.pow_limit_bits
     }
@@ -146,6 +152,11 @@ pub fn build_block_template(
     let reserve_w = if cfg.coinbase_reserve_weight >= max_w { 0u64 } else { cfg.coinbase_reserve_weight }
     let tx_weight_budget = max_w - reserve_w
     let max_sigops = if cfg.max_sigops == 0u64 { DEFAULT_BLOCK_MAX_SIGOPS } else { cfg.max_sigops }
+    let tx_sigop_budget = if max_sigops > DEFAULT_COINBASE_RESERVE_SIGOPS {
+        max_sigops - DEFAULT_COINBASE_RESERVE_SIGOPS
+    } else {
+        0u64
+    }
 
     let candidates = mempool.top_by_ancestor_feerate()
     let included = Map.new<uint.U256, u64>()
@@ -190,7 +201,7 @@ pub fn build_block_template(
 
         let used_tx_weight = total_weight - reserve_w
         if used_tx_weight + pkg_weight > tx_weight_budget { continue }
-        if total_sigops + pkg_sigops > max_sigops { continue }
+        if total_sigops + pkg_sigops > tx_sigop_budget { continue }
 
         // Enforce minimum package feerate floor (sat/kvB).
         let pkg_vsize = (pkg_weight + 3u64) / 4u64

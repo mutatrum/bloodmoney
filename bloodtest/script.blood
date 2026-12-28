@@ -202,7 +202,7 @@ priv fn is_op_success(op: u8) -> bool {
         || (op >= 0xbbu8 && op <= 0xfeu8)
 }
 
-priv fn is_push_only(script: [u8]) -> bool {
+pub fn is_push_only(script: [u8]) -> bool {
     let i = 0u64
     while i < script.len {
         let op = script[i]

@@ -122,14 +122,79 @@ priv fn serve_getheaders(
 }
 
 /// Serves a peer's `getdata` request using `archive_opt` (raw `block` frames), `mempool`
-/// (`tx` messages), and `notfound` for misses. Returns `(blocks_served, txs_served)`.
-priv fn serve_getdata(
+priv const PEER_MAX_TX_BUF_BYTES: u64 = 16_777_216u64 // 16 MiB per-peer outbound buffer cap
+
+priv fn queue_peer_raw_frame(
+    mut tx_buf: std.bytes.Bytes,
+    tx_off: u64,
+    magic: [u8; 4],
+    cmd: str,
+    payload: [u8],
+) -> bool {
+    let frame = encode_raw_frame(magic, cmd, payload)
+    if (tx_buf.len() - tx_off) + frame.len() > PEER_MAX_TX_BUF_BYTES {
+        return false
+    }
+    tx_buf.push_bytes(frame.view_of())
+    true
+}
+
+priv fn queue_peer_msg(
+    mut tx_buf: std.bytes.Bytes,
+    tx_off: u64,
+    magic: [u8; 4],
+    msg: P2pMessage,
+) -> bool {
+    let frame = encode_frame(magic, msg)
+    if (tx_buf.len() - tx_off) + frame.len() > PEER_MAX_TX_BUF_BYTES {
+        return false
+    }
+    tx_buf.push_bytes(frame.view_of())
+    true
+}
+
+priv fn flush_peer_tx(
     fd: std.os.Fd,
+    mut tx_buf: std.bytes.Bytes,
+    mut tx_off: u64,
+) -> bool needs { std.sys.Net } {
+    while tx_off < tx_buf.len() {
+        match try std.sys.Net.send_from(fd, tx_buf, tx_off) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                tx_off = tx_off + n
+            },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    return false
+                }
+                break
+            },
+        }
+    }
+    if tx_off >= tx_buf.len() {
+        tx_buf.clear()
+        tx_off = 0u64
+    } else if tx_off >= 65_536u64 {
+        let rem = tx_buf.view_of()[tx_off..tx_buf.len()].to_vec()
+        tx_buf.clear()
+        tx_buf.push_bytes(rem.view_of())
+        tx_off = 0u64
+    }
+    true
+}
+
+/// Serves a peer's `getdata` request using `archive_opt` (`block` messages), `mempool`
+/// (`tx` messages), and `notfound` for misses via the peer's non-blocking outbound queue.
+/// Returns `(blocks_served, txs_served)`.
+priv fn serve_getdata(
+    mut tx_buf: std.bytes.Bytes,
+    tx_off: u64,
     magic: [u8; 4],
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     mempool: btc.newblood.Mempool,
     invs: [InvVector],
-) -> (u64, u64) needs { std.sys.Net, std.sys.Fs } {
+) -> (u64, u64) needs { std.sys.Fs } {
     let served_blk = 0u64
     let served_tx = 0u64
     let missing = Vec.new<InvVector>()
@@ -148,25 +213,17 @@ priv fn serve_getdata(
                 .None => .None,
             }
             if raw_opt is .Some(raw_blk) {
-                let ok = try {
-                    send_raw_frame(fd, magic, "block", raw_blk.view_of())?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
+                if queue_peer_raw_frame(mut tx_buf, tx_off, magic, "block", raw_blk.view_of()) {
+                    served_blk = served_blk + 1u64
                 }
-                if ok { served_blk = served_blk + 1u64 }
             } else {
                 missing.push(inv)
             }
         } else if is_tx {
             if mempool.get_tx(inv.hash) is .Some(tx) {
-                let ok = try {
-                    send_msg(fd, magic, P2pMessage.Tx(move tx))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
+                if queue_peer_msg(mut tx_buf, tx_off, magic, P2pMessage.Tx(move tx)) {
+                    served_tx = served_tx + 1u64
                 }
-                if ok { served_tx = served_tx + 1u64 }
             } else {
                 missing.push(inv)
             }
@@ -175,12 +232,7 @@ priv fn serve_getdata(
         }
     }
     if !missing.is_empty() {
-        let _ = try {
-            send_msg(fd, magic, P2pMessage.NotFound(move missing))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
+        let _ = queue_peer_msg(mut tx_buf, tx_off, magic, P2pMessage.NotFound(move missing))
     }
     (served_blk, served_tx)
 }
@@ -241,6 +293,8 @@ pub fn follow_tip_on_fds_with_stratum(
 
     let peers = Vec.new<PeerSlot>()
     defer close_all_peers(move peers)
+    let peer_tx_bufs = Vec.new<std.bytes.Bytes>()
+    let peer_tx_offs = Vec.new<u64>()
 
     let nonce_base = 0x6c69_7665_6274_6300u64
     let seq = 0u64
@@ -281,6 +335,8 @@ pub fn follow_tip_on_fds_with_stratum(
                     services: ver.services,
                     blocks_delivered: 0u64,
                 })
+                peer_tx_bufs.push(std.bytes.Bytes.new())
+                peer_tx_offs.push(0u64)
             },
             .None => {
                 std.sys.Net.close_quiet(move fd)
@@ -470,9 +526,12 @@ pub fn follow_tip_on_fds_with_stratum(
         if move srv_cur is .Some(srv) {
             stratum_active = true
             let now_ns = std.sys.Clock.now()
-            let need_tpl = !has_stratum_tip
+            let synced_tip = header_chain.tip_hash() == chainstate.tip_hash
+            let need_tpl = synced_tip && (
+                !has_stratum_tip
                 || last_stratum_tip != chainstate.tip_hash
                 || (now_ns > last_stratum_ns && (now_ns - last_stratum_ns) >= btc.stone.STRATUM_DEFAULT_REFRESH_NS)
+            )
             if need_tpl {
                 let tpl_time = if cfg.now_unix > 0u32 {
                     cfg.now_unix
@@ -500,17 +559,20 @@ pub fn follow_tip_on_fds_with_stratum(
                 let sbh = sb.header.block_hash()
                 let raw_b = std.bytes.Bytes.new()
                 sb.encode(mut raw_b)
+                let hdr_ok = try {
+                    let _ = header_chain.add_header(sb.header.clone(), cfg.now_unix)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !hdr_ok {
+                    continue
+                }
                 let _ = try {
                     archive_put_if_some(mut archive_opt, sbh, raw_b.view_of())?
                     true
                 } catch {
                     std.sys.IoError { .. } => false,
-                }
-                let _ = try {
-                    let _ = header_chain.add_header(sb.header.clone(), cfg.now_unix)?
-                    true
-                } catch {
-                    _ => false,
                 }
                 if cfg.headers_path != "" {
                     let _ = try {
@@ -535,21 +597,14 @@ pub fn follow_tip_on_fds_with_stratum(
                 }
                 for pi in 0u64..peers.len() {
                     if !peers[pi].alive { continue }
-                    // Push full block directly (works in pruned mode without waiting for GetData)
-                    // and also announce Inv(MSG_BLOCK) for peers that track block announcements.
-                    let _ = try {
-                        send_msg(peers[pi].fd, magic, P2pMessage.Block(sb.clone()))?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
+                    // Queue full block + Inv via non-blocking outbound buffer (safe against partial writes).
+                    let ok1 = queue_peer_raw_frame(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, "block", raw_b.view_of())
                     let ann = Vec.with_capacity<InvVector>(1u64)
                     ann.push(InvVector { kind: MSG_BLOCK, hash: sbh })
-                    let _ = try {
-                        send_msg(peers[pi].fd, magic, P2pMessage.Inv(move ann))?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
+                    let ok2 = if ok1 { queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.Inv(move ann)) } else { false }
+                    if !ok2 || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi]) {
+                        peers[pi].alive = false
+                        if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
                     }
                 }
                 blocks_mined = blocks_mined + 1u64
@@ -558,6 +613,17 @@ pub fn follow_tip_on_fds_with_stratum(
             }
             let prev_srv = std.mem.replace(mut stratum_opt, .Some(move srv))
             if move prev_srv is .Some(ps) { ps.close() }
+        }
+
+        // Drain any pending non-blocking outbound peer frames.
+        for pi in 0u64..peers.len() {
+            if !peers[pi].alive { continue }
+            if peer_tx_offs[pi] < peer_tx_bufs[pi].len() {
+                if !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi]) {
+                    peers[pi].alive = false
+                    if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
+                }
+            }
         }
 
         if cfg.max_tip_updates > 0u64 && tip_updates >= cfg.max_tip_updates {
@@ -714,9 +780,12 @@ pub fn follow_tip_on_fds_with_stratum(
                         }
                     },
                     P2pMessage.GetData(invs) => {
-                        let (nb, nt) = serve_getdata(peers[pi].fd, magic, archive_opt, mempool, invs.view_of())
+                        let (nb, nt) = serve_getdata(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, archive_opt, mempool, invs.view_of())
                         blocks_served = blocks_served + nb
                         txs_served = txs_served + nt
+                        if !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi]) {
+                            still_open = false
+                        }
                     },
                     P2pMessage.GetHeaders(req) => {
                         let n = serve_getheaders(peers[pi].fd, magic, mut header_chain, req)

@@ -305,6 +305,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
+            let now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
             let halving = if chain_id is btc.bloodline.ChainId.Regtest { 150u32 } else { 210_000u32 }
             let cfg = btc.veins.IbdConfig {
                 batch_window,
@@ -314,7 +315,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 halving_interval: halving,
                 verify_scripts,
                 progress_every,
-                now_unix: 0u32,
+                now_unix,
                 headers_path: headers_path.clone(),
                 peers_path: peers_path.clone(),
                 archive_dir: archive_dir.clone(),
@@ -328,7 +329,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             if headers_only {
                 std.sys.Stdio.write_out("Syncing headers only from $raw_addr (max_rounds=$max_header_rounds)...\n")?
                 return try {
-                    let hstats = btc.veins.sync_headers_from_addr(addr, mut header_chain, max_header_rounds, 0u32)?
+                    let hstats = btc.veins.sync_headers_from_addr(addr, mut header_chain, max_header_rounds, now_unix)?
                     header_chain.save_to_file(headers_path)?
                     let tip_hex = btc.wire.hash_to_display_hex(header_chain.tip_hash())
                     std.sys.Stdio.write_out("Headers synced: added=${hstats.headers_added} rounds=${hstats.rounds} tip=${hstats.tip_height} ($tip_hex)\n")?
@@ -487,8 +488,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             let stratum_opt: Option<btc.stone.StratumServer> = if enable_stratum {
                                 let scfg = btc.stone.StratumConfig.for_chain(params)
                                 if stratum_payout_hex.len > 0u64 {
-                                    if (try std.enc.hex_decode_vec(stratum_payout_hex)) is .Ok(spk) {
-                                        scfg.payout_script = move spk
+                                    match try std.enc.hex_decode_vec(stratum_payout_hex) {
+                                        .Ok(spk) => scfg.payout_script = move spk,
+                                        .Err(_) => {
+                                            std.sys.Stdio.write_out("Invalid hex in BLOODMONEY_STRATUM_PAYOUT\n")?
+                                            return 1u8
+                                        },
                                     }
                                 }
                                 if stratum_graffiti_env.len > 0u64 {
@@ -502,13 +507,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 if stratum_tcp_env.len > 0u64 {
                                     let sl_addrs = Vec.new<std.sys.SocketAddr>()
                                     parse_peer_list(stratum_tcp_env, mut sl_addrs)
-                                    if !sl_addrs.is_empty() {
-                                        tcp_bound = try {
-                                            srv.bind_tcp(sl_addrs[0u64])?
-                                            true
-                                        } catch {
-                                            std.sys.IoError { .. } => false,
-                                        }
+                                    if sl_addrs.is_empty() {
+                                        srv.close()
+                                        std.sys.Stdio.write_out("Invalid BLOODMONEY_STRATUM_TCP address: $stratum_tcp_env\n")?
+                                        return 1u8
+                                    }
+                                    tcp_bound = try {
+                                        srv.bind_tcp(sl_addrs[0u64])?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false,
+                                    }
+                                    if !tcp_bound {
+                                        srv.close()
+                                        std.sys.Stdio.write_out("Failed to bind BLOODMONEY_STRATUM_TCP on $stratum_tcp_env\n")?
+                                        return 1u8
                                     }
                                 }
                                 if stratum_unix_env.len > 0u64 {
@@ -519,6 +532,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                         } catch {
                                             std.sys.IoError { .. } => false,
                                         }
+                                    }
+                                    if !unix_bound {
+                                        srv.close()
+                                        std.sys.Stdio.write_out("Failed to bind BLOODMONEY_STRATUM_UNIX on $stratum_unix_env\n")?
+                                        return 1u8
                                     }
                                 }
                                 .Some(move srv)
@@ -546,10 +564,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } else {
                                 .None
                             }
+                            let live_now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                             let live_cfg = btc.veins.LiveConfig {
                                 halving_interval: halving,
                                 verify_scripts,
-                                now_unix: 0u32,
+                                now_unix: live_now_unix,
                                 headers_path: headers_path.clone(),
                                 peers_path: peers_path.clone(),
                                 mempool_path: mempool_path.clone(),
