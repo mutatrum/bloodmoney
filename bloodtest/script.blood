@@ -108,7 +108,7 @@ pub fn ScriptFlags.consensus_all() -> ScriptFlags {
         witness: true,
         minimaldata: false,
         minimalif: false,
-        nullfail: true,
+        nullfail: false, // BIP146 NULLFAIL is mempool policy only (STANDARD_SCRIPT_VERIFY_FLAGS), not consensus
         taproot: true,
     }
 }

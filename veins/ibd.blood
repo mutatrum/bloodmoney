@@ -42,7 +42,7 @@ pub fn flags_for_height(chain_id: btc.bloodline.ChainId, height: u32) -> btc.blo
             witness: height >= 481_824u32,
             minimaldata: false,
             minimalif: false,
-            nullfail: height >= 481_824u32,
+            nullfail: false,
             taproot: height >= 709_632u32,
         },
         btc.bloodline.ChainId.Testnet3 => btc.bloodtest.ScriptFlags {
@@ -55,7 +55,7 @@ pub fn flags_for_height(chain_id: btc.bloodline.ChainId, height: u32) -> btc.blo
             witness: height >= 834_624u32,
             minimaldata: false,
             minimalif: false,
-            nullfail: height >= 834_624u32,
+            nullfail: false,
             taproot: height >= 2_032_291u32,
         },
         _ => btc.bloodtest.ScriptFlags.consensus_all(),
