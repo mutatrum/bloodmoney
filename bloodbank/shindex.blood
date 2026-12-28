@@ -927,6 +927,8 @@ pub fn ShIndex.catch_up_from_archive(
     if start_h > limit_h { return 0u64 }
 
     let indexed = 0u64
+    let cached_ph = 0xffff_ffffu32
+    let cached_pblk: Option<btc.wire.Block> = .None
     let h = start_h
     while h <= limit_h {
         let bh = active_hashes[h]
@@ -968,20 +970,28 @@ pub fn ShIndex.catch_up_from_archive(
                         for cand in idx.find_tx_candidates(inp.prevout.txid) {
                             let ch = cand.height.to_u64()
                             if ch >= active_hashes.len { continue }
-                            let prow_opt: Option<Vec<u8>> = try {
-                                arch.get_raw_block(active_hashes[ch])?
-                            } catch {
-                                _ => .None,
+                            if (cached_pblk is .None) || cached_ph != cand.height {
+                                cached_ph = cand.height
+                                let prow_opt: Option<Vec<u8>> = try {
+                                    arch.get_raw_block(active_hashes[ch])?
+                                } catch {
+                                    _ => .None,
+                                }
+                                cached_pblk = match prow_opt {
+                                    .Some(pblk_raw) => match try btc.wire.Block.decode_exact(pblk_raw.view_of()) {
+                                        .Ok(pb) => .Some(pb),
+                                        .Err(_) => .None,
+                                    },
+                                    .None => .None,
+                                }
                             }
-                            if prow_opt is .Some(pblk_raw) {
-                                if (try btc.wire.Block.decode_exact(pblk_raw.view_of())) is .Ok(pblk) {
-                                    let pti = cand.tx_pos.to_u64()
-                                    if pti < pblk.txs.len() && pblk.txs[pti].txid() == inp.prevout.txid {
-                                        if vout_i < pblk.txs[pti].outputs.len() {
-                                            spks.push(pblk.txs[pti].outputs[vout_i].script_pubkey.clone())
-                                        }
-                                        break
+                            if cached_pblk is .Some(pblk) {
+                                let pti = cand.tx_pos.to_u64()
+                                if pti < pblk.txs.len() && pblk.txs[pti].txid() == inp.prevout.txid {
+                                    if vout_i < pblk.txs[pti].outputs.len() {
+                                        spks.push(pblk.txs[pti].outputs[vout_i].script_pubkey.clone())
                                     }
+                                    break
                                 }
                             }
                         }

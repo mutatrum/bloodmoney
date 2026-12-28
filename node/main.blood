@@ -302,13 +302,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
             let enable_electrum = electrum_tcp_env.len > 0u64
-            let enable_archive_zstd = match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
+            let enable_archive = enable_electrum || match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
-            let enable_archive = enable_electrum || enable_archive_zstd || match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
-                .Some(v) => v == "1" || v == "true",
-                .None => false,
+            let enable_archive_zstd = enable_archive && match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
+                .Some(v) => v != "0" && v != "false",
+                .None => true,
             }
             let archive_dir = if enable_archive { "$datadir/blocks" } else { "" }
             let shindex_dir = if enable_electrum { "$datadir/shindex" } else { "" }
