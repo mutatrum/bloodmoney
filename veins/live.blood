@@ -394,6 +394,16 @@ pub fn follow_tip_on_fds_with_stratum(
     let has_stratum_tip = false
     let last_stratum_ns = 0u64
 
+    let prop_req_ch = std.sync.Channel.new<btc.stone.ProposalJob>(8u64)
+    defer std.sync.Channel.release<btc.stone.ProposalJob>(move prop_req_ch)
+    let prop_res_ch = std.sync.Channel.new<btc.stone.ProposalResult>(8u64)
+    defer std.sync.Channel.release<btc.stone.ProposalResult>(move prop_res_ch)
+
+    scope {
+    let prop_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+    defer {
+        prop_tasks.drain_with { move t => let _ = t.join() }
+    }
     loop {
         if ShutdownSignal.requested() is .Some(sig) {
             std.sys.Stdio.write_out("[live] received $sig; flushing UTXO state, headers, and mempool.dat...\n")?
@@ -566,7 +576,26 @@ pub fn follow_tip_on_fds_with_stratum(
             }
 
             let next_bflags = block_flags_for_height(chain_id, chainstate.tip_height + 1u32)
+            // Drain any completed async background proposal checks into `srv.proposal_cache`.
+            loop {
+                match prop_res_ch.try_recv() {
+                    .Ok(pres) => srv.apply_proposal_result(pres),
+                    .Err(_) => break,
+                }
+            }
             let solved_blocks = srv.poll_once(mut chainstate, mut mempool, cfg.halving_interval, next_bflags)
+            // Dispatch any unseen payout-shape proposal checks onto background worker threads.
+            for pjob in move srv.take_pending_proposals() {
+                if prop_req_ch.try_send(move pjob) is .Ok(_) {
+                    let pt = fork {
+                        if (try prop_req_ch.recv()) is .Ok(job) {
+                            let res = btc.stone.verify_proposal_job(job)
+                            let _ = prop_res_ch.try_send(res)
+                        }
+                    }
+                    prop_tasks.push_linear(move pt)
+                }
+            }
             for sb in solved_blocks {
                 let sbh = sb.header.block_hash()
                 let raw_b = std.bytes.Bytes.new()
@@ -840,6 +869,7 @@ pub fn follow_tip_on_fds_with_stratum(
                 if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
             }
         }
+    }
     }
 
     if cfg.mempool_path != "" {

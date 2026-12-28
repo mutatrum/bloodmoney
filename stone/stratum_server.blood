@@ -24,6 +24,42 @@ priv const STRATUM_MAX_IDENTITY_BYTES: u64 = 64u64
 priv const STRATUM_MAX_AGENT_BYTES: u64 = 128u64
 priv const STRATUM_MAX_FRAMES_PER_TICK: u64 = 64u64
 priv const PROPOSAL_CACHE_CAP: u64 = 1_024u64
+priv const MAX_IN_FLIGHT_PROPOSALS: u64 = 4u64
+
+/// Background consensus proposal validation job for an unseen `(prev_hash, scripts_hash)` payout shape.
+pub struct ProposalJob {
+    pub tip_hash: [u8; 32],
+    pub scripts_hash: uint.U256,
+    pub height: u32,
+    pub check_bip34: bool,
+    pub block: btc.wire.Block,
+}
+
+/// Completed background consensus proposal validation result.
+@derive(Copy, std.Eq, std.Show)
+pub struct ProposalResult {
+    pub tip_hash: [u8; 32],
+    pub scripts_hash: uint.U256,
+    pub valid: bool,
+}
+
+/// Runs context-free block consensus + BIP34 coinbase height validation off the Stratum hot path.
+pub fn verify_proposal_job(job: ProposalJob) -> ProposalResult {
+    let valid = try {
+        btc.bloodtest.check_block_context_free(job.block, true)?
+        if job.check_bip34 {
+            btc.bloodtest.check_bip34_height(job.block.txs[0u64], job.height)?
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    ProposalResult {
+        tip_hash: job.tip_hash,
+        scripts_hash: job.scripts_hash,
+        valid,
+    }
+}
 
 /// Hashes only the payout `scriptPubKey`s of `miner_vouts` (ignoring 8-byte satoshi values
 /// so mempool fee updates do not bust the per-tip `proposal_cache`, matching `rbitcoin-sl`).
@@ -469,6 +505,8 @@ pub linear struct StratumServer {
     pub released_slots: Vec<(u32, u64)>,
     pub dup_filter: DuplicateShareFilter,
     pub proposal_cache: Map<uint.U256, bool>,
+    pub proposal_in_flight: Map<uint.U256, bool>,
+    pub pending_proposals: Vec<ProposalJob>,
     pub seen_tip_hash: [u8; 32],
     pub last_broadcast_ns: u64,
 }
@@ -487,6 +525,8 @@ pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
         released_slots: Vec.new<(u32, u64)>(),
         dup_filter: DuplicateShareFilter.new(),
         proposal_cache: Map.new<uint.U256, bool>(),
+        proposal_in_flight: Map.new<uint.U256, bool>(),
+        pending_proposals: Vec.new<ProposalJob>(),
         seen_tip_hash: [0u8; 32],
         last_broadcast_ns: 0u64,
     }
@@ -495,10 +535,12 @@ pub fn StratumServer.new(cfg: StratumConfig) -> StratumServer {
 pub fn StratumServer.close(move srv: StratumServer) needs { std.sys.Net, std.sys.Fs } {
     let StratumServer {
         cfg, tcp_listener, unix_listener, unix_path, unix_file_id, clients, jobs,
-        next_job_id, next_slot_id, released_slots, dup_filter, proposal_cache, seen_tip_hash, last_broadcast_ns,
+        next_job_id, next_slot_id, released_slots, dup_filter, proposal_cache,
+        proposal_in_flight, pending_proposals, seen_tip_hash, last_broadcast_ns,
     } = srv
     let _ = cfg; let _ = jobs; let _ = next_job_id; let _ = next_slot_id
-    let _ = released_slots; let _ = dup_filter; let _ = proposal_cache; let _ = seen_tip_hash; let _ = last_broadcast_ns
+    let _ = released_slots; let _ = dup_filter; let _ = proposal_cache
+    let _ = proposal_in_flight; let _ = pending_proposals; let _ = seen_tip_hash; let _ = last_broadcast_ns
     if move tcp_listener is .Some(l) {
         std.sys.Net.close_quiet(move l)
     }
@@ -693,6 +735,8 @@ pub fn StratumServer.update_template(
         srv.seen_tip_hash = tpl.prev_block_hash
         srv.dup_filter.clear()
         srv.proposal_cache.clear()
+        srv.proposal_in_flight.clear()
+        srv.pending_proposals.clear()
     }
 
     let now_ns = std.sys.Clock.now()
@@ -821,6 +865,21 @@ pub fn maybe_retarget_on_share(
         c.last_retarget_ns = now_ns
         c.window_max_hash = uint.U256.ZERO
     }
+}
+
+/// Records a completed background `ProposalResult` into `proposal_cache` if still on the same tip.
+pub fn StratumServer.apply_proposal_result(mut srv: StratumServer, res: ProposalResult) {
+    if res.tip_hash != srv.seen_tip_hash { return }
+    let _ = srv.proposal_in_flight.remove(res.scripts_hash)
+    if srv.proposal_cache.len() >= PROPOSAL_CACHE_CAP {
+        srv.proposal_cache.clear()
+    }
+    let _ = srv.proposal_cache.insert(res.scripts_hash, res.valid)
+}
+
+/// Drains queued background `ProposalJob`s so the caller can dispatch them on worker threads.
+pub fn StratumServer.take_pending_proposals(mut srv: StratumServer) -> Vec<ProposalJob> {
+    std.mem.replace(mut srv.pending_proposals, Vec.new<ProposalJob>())
 }
 
 /// Validates a `SubmitShare`, sends `ShareResponse`, and if the share meets network `nbits`
@@ -1046,40 +1105,38 @@ priv fn handle_submit_share(
         return .None
     }
 
-    // Cached per-tip consensus proposal check for unseen payout scriptPubKey shapes
-    // (mirrors sl-server `checkBlock(check_pow=false)` / rbitcoin-sl `check_block_proposal`).
+    // Async cached per-tip consensus proposal check for unseen payout scriptPubKey shapes
+    // (mirrors sl-server `checkBlock(check_pow=false)` / rbitcoin-sl `check_block_proposal`):
+    // - Cached invalid -> reject immediately (`invalid-coinbase`).
+    // - Unseen -> enqueue background `ProposalJob` without blocking ShareResponse latency!
     let pkey = miner_vouts_scripts_hash(share.miner_vouts.view_of(), share.miner_vout_count)
-    let proposal_ok = match srv.proposal_cache.get_view(pkey) {
-        .Some(v) => v.to_owned(),
-        .None => {
-            let valid = match assemble_solved_block(rec, share, hdr) {
-                .Some(cand_blk) => try {
-                    btc.bloodtest.check_block_context_free(cand_blk, true)?
-                    if block_flags.bip34 {
-                        btc.bloodtest.check_bip34_height(cand_blk.txs[0u64], rec.tpl.height)?
-                    }
-                    true
-                } catch {
-                    _ => false,
-                },
-                .None => false,
+    match srv.proposal_cache.get_view(pkey) {
+        .Some(v) => {
+            if !v.to_owned() {
+                srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
+                    share_id: share.share_id,
+                    job_id: share.job_id,
+                    status: ShareStatus.Rejected,
+                    block_found: false,
+                    reason: "invalid-coinbase",
+                }))
+                return .None
             }
-            if srv.proposal_cache.len() >= PROPOSAL_CACHE_CAP {
-                srv.proposal_cache.clear()
-            }
-            let _ = srv.proposal_cache.insert(pkey, valid)
-            valid
         },
-    }
-    if !proposal_ok {
-        srv.clients[c_idx].queue_msg(StratumMessage.ShareResponse(ShareResponse {
-            share_id: share.share_id,
-            job_id: share.job_id,
-            status: ShareStatus.Rejected,
-            block_found: false,
-            reason: "invalid-coinbase",
-        }))
-        return .None
+        .None => {
+            if srv.proposal_in_flight.get_view(pkey) is .None && srv.proposal_in_flight.len() < MAX_IN_FLIGHT_PROPOSALS {
+                if assemble_solved_block(rec, share, hdr) is .Some(cand_blk) {
+                    let _ = srv.proposal_in_flight.insert(pkey, true)
+                    srv.pending_proposals.push(ProposalJob {
+                        tip_hash: rec.tpl.prev_block_hash,
+                        scripts_hash: pkey,
+                        height: rec.tpl.height,
+                        check_bip34: block_flags.bip34,
+                        block: move cand_blk,
+                    })
+                }
+            }
+        },
     }
 
     // Record dynamic coinbaseWeightNeed only after PoW, duplicate, and proposal validation pass.
