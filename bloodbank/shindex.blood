@@ -824,17 +824,36 @@ pub fn run_sh_compaction_job_cancellable(
                 let got = std.sys.Fs.read_at(sfd, poff, pbytes, mut buf)?
                 let b = buf.view_of()[0u64..got]
                 let nslots = got / SH_SLOT_LEN
-                let pbuf = std.bytes.Bytes.new()
+                let postings_base = poff + pbytes
+                let max_end = postings_base
+                for sl in 0u64..nslots {
+                    let base = sl * SH_SLOT_LEN
+                    let blen = read_u32_at(b, base + 20u64)
+                    if blen == 0u32 { continue }
+                    let end_off = read_u64_at(b, base + 12u64) + blen.to_u64()
+                    if end_off > max_end { max_end = end_off }
+                }
+                let postings_len = max_end - postings_base
+                let pslab = std.bytes.Bytes.with_capacity(postings_len)
+                let pslab_got = if postings_len > 0u64 {
+                    std.sys.Fs.read_at(sfd, postings_base, postings_len, mut pslab)?
+                } else {
+                    0u64
+                }
+                let pslab_view = pslab.view_of()[0u64..pslab_got]
+                let dec = Vec.with_capacity<u32>(16u64)
                 for sl in 0u64..nslots {
                     let base = sl * SH_SLOT_LEN
                     let blen = read_u32_at(b, base + 20u64)
                     if blen == 0u32 { continue }
                     let k12 = read_sh_key12_at(b, base)
                     let list_off = read_u64_at(b, base + 12u64)
-                    pbuf.clear()
-                    let pgot = std.sys.Fs.read_at(sfd, list_off, blen.to_u64(), mut pbuf)?
-                    let dec = Vec.new<u32>()
-                    decode_delta_postings(pbuf.view_of()[0u64..pgot], job.orphaned_ranges.view_of(), mut dec)
+                    if list_off < postings_base { continue }
+                    let rel = list_off - postings_base
+                    let blen_u64 = blen.to_u64()
+                    if rel + blen_u64 > pslab_got { continue }
+                    dec.clear()
+                    decode_delta_postings(pslab_view[rel..(rel + blen_u64)], job.orphaned_ranges.view_of(), mut dec)
                     for tn in dec {
                         match part_sh.remove(k12) {
                             .Some(v) => {
