@@ -89,7 +89,7 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Inbound P2P listener (`BLOODMONEY_LISTEN`) + `addr`/`addrv2` peer gossip.
 - Fee estimator (confirmed block fee-rate buckets).
 - BIP324 v2 encrypted transport (opportunistic wire privacy).
-- BIP152 Compact Blocks (`sendcmpct` / `cmpctblock` / `getblocktxn` / `blocktxn`) in live tip-following mode for sub-second block reconstruction from `newblood` and lower Stratum Local stale-share latency.
+- **BIP152 Compact Blocks (`veins/compact.blood`, `veins/p2p.blood`, `veins/live.blood`) (Done):** pure-Blood SipHash-2-4 (verified against official RFC vector), BIP152 v2 (`wtxid`) 6-byte short txids, differential index codecs, `sendcmpct` (high-bandwidth for first 3 peers, low-bandwidth for the rest), zero-round-trip `cmpctblock` reconstruction directly from `newblood` mempool (zero extra disk/RAM index), `getblocktxn`/`blocktxn` missing-tx recovery with Merkle-root check + full-block fallback, and `getdata(MSG_CMPCT_BLOCK)`/`getblocktxn` serving (`65/65` workspace tests passing).
 - Cluster mempool in `newblood` + deferred exact-weight template sealing in `stone` (snapshot >4,000,000 WU of linearized feerate chunks once per tip/refresh and pack the exact tail once coinbase weight and sigops are finalized, eliminating upfront reserve-weight underfill; cf. `bitcoin/bitcoin#35596` / `#36834`).
 - Native Electrum TLS (`50002`, via `std.tls.Tls` once upgraded to Blood `0.0.26+`).
 - SOCKS5 / Tor proxy support (`BLOODMONEY_PROXY`) + `.onion` peer dialing via `addrv2` (BIP155).

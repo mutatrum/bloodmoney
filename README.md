@@ -4,7 +4,7 @@ A Bitcoin full node focused on Initial Block Download (IBD), written in [Blood](
 
 ## Status
 
-Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`63/63` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
+Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`65/65` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
 
 ## Architecture
 

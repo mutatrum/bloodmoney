@@ -117,6 +117,7 @@ pub struct LiveStats {
     pub headers_served: u64,
     pub txs_accepted: u64,
     pub txs_served: u64,
+    pub compact_blocks_reconstructed: u64 = 0u64,
     pub tip_height: u32,
 }
 
@@ -384,8 +385,9 @@ priv fn serve_getdata(
     for idx in 0u64..max_items {
         let inv = invs[idx]
         let is_blk = inv.kind == MSG_BLOCK || inv.kind == MSG_WITNESS_BLOCK
+        let is_cmpct = inv.kind == MSG_CMPCT_BLOCK
         let is_tx = inv.kind == MSG_TX || inv.kind == MSG_WITNESS_TX
-        if is_blk {
+        if is_blk || is_cmpct {
             let raw_opt: Option<Vec<u8>> = match archive_opt {
                 .Some(arch) => try {
                     arch.get_raw_block(inv.hash)?
@@ -397,7 +399,16 @@ priv fn serve_getdata(
                 .None => .None,
             }
             if raw_opt is .Some(raw_blk) {
-                if queue_peer_raw_frame(mut tx_buf, tx_off, magic, "block", raw_blk.view_of()) {
+                if is_cmpct {
+                    if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
+                        let cb = CompactBlock.from_block(blk, 0x626c_6f6f_646d_6f6eu64)
+                        if queue_peer_msg(mut tx_buf, tx_off, magic, P2pMessage.CmpctBlock(move cb)) {
+                            served_blk = served_blk + 1u64
+                        }
+                    } else {
+                        missing.push(inv)
+                    }
+                } else if queue_peer_raw_frame(mut tx_buf, tx_off, magic, "block", raw_blk.view_of()) {
                     served_blk = served_blk + 1u64
                 }
             } else {
@@ -532,6 +543,10 @@ pub fn follow_tip_on_fds_full(
                 HANDSHAKE_TIMEOUT_NS,
             )?
             send_msg(fd, magic, P2pMessage.SendHeaders)?
+            send_msg(fd, magic, P2pMessage.SendCmpct(SendCmpctPayload {
+                announce: seq < 3u64,
+                version: CMPCT_VERSION_2,
+            }))?
             .Some(v)
         } catch {
             std.sys.IoError { .. } => .None,
@@ -598,6 +613,7 @@ pub fn follow_tip_on_fds_full(
     }
 
     let pending_blocks = Map.new<uint.U256, PendingBlockEntry>()
+    let partial_compact = Map.new<uint.U256, PartiallyDownloadedBlock>()
     let requested = Map.new<uint.U256, bool>()
     let on_demand_pending = Map.new<uint.U256, OnDemandEntry>()
     let recent_fetch_peers = Vec.new<u64>()
@@ -612,6 +628,7 @@ pub fn follow_tip_on_fds_full(
     let headers_served = 0u64
     let txs_accepted = 0u64
     let txs_served = 0u64
+    let compact_blocks_reconstructed = 0u64
     let tip_updates = 0u64
     let last_stratum_tip: [u8; 32] = [0u8; 32]
     let has_stratum_tip = false
@@ -1481,6 +1498,94 @@ pub fn follow_tip_on_fds_full(
                             }
                         }
                     },
+                    P2pMessage.CmpctBlock(cb) => {
+                        let bh = cb.header.block_hash()
+                        let _ = try {
+                            let _ = header_chain.add_header(cb.header.clone(), cfg.now_unix)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        let bkey = uint.U256.from_le_bytes(bh)
+                        if (pending_blocks.get_view(bkey) is .None)
+                            && bh != chainstate.tip_hash
+                            && pending_blocks.len() < 64u64
+                        {
+                            if begin_compact_reconstruct(cb, mempool, pi) is .Some(pdb) {
+                                if pdb.is_complete() {
+                                    if pdb.finish_complete() is .Some(blk) {
+                                        let raw_b = std.bytes.Bytes.new()
+                                        blk.encode(mut raw_b)
+                                        let _ = pending_blocks.insert(
+                                            bkey,
+                                            PendingBlockEntry { block: move blk, raw: raw_b.into_vec() },
+                                        )
+                                        let _ = requested.remove(bkey)
+                                        compact_blocks_reconstructed = compact_blocks_reconstructed + 1u64
+                                    }
+                                } else if partial_compact.len() < 16u64 {
+                                    let req = pdb.to_getblocktxn()
+                                    if queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.GetBlockTxn(move req))
+                                        && flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
+                                    {
+                                        let _ = partial_compact.insert(bkey, move pdb)
+                                        let _ = requested.insert(bkey, true)
+                                    } else {
+                                        still_open = false
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    P2pMessage.BlockTxn(btxn) => {
+                        let bh = btxn.block_hash
+                        let bkey = uint.U256.from_le_bytes(bh)
+                        if partial_compact.remove(bkey) is .Some(pdb) {
+                            match pdb.finish_with_blocktxn(btxn) {
+                                .Some(blk) => {
+                                    let raw_b = std.bytes.Bytes.new()
+                                    blk.encode(mut raw_b)
+                                    let _ = pending_blocks.insert(
+                                        bkey,
+                                        PendingBlockEntry { block: move blk, raw: raw_b.into_vec() },
+                                    )
+                                    let _ = requested.remove(bkey)
+                                    compact_blocks_reconstructed = compact_blocks_reconstructed + 1u64
+                                },
+                                .None => {
+                                    // Collision or invalid BlockTxn: fall back to full MSG_WITNESS_BLOCK download.
+                                    let fb = Vec.with_capacity<InvVector>(1u64)
+                                    fb.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: bh })
+                                    if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.GetData(move fb))
+                                        || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
+                                    {
+                                        still_open = false
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    P2pMessage.GetBlockTxn(req) => {
+                        if archive_opt is .Some(arch) {
+                            let raw_opt: Option<Vec<u8>> = try { arch.get_raw_block(req.block_hash)? } catch { _ => .None }
+                            if raw_opt is .Some(raw_blk) {
+                                if (try btc.wire.Block.decode_exact(raw_blk.view_of())) is .Ok(blk) {
+                                    if decode_diff_indexes(req.diff_indexes.view_of(), blk.txs.len()) is .Some(abs_idxs) {
+                                        let resp_txs = Vec.with_capacity<btc.wire.Tx>(abs_idxs.len())
+                                        for idx in abs_idxs {
+                                            resp_txs.push(blk.txs[idx].clone())
+                                        }
+                                        let resp = BlockTxnPayload { block_hash: req.block_hash, txs: move resp_txs }
+                                        if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.BlockTxn(move resp))
+                                            || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
+                                        {
+                                            still_open = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     _ => {},
                 }
             }
@@ -1509,6 +1614,7 @@ pub fn follow_tip_on_fds_full(
         headers_served,
         txs_accepted,
         txs_served,
+        compact_blocks_reconstructed,
         tip_height: chainstate.tip_height,
     }
 }

@@ -1,0 +1,458 @@
+/// BIP152 Compact Blocks (version 2, SegWit `wtxid`):
+/// Pure-Blood SipHash-2-4, 6-byte short txids, differential index encoding/decoding,
+/// wire payloads (`sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`), and
+/// in-RAM block reconstruction directly from `btc.newblood.Mempool` with zero extra storage.
+namespace btc.veins;
+
+pub const MSG_CMPCT_BLOCK: u32 = 4u32
+pub const CMPCT_VERSION_2: u64 = 2u64
+priv const CMPCT_MAX_TXS: u64 = 100_000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SendCmpctPayload {
+    pub announce: bool,
+    pub version: u64,
+}
+
+@derive(std.Eq)
+pub struct PrefilledTx {
+    pub diff_idx: u64,
+    pub tx: btc.wire.Tx,
+}
+
+@derive(std.Eq)
+pub struct CompactBlock {
+    pub header: btc.wire.Header,
+    pub nonce: u64,
+    pub short_ids: Vec<u64>, // 48-bit values (low 6 bytes LE on wire)
+    pub prefilled_txs: Vec<PrefilledTx>,
+}
+
+@derive(std.Eq)
+pub struct GetBlockTxnPayload {
+    pub block_hash: [u8; 32],
+    pub diff_indexes: Vec<u64>,
+}
+
+@derive(std.Eq)
+pub struct BlockTxnPayload {
+    pub block_hash: [u8; 32],
+    pub txs: Vec<btc.wire.Tx>,
+}
+
+// --- Pure-Blood SipHash-2-4 (RFC / BIP152) ---
+
+priv fn rotl64(x: u64, b: u64) -> u64 {
+    (x << b) | (x >> (64u64 - b))
+}
+
+priv fn read_u64_le_slice(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+}
+
+priv fn sipround(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) {
+    v0 = v0.wrapping_add(v1)
+    v1 = rotl64(v1, 13u64) ^ v0
+    v0 = rotl64(v0, 32u64)
+    v2 = v2.wrapping_add(v3)
+    v3 = rotl64(v3, 16u64) ^ v2
+    v0 = v0.wrapping_add(v3)
+    v3 = rotl64(v3, 21u64) ^ v0
+    v2 = v2.wrapping_add(v1)
+    v1 = rotl64(v1, 17u64) ^ v2
+    v2 = rotl64(v2, 32u64)
+}
+
+/// Computes standard SipHash-2-4 over `data` with 128-bit key `(k0, k1)`.
+pub fn siphash_2_4(k0: u64, k1: u64, data: [u8]) -> u64 {
+    let v0 = 0x736f_6d65_7073_6575u64 ^ k0
+    let v1 = 0x646f_7261_6e64_6f6du64 ^ k1
+    let v2 = 0x6c79_6765_6e65_7261u64 ^ k0
+    let v3 = 0x7465_6462_7974_6573u64 ^ k1
+
+    let full_blocks = data.len / 8u64
+    for i in 0u64..full_blocks {
+        let m = read_u64_le_slice(data, i * 8u64)
+        v3 = v3 ^ m
+        sipround(mut v0, mut v1, mut v2, mut v3)
+        sipround(mut v0, mut v1, mut v2, mut v3)
+        v0 = v0 ^ m
+    }
+
+    let rem_off = full_blocks * 8u64
+    let rem = data.len - rem_off
+    let b = (data.len & 0xffu64) << 56u64
+    for j in 0u64..rem {
+        b = b | (data[rem_off + j].to_u64() << (j * 8u64))
+    }
+    v3 = v3 ^ b
+    sipround(mut v0, mut v1, mut v2, mut v3)
+    sipround(mut v0, mut v1, mut v2, mut v3)
+    v0 = v0 ^ b
+
+    v2 = v2 ^ 0xffu64
+    sipround(mut v0, mut v1, mut v2, mut v3)
+    sipround(mut v0, mut v1, mut v2, mut v3)
+    sipround(mut v0, mut v1, mut v2, mut v3)
+    sipround(mut v0, mut v1, mut v2, mut v3)
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Derives BIP152 SipHash-2-4 keys `(k0, k1)` from `SHA256(80-byte header || 8-byte LE nonce)`.
+pub fn compact_short_id_keys(header: btc.wire.Header, nonce: u64) -> (u64, u64) {
+    let buf = std.bytes.Bytes.with_capacity(88u64)
+    header.encode(mut buf)
+    buf.push_u64_le(nonce)
+    let digest = std.crypto.sha256(buf.view_of())
+    let d: [u8] = digest
+    (read_u64_le_slice(d, 0u64), read_u64_le_slice(d, 8u64))
+}
+
+/// Computes a 6-byte (48-bit) BIP152 short transaction ID from `(k0, k1)` and a 32-byte tx hash (`wtxid` for v2).
+pub fn compact_short_id(k0: u64, k1: u64, tx_hash: [u8; 32]) -> u64 {
+    let h: [u8] = tx_hash
+    siphash_2_4(k0, k1, h) & 0x0000_ffff_ffff_ffffu64
+}
+
+// --- Wire Codecs ---
+
+pub fn encode_sendcmpct(p: SendCmpctPayload, mut out: std.bytes.Bytes) {
+    out.push_byte(if p.announce { 1u8 } else { 0u8 })
+    out.push_u64_le(p.version)
+}
+
+pub fn decode_sendcmpct(payload: [u8]) -> SendCmpctPayload fails { P2pError } {
+    if payload.len != 9u64 { fail P2pError.MalformedPayload }
+    let announce = payload[0u64] != 0u8
+    let version = read_u64_le_slice(payload, 1u64)
+    SendCmpctPayload { announce, version }
+}
+
+pub fn encode_compact_block(cb: CompactBlock, mut out: std.bytes.Bytes) {
+    cb.header.encode(mut out)
+    out.push_u64_le(cb.nonce)
+    btc.wire.write_compact_size(mut out, cb.short_ids.len())
+    for sid in cb.short_ids {
+        for i in 0u64..6u64 {
+            out.push_byte(((sid >> (i * 8u64)) & 0xffu64).to_u8())
+        }
+    }
+    btc.wire.write_compact_size(mut out, cb.prefilled_txs.len())
+    for pt in cb.prefilled_txs {
+        btc.wire.write_compact_size(mut out, pt.diff_idx)
+        pt.tx.encode(mut out)
+    }
+}
+
+pub fn decode_compact_block(payload: [u8]) -> CompactBlock fails { P2pError } {
+    let cur = btc.wire.Cursor.new()
+    let res = try {
+        let header = btc.wire.Header.decode(payload, mut cur)?
+        let nonce = btc.wire.read_u64_le(payload, mut cur)?
+        let sid_count = btc.wire.read_compact_size(payload, mut cur)?
+        if sid_count > CMPCT_MAX_TXS { fail btc.wire.WireError.LimitExceeded }
+        if cur.remaining(payload) / 6u64 < sid_count { fail btc.wire.WireError.UnexpectedEof }
+        let short_ids = Vec.with_capacity<u64>(sid_count)
+        for _ in 0u64..sid_count {
+            let b0 = btc.wire.read_u8(payload, mut cur)?.to_u64()
+            let b1 = btc.wire.read_u8(payload, mut cur)?.to_u64()
+            let b2 = btc.wire.read_u8(payload, mut cur)?.to_u64()
+            let b3 = btc.wire.read_u8(payload, mut cur)?.to_u64()
+            let b4 = btc.wire.read_u8(payload, mut cur)?.to_u64()
+            let b5 = btc.wire.read_u8(payload, mut cur)?.to_u64()
+            let sid = b0
+                | (b1 << 8u64)
+                | (b2 << 16u64)
+                | (b3 << 24u64)
+                | (b4 << 32u64)
+                | (b5 << 40u64)
+            short_ids.push(sid)
+        }
+        let pre_count = btc.wire.read_compact_size(payload, mut cur)?
+        if pre_count > CMPCT_MAX_TXS || sid_count + pre_count > CMPCT_MAX_TXS {
+            fail btc.wire.WireError.LimitExceeded
+        }
+        let prefilled_txs = Vec.with_capacity<PrefilledTx>(pre_count)
+        for _ in 0u64..pre_count {
+            let diff_idx = btc.wire.read_compact_size(payload, mut cur)?
+            let tx = btc.wire.Tx.decode(payload, mut cur)?
+            prefilled_txs.push(PrefilledTx { diff_idx, tx })
+        }
+        if cur.remaining(payload) != 0u64 {
+            fail btc.wire.WireError.TrailingBytes { remaining: cur.remaining(payload) }
+        }
+        CompactBlock { header, nonce, short_ids, prefilled_txs }
+    }
+    match res {
+        .Ok(cb) => cb,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+pub fn encode_getblocktxn(req: GetBlockTxnPayload, mut out: std.bytes.Bytes) {
+    btc.wire.write_hash32(mut out, req.block_hash)
+    btc.wire.write_compact_size(mut out, req.diff_indexes.len())
+    for di in req.diff_indexes {
+        btc.wire.write_compact_size(mut out, di)
+    }
+}
+
+pub fn decode_getblocktxn(payload: [u8]) -> GetBlockTxnPayload fails { P2pError } {
+    let cur = btc.wire.Cursor.new()
+    let res = try {
+        let block_hash = btc.wire.read_hash32(payload, mut cur)?
+        let count = btc.wire.read_compact_size(payload, mut cur)?
+        if count > CMPCT_MAX_TXS { fail btc.wire.WireError.LimitExceeded }
+        let diff_indexes = Vec.with_capacity<u64>(count)
+        for _ in 0u64..count {
+            diff_indexes.push(btc.wire.read_compact_size(payload, mut cur)?)
+        }
+        if cur.remaining(payload) != 0u64 {
+            fail btc.wire.WireError.TrailingBytes { remaining: cur.remaining(payload) }
+        }
+        GetBlockTxnPayload { block_hash, diff_indexes }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+pub fn encode_blocktxn(p: BlockTxnPayload, mut out: std.bytes.Bytes) {
+    btc.wire.write_hash32(mut out, p.block_hash)
+    btc.wire.write_compact_size(mut out, p.txs.len())
+    for tx in p.txs {
+        tx.encode(mut out)
+    }
+}
+
+pub fn decode_blocktxn(payload: [u8]) -> BlockTxnPayload fails { P2pError } {
+    let cur = btc.wire.Cursor.new()
+    let res = try {
+        let block_hash = btc.wire.read_hash32(payload, mut cur)?
+        let count = btc.wire.read_compact_size(payload, mut cur)?
+        if count > CMPCT_MAX_TXS { fail btc.wire.WireError.LimitExceeded }
+        let txs = Vec.with_capacity<btc.wire.Tx>(count)
+        for _ in 0u64..count {
+            txs.push(btc.wire.Tx.decode(payload, mut cur)?)
+        }
+        if cur.remaining(payload) != 0u64 {
+            fail btc.wire.WireError.TrailingBytes { remaining: cur.remaining(payload) }
+        }
+        BlockTxnPayload { block_hash, txs }
+    }
+    match res {
+        .Ok(p) => p,
+        .Err(_) => fail P2pError.MalformedPayload,
+    }
+}
+
+// --- CompactBlock Builder & Reconstruction ---
+
+/// Builds a BIP152 version-2 (`wtxid`) `CompactBlock` from a full block (prefilling coinbase at index 0).
+pub fn CompactBlock.from_block(blk: btc.wire.Block, nonce: u64) -> CompactBlock {
+    let (k0, k1) = compact_short_id_keys(blk.header.clone(), nonce)
+    let prefilled = Vec.with_capacity<PrefilledTx>(1u64)
+    let short_ids = Vec.with_capacity<u64>(if blk.txs.len() > 1u64 { blk.txs.len() - 1u64 } else { 0u64 })
+    if !blk.txs.is_empty() {
+        prefilled.push(PrefilledTx { diff_idx: 0u64, tx: blk.txs[0u64].clone() })
+        for i in 1u64..blk.txs.len() {
+            let sid = compact_short_id(k0, k1, blk.txs[i].wtxid())
+            short_ids.push(sid)
+        }
+    }
+    CompactBlock {
+        header: blk.header.clone(),
+        nonce,
+        short_ids,
+        prefilled_txs: prefilled,
+    }
+}
+
+/// Decodes BIP152 differentially-encoded transaction indices into absolute indices.
+pub fn decode_diff_indexes(diff_indexes: [u64], max_len: u64) -> Option<Vec<u64>> {
+    let out = Vec.with_capacity<u64>(diff_indexes.len)
+    let last: Option<u64> = .None
+    for di in diff_indexes {
+        let abs_idx = match last {
+            .None => di,
+            .Some(prev) => {
+                if di >= max_len || prev + 1u64 + di >= max_len { return .None }
+                prev + 1u64 + di
+            },
+        }
+        if abs_idx >= max_len { return .None }
+        out.push(abs_idx)
+        last = .Some(abs_idx)
+    }
+    .Some(out)
+}
+
+/// Encodes sorted absolute transaction indices into BIP152 differential indices.
+pub fn encode_diff_indexes(abs_indexes: [u64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(abs_indexes.len)
+    let prev: Option<u64> = .None
+    for idx in abs_indexes {
+        match prev {
+            .None => out.push(idx),
+            .Some(p) => out.push(idx - p - 1u64),
+        }
+        prev = .Some(idx)
+    }
+    out
+}
+
+/// In-progress BIP152 compact block reconstruction state.
+pub struct PartiallyDownloadedBlock {
+    pub header: btc.wire.Header,
+    pub block_hash: [u8; 32],
+    pub txs: Vec<Option<btc.wire.Tx>>,
+    pub missing_indexes: Vec<u64>,
+    pub peer_idx: u64,
+}
+
+/// Attempts to reconstruct a `CompactBlock` from `mempool` (BIP152 v2 `wtxid`).
+/// Returns `.None` if the compact block is malformed (e.g. out-of-range prefilled index).
+pub fn begin_compact_reconstruct(
+    cb: CompactBlock,
+    mempool: btc.newblood.Mempool,
+    peer_idx: u64,
+) -> Option<PartiallyDownloadedBlock> {
+    let total = cb.short_ids.len() + cb.prefilled_txs.len()
+    if total == 0u64 || total > CMPCT_MAX_TXS { return .None }
+
+    let txs = Vec.with_capacity<Option<btc.wire.Tx>>(total)
+    for _ in 0u64..total {
+        txs.push(.None)
+    }
+
+    // 1. Place prefilled transactions via BIP152 differential index decoding.
+    let last_pre: Option<u64> = .None
+    for pt in cb.prefilled_txs {
+        let abs_idx = match last_pre {
+            .None => pt.diff_idx,
+            .Some(prev) => {
+                if pt.diff_idx >= total || prev + 1u64 + pt.diff_idx >= total { return .None }
+                prev + 1u64 + pt.diff_idx
+            },
+        }
+        if abs_idx >= total { return .None }
+        txs[abs_idx] = .Some(pt.tx.clone())
+        last_pre = .Some(abs_idx)
+    }
+
+    // 2. Map remaining empty slots sequentially to `cb.short_ids`.
+    //    If two slots share the same 48-bit short ID, mark both collided (`.None`) so `getblocktxn` fetches them.
+    let sid_to_slot = Map.with_capacity<u64, u64>(cb.short_ids.len())
+    let collided = Map.new<u64, bool>()
+    let sid_cursor = 0u64
+    for slot in 0u64..total {
+        if txs[slot] is .Some(_) { continue }
+        if sid_cursor >= cb.short_ids.len() { return .None }
+        let sid = cb.short_ids[sid_cursor]
+        sid_cursor = sid_cursor + 1u64
+        if (collided.get_view(sid) is .Some(_)) {
+            continue
+        }
+        if sid_to_slot.get_view(sid) is .Some(_) {
+            let _ = sid_to_slot.remove(sid)
+            let _ = collided.insert(sid, true)
+        } else {
+            let _ = sid_to_slot.insert(sid, slot)
+        }
+    }
+    if sid_cursor != cb.short_ids.len() { return .None }
+
+    // 3. Scan `mempool.entries` once, hashing each `wtxid` with SipHash-2-4(k0, k1).
+    //    If two distinct mempool txs collide on the same short ID, clear the slot and request via `getblocktxn`.
+    if !sid_to_slot.is_empty() && !mempool.entries.is_empty() {
+        let (k0, k1) = compact_short_id_keys(cb.header.clone(), cb.nonce)
+        for (_, me) in mempool.entries.entries() {
+            let sid = compact_short_id(k0, k1, me.wtxid)
+            if sid_to_slot.get_view(sid) is .Some(slot_v) {
+                let slot = slot_v.to_owned()
+                if txs[slot] is .Some(_) {
+                    // Mempool collision on 48-bit short ID: clear slot so getblocktxn resolves unambiguously.
+                    txs[slot] = .None
+                    let _ = sid_to_slot.remove(sid)
+                } else {
+                    txs[slot] = .Some(me.tx.clone())
+                }
+            }
+        }
+    }
+
+    let missing_indexes = Vec.new<u64>()
+    for slot in 0u64..total {
+        if txs[slot] is .None {
+            missing_indexes.push(slot)
+        }
+    }
+
+    let block_hash = cb.header.block_hash()
+    .Some(PartiallyDownloadedBlock {
+        header: cb.header.clone(),
+        block_hash,
+        txs,
+        missing_indexes,
+        peer_idx,
+    })
+}
+
+pub fn PartiallyDownloadedBlock.is_complete(pdb: PartiallyDownloadedBlock) -> bool {
+    pdb.missing_indexes.is_empty()
+}
+
+pub fn PartiallyDownloadedBlock.to_getblocktxn(pdb: PartiallyDownloadedBlock) -> GetBlockTxnPayload {
+    GetBlockTxnPayload {
+        block_hash: pdb.block_hash,
+        diff_indexes: encode_diff_indexes(pdb.missing_indexes.view_of()),
+    }
+}
+
+priv fn finalize_reconstructed_txs(header: btc.wire.Header, txs_opt: [Option<btc.wire.Tx>]) -> Option<btc.wire.Block> {
+    let txs = Vec.with_capacity<btc.wire.Tx>(txs_opt.len)
+    let txids = Vec.with_capacity<[u8; 32]>(txs_opt.len)
+    for t_opt in txs_opt {
+        match t_opt {
+            .Some(t) => {
+                txids.push(t.txid())
+                txs.push(t.clone())
+            },
+            .None => return .None,
+        }
+    }
+    let mr = btc.wire.compute_merkle_root(txids.view_of())
+    if mr.mutated || mr.root != header.merkle_root {
+        return .None
+    }
+    .Some(btc.wire.Block { header: header.clone(), txs })
+}
+
+/// Finalizes a `PartiallyDownloadedBlock` that has zero missing transactions and verifies its Merkle root.
+pub fn PartiallyDownloadedBlock.finish_complete(move pdb: PartiallyDownloadedBlock) -> Option<btc.wire.Block> {
+    if !pdb.missing_indexes.is_empty() { return .None }
+    finalize_reconstructed_txs(pdb.header.clone(), pdb.txs.view_of())
+}
+
+/// Applies a `BlockTxnPayload` response to fill remaining missing slots and verifies the block's Merkle root.
+pub fn PartiallyDownloadedBlock.finish_with_blocktxn(
+    move pdb: PartiallyDownloadedBlock,
+    btxn: BlockTxnPayload,
+) -> Option<btc.wire.Block> {
+    if btxn.block_hash != pdb.block_hash { return .None }
+    if btxn.txs.len() != pdb.missing_indexes.len() { return .None }
+    for i in 0u64..pdb.missing_indexes.len() {
+        let slot = pdb.missing_indexes[i]
+        if slot >= pdb.txs.len() { return .None }
+        pdb.txs[slot] = .Some(btxn.txs[i].clone())
+    }
+    finalize_reconstructed_txs(pdb.header.clone(), pdb.txs.view_of())
+}

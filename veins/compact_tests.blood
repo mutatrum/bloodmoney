@@ -1,0 +1,200 @@
+namespace btc.veins;
+
+test "SipHash-2-4 matches official RFC test vector and BIP152 codecs round-trip" {
+    // Official SipHash-2-4 test vector: k = 00 01 .. 0f, msg = 00 01 .. 0e -> 0xa129ca6149be45e5.
+    let k0 = 0x0706_0504_0302_0100u64
+    let k1 = 0x0f0e_0d0c_0b0a_0908u64
+    let msg = Vec.with_capacity<u8>(15u64)
+    for i in 0u64..15u64 { msg.push(i.to_u8()) }
+    assert siphash_2_4(k0, k1, msg.view_of()) == 0xa129_ca61_49be_45e5u64
+
+    // Differential index round-trip.
+    let abs_idxs = Vec.new<u64>()
+    abs_idxs.push(0u64)
+    abs_idxs.push(2u64)
+    abs_idxs.push(3u64)
+    abs_idxs.push(10u64)
+    let diffs = encode_diff_indexes(abs_idxs.view_of())
+    assert diffs.len() == 4u64
+    assert diffs[0u64] == 0u64
+    assert diffs[1u64] == 1u64
+    assert diffs[2u64] == 0u64
+    assert diffs[3u64] == 6u64
+    let decoded = decode_diff_indexes(diffs.view_of(), 15u64)
+    assert decoded == .Some(abs_idxs)
+    assert decode_diff_indexes(diffs.view_of(), 10u64) is .None
+
+    // P2P wire round-trips for SendCmpct, CmpctBlock, GetBlockTxn, BlockTxn.
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, params.genesis.time + 10u32)
+
+    let sc = P2pMessage.SendCmpct(SendCmpctPayload { announce: true, version: CMPCT_VERSION_2 })
+    let sc_bytes = encode_frame(magic, sc.clone())
+    let sc_buf = PeerBuf.new()
+    sc_buf.rx.push_bytes(sc_bytes.view_of())
+    assert try_pop_msg(magic, mut sc_buf)? == .Some(sc)
+
+    let cb = CompactBlock.from_block(blk1.clone(), 0xdead_beef_cafe_babeu64)
+    let cb_msg = P2pMessage.CmpctBlock(cb.clone())
+    let cb_bytes = encode_frame(magic, cb_msg.clone())
+    let cb_buf = PeerBuf.new()
+    cb_buf.rx.push_bytes(cb_bytes.view_of())
+    assert try_pop_msg(magic, mut cb_buf)? == .Some(cb_msg)
+
+    let gbt = P2pMessage.GetBlockTxn(GetBlockTxnPayload {
+        block_hash: blk1.header.block_hash(),
+        diff_indexes: diffs,
+    })
+    let gbt_bytes = encode_frame(magic, gbt.clone())
+    let gbt_buf = PeerBuf.new()
+    gbt_buf.rx.push_bytes(gbt_bytes.view_of())
+    assert try_pop_msg(magic, mut gbt_buf)? == .Some(gbt)
+
+    let btxs = Vec.new<btc.wire.Tx>()
+    btxs.push(blk1.txs[0u64].clone())
+    let bt = P2pMessage.BlockTxn(BlockTxnPayload {
+        block_hash: blk1.header.block_hash(),
+        txs: btxs,
+    })
+    let bt_bytes = encode_frame(magic, bt.clone())
+    let bt_buf = PeerBuf.new()
+    bt_buf.rx.push_bytes(bt_bytes.view_of())
+    assert try_pop_msg(magic, mut bt_buf)? == .Some(bt)
+}
+
+test "BIP152 live tip-following reconstructs compact blocks from mempool and BlockTxn over SimNet" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+
+    // Two spendable non-coinbase UTXOs for mempool + missing-tx compact block tests.
+    let op_a = btc.wire.OutPoint { txid: [0x31u8; 32], vout: 0u32 }
+    let op_b = btc.wire.OutPoint { txid: [0x32u8; 32], vout: 0u32 }
+    let tx_in_mempool = make_spend_tx(op_a, 0x51u8, 50_000i64)
+    let tx_missing = make_spend_tx(op_b, 0x51u8, 45_000i64)
+
+    // Block 2: coinbase + tx_in_mempool -> 100% reconstructed from mempool in 0 round-trips!
+    let blk2 = mine_ibd_block_with_extra_tx(blk1.header.block_hash(), 2u32, base_t + 10u32, .Some(tx_in_mempool.clone()))
+    // Block 3: coinbase + tx_missing -> missing tx fetched via GetBlockTxn / BlockTxn!
+    let blk3 = mine_ibd_block_with_extra_tx(blk2.header.block_hash(), 3u32, base_t + 20u32, .Some(tx_missing.clone()))
+
+    let cb2 = CompactBlock.from_block(blk2.clone(), 0x1111_2222_3333_4444u64)
+    let cb3 = CompactBlock.from_block(blk3.clone(), 0x5555_6666_7777_8888u64)
+    let b3_hash = blk3.header.block_hash()
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
+    } {
+        let hc = btc.bloodline.HeaderChain.new(params.clone())
+        let _ = hc.add_header(blk1.header.clone(), 0u32)?
+        hc.ensure_index()
+
+        let cs = btc.pulse.ChainState.open("cmpct_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_hash = params.genesis.block_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+        let bflags = block_flags_for_height(btc.bloodline.ChainId.Regtest, 1u32)
+        cs.connect_block(blk1.clone(), 1u32, 150u32, bflags, true)?
+
+        // Seed op_a and op_b as live UTXOs; admit ONLY tx_in_mempool into mempool.
+        let spk = Vec.new<u8>()
+        spk.push(0x51u8)
+        let u_entry = btc.bloodbank.UtxoEntry {
+            value: 60_000i64,
+            height: 1u32,
+            is_coinbase: false,
+            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk.view_of()),
+        }
+        cs.utxo.put(op_a, u_entry.clone())
+        cs.utxo.put(op_b, move u_entry)
+
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        let _ = mp.accept_tx(tx_in_mempool.clone(), cs, bflags.script, 1_700_000_000u64)?
+        assert mp.contains(tx_in_mempool.txid())
+        assert !mp.contains(tx_missing.txid())
+
+        let arch_opt: Option<btc.bloodbank.BlockArchive> = .None
+        let (node_fd, peer_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer_fd)
+        let fds = Vec.new_linear<std.os.Fd>()
+        fds.push_linear(move node_fd)
+
+        let setup_res = try {
+            send_msg(peer_fd, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: NODE_NETWORK_BIT,
+                timestamp: 1_700_000_000i64,
+                nonce: 0x99887766u64,
+                user_agent: "/cmpct-peer/",
+                start_height: 3i32,
+                relay: true,
+            }))?
+            send_msg(peer_fd, magic, P2pMessage.Verack)?
+            // Push compact block 2 (complete from mempool!) and compact block 3 + BlockTxn response.
+            send_msg(peer_fd, magic, P2pMessage.CmpctBlock(move cb2))?
+            send_msg(peer_fd, magic, P2pMessage.CmpctBlock(move cb3))?
+            let miss_txs = Vec.with_capacity<btc.wire.Tx>(1u64)
+            miss_txs.push(tx_missing.clone())
+            send_msg(peer_fd, magic, P2pMessage.BlockTxn(BlockTxnPayload {
+                block_hash: b3_hash,
+                txs: move miss_txs,
+            }))?
+        }
+        if setup_res is .Err(e) {
+            close_fd_vec(move fds)
+            fail e
+        }
+
+        let live_cfg = LiveConfig {
+            halving_interval: 150u32,
+            verify_scripts: true,
+            now_unix: 1_700_000_000u32,
+            headers_path: "",
+            max_tip_updates: 2u64, // blk2 + blk3
+        }
+        let stats = follow_tip_on_fds(move fds, mut hc, mut cs, mut mp, mut arch_opt, live_cfg)?
+        assert stats.tip_height == 3u32
+        assert stats.blocks_connected == 2u64
+        assert stats.compact_blocks_reconstructed == 2u64
+        assert cs.tip_hash == b3_hash
+
+        // Verify the node negotiated high-bandwidth BIP152 v2 and sent GetBlockTxn([1]) for blk3!
+        std.sys.Net.set_nonblocking(peer_fd, true)?
+        let pbuf = PeerBuf.new()
+        let _ = fill_buf_nonblocking(peer_fd, mut pbuf)
+        let saw_sendcmpct = false
+        let saw_getblocktxn = false
+        loop {
+            let msg_opt = try {
+                try_pop_msg(magic, mut pbuf)?
+            } catch {
+                _ => .None,
+            }
+            let .Some(m) = msg_opt else { break }
+            if m is P2pMessage.SendCmpct(sc) {
+                if sc.announce && sc.version == CMPCT_VERSION_2 {
+                    saw_sendcmpct = true
+                }
+            } else if m is P2pMessage.GetBlockTxn(req) {
+                if req.block_hash == b3_hash && req.diff_indexes.len() == 1u64 && req.diff_indexes[0u64] == 1u64 {
+                    saw_getblocktxn = true
+                }
+            }
+        }
+        assert saw_sendcmpct
+        assert saw_getblocktxn
+    }
+}
