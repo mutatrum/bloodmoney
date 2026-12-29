@@ -1,13 +1,15 @@
 namespace btc.bloodtest;
 
 priv fn make_dummy_tx(version: i32, lock_time: u32, sequence: u32, move script_sig: Vec<u8>, move witness: Vec<Vec<u8>>) -> btc.wire.Tx {
+    let ws = btc.wire.WitnessStack.new()
+    for item in witness { ws.push_slice(item.view_of()) }
     let inputs = Vec.new<btc.wire.TxIn>()
     let txid: [u8; 32] = [0x11u8; 32]
     inputs.push(btc.wire.TxIn {
         prevout: btc.wire.OutPoint { txid, vout: 0u32 },
         script_sig,
         sequence,
-        witness,
+        witness: move ws,
     })
     let outputs = Vec.new<btc.wire.TxOut>()
     outputs.push(btc.wire.TxOut { value: 50_000i64, script_pubkey: btc.wire.ScriptBuf.empty() })

@@ -82,7 +82,7 @@ test "mainnet genesis block decode, hashes, merkle root, and exact round-trip" {
 
 test "segwit tx decode, distinct txid/wtxid, weight, and empty-witness rejection" {
     let txid_in = hash_from_display_hex("0000000000000000000000000000000000000000000000000000000000000001")?
-    let wit_stack = Vec.new<Vec<u8>>()
+    let wit_stack = WitnessStack.new()
     let item1 = Vec.new<u8>()
     item1.push(0x30u8)
     item1.push(0x44u8)

@@ -460,7 +460,7 @@ priv fn build_crediting_tx(spk: [u8], amount: i64) -> btc.wire.Tx {
         prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
         script_sig: move sig,
         sequence: 0xffff_ffffu32,
-        witness: Vec.new<Vec<u8>>(),
+        witness: btc.wire.WitnessStack.new(),
     })
     let outputs = Vec.new<btc.wire.TxOut>()
     outputs.push(btc.wire.TxOut { value: amount, script_pubkey: btc.wire.ScriptBuf.from_slice(spk) })
@@ -468,12 +468,14 @@ priv fn build_crediting_tx(spk: [u8], amount: i64) -> btc.wire.Tx {
 }
 
 priv fn build_spending_tx(credit: btc.wire.Tx, move sig: Vec<u8>, move wit: Vec<Vec<u8>>, amount: i64) -> btc.wire.Tx {
+    let ws = btc.wire.WitnessStack.new()
+    for item in wit { ws.push_slice(item.view_of()) }
     let inputs = Vec.new<btc.wire.TxIn>()
     inputs.push(btc.wire.TxIn {
         prevout: btc.wire.OutPoint { txid: credit.txid(), vout: 0u32 },
         script_sig: move sig,
         sequence: 0xffff_ffffu32,
-        witness: move wit,
+        witness: move ws,
     })
     let outputs = Vec.new<btc.wire.TxOut>()
     outputs.push(btc.wire.TxOut { value: amount, script_pubkey: btc.wire.ScriptBuf.empty() })

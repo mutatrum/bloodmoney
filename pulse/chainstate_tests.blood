@@ -8,7 +8,7 @@ priv fn make_coinbase_tx(height: u32, reward: i64, spk_byte: u8) -> btc.wire.Tx 
         prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
         script_sig: move sig,
         sequence: 0xffff_ffffu32,
-        witness: Vec.new<Vec<u8>>(),
+        witness: btc.wire.WitnessStack.new(),
     })
     let spk = Vec.new<u8>()
     spk.push(spk_byte)
@@ -58,7 +58,7 @@ test "ChainState connect, coinbase maturity, fee award, cold-flush reorg, and Ch
             prevout: btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 },
             script_sig: Vec.new<u8>(),
             sequence: 0xffff_ffffu32,
-            witness: Vec.new<Vec<u8>>(),
+            witness: btc.wire.WitnessStack.new(),
         })
         let spk_out = Vec.new<u8>()
         spk_out.push(0x51u8)
@@ -146,7 +146,7 @@ test "ChainState enforces BIP34, IsFinalTx (BIP113), BIP68, and block sigops lim
             prevout: btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 },
             script_sig: Vec.new<u8>(),
             sequence: 0xffff_fffeu32,
-            witness: Vec.new<Vec<u8>>(),
+            witness: btc.wire.WitnessStack.new(),
         })
         let spk1 = Vec.new<u8>()
         spk1.push(0x51u8)
@@ -172,7 +172,7 @@ test "ChainState enforces BIP34, IsFinalTx (BIP113), BIP68, and block sigops lim
             prevout: btc.wire.OutPoint { txid: b1_cb_txid, vout: 0u32 },
             script_sig: Vec.new<u8>(),
             sequence: 101u32,
-            witness: Vec.new<Vec<u8>>(),
+            witness: btc.wire.WitnessStack.new(),
         })
         let spk2 = Vec.new<u8>()
         spk2.push(0x51u8)
@@ -200,7 +200,7 @@ test "ChainState enforces BIP34, IsFinalTx (BIP113), BIP68, and block sigops lim
             prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
             script_sig: btc.bloodtest.encode_bip34_height(101u32),
             sequence: 0xffff_ffffu32,
-            witness: Vec.new<Vec<u8>>(),
+            witness: btc.wire.WitnessStack.new(),
         })
         let cb_sigop_out = Vec.new<btc.wire.TxOut>()
         cb_sigop_out.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move sigop_spk) })
@@ -249,7 +249,7 @@ test "ChainState.connect_block rolls back UTXO hot state atomically on mid-block
             prevout: cb1_op,
             script_sig: move sp_ss,
             sequence: 0xffff_ffffu32,
-            witness: Vec.new<Vec<u8>>(),
+            witness: btc.wire.WitnessStack.new(),
         })
         let sp_out = Vec.new<btc.wire.TxOut>()
         let sp_spk = Vec.new<u8>()

@@ -278,7 +278,7 @@ pub fn BlockTemplate.build_coinbase(
         sig = move trimmed
     }
 
-    let wit = Vec.new<Vec<u8>>()
+    let wit = btc.wire.WitnessStack.new()
     let nonce32 = Vec.with_capacity<u8>(32u64)
     for _ in 0u64..32u64 { nonce32.push(0u8) }
     wit.push(move nonce32)

@@ -145,7 +145,7 @@ pub fn build_signet_txs(
     }
 
     let spend_script_sig = Vec.new<u8>()
-    let spend_witness = Vec.new<Vec<u8>>()
+    let spend_witness = btc.wire.WitnessStack.new()
     if found {
         let cur = btc.wire.Cursor.new()
         let sol_view = solution.view_of()
@@ -189,7 +189,7 @@ pub fn build_signet_txs(
         prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
         script_sig: move to_spend_sig,
         sequence: 0u32,
-        witness: Vec.new<Vec<u8>>(),
+        witness: btc.wire.WitnessStack.new(),
     })
     let to_spend_out = Vec.new<btc.wire.TxOut>()
     to_spend_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: btc.wire.ScriptBuf.from_slice(challenge) })

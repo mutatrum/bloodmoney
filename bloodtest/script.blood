@@ -469,10 +469,11 @@ priv fn compact_size_len(n: u64) -> u64 {
     }
 }
 
-priv fn witness_serialize_size(witness: [Vec<u8>]) -> u64 {
-    let total = compact_size_len(witness.len)
-    for item in witness {
-        let n = item.len()
+priv fn witness_serialize_size(witness: btc.wire.WitnessStack) -> u64 {
+    let wlen = witness.len()
+    let total = compact_size_len(wlen)
+    for wi in 0u64..wlen {
+        let n = witness.item(wi).len
         total = total + compact_size_len(n) + n
     }
     total
@@ -506,7 +507,7 @@ priv fn eval_script_cached(
     let opcode_idx = 0u32
     let pc = 0u64
     let validation_weight_left = if sig_ver is SigVersion.Tapscript {
-        witness_serialize_size(tx.inputs[input_idx].witness.view_of()).to_i64() + 50i64
+        witness_serialize_size(tx.inputs[input_idx].witness).to_i64() + 50i64
     } else {
         0i64
     }
@@ -1087,30 +1088,32 @@ priv fn eval_script_cached(
 
 priv fn verify_witness_v0(
     program: [u8],
-    witness: [Vec<u8>],
+    witness: btc.wire.WitnessStack,
     tx: btc.wire.Tx,
     input_idx: u64,
     spent_coins: [SpentCoin],
     flags: ScriptFlags,
     mut cache: PrecomputedTxData,
 ) needs { Sigs } fails { ScriptError } {
+    let wlen = witness.len()
     let stack = Vec.new<Vec<u8>>()
     let exec_script = if program.len == 20u64 {
         // P2WPKH
-        if witness.len != 2u64 { fail ScriptError.WitnessProgramMismatch }
-        stack.push(witness[0u64].clone())
-        stack.push(witness[1u64].clone())
+        if wlen != 2u64 { fail ScriptError.WitnessProgramMismatch }
+        stack.push(witness.item(0u64).to_vec())
+        stack.push(witness.item(1u64).to_vec())
         make_p2pkh_script(program)
     } else if program.len == 32u64 {
         // P2WSH
-        if witness.len == 0u64 { fail ScriptError.WitnessProgramWitnessEmpty }
-        let ws = witness[witness.len - 1u64].view_of()
+        if wlen == 0u64 { fail ScriptError.WitnessProgramWitnessEmpty }
+        let ws = witness.item(wlen - 1u64)
         let h = std.crypto.sha256(ws)
         let h_slice: [u8] = h
         if h_slice != program { fail ScriptError.WitnessProgramMismatch }
-        for i in 0u64..(witness.len - 1u64) {
-            if witness[i].len() > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
-            stack.push(witness[i].clone())
+        for i in 0u64..(wlen - 1u64) {
+            let item = witness.item(i)
+            if item.len > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
+            stack.push(item.to_vec())
         }
         ws.to_vec()
     } else {
@@ -1157,7 +1160,7 @@ priv fn tap_branch_hash(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
 
 priv fn verify_taproot_v1(
     program: [u8],
-    witness: [Vec<u8>],
+    witness: btc.wire.WitnessStack,
     tx: btc.wire.Tx,
     input_idx: u64,
     spent_coins: [SpentCoin],
@@ -1165,22 +1168,26 @@ priv fn verify_taproot_v1(
     mut cache: PrecomputedTxData,
 ) needs { Sigs } fails { ScriptError } {
     if program.len != 32u64 { return }
-    if witness.len == 0u64 { fail ScriptError.WitnessProgramWitnessEmpty }
+    let wlen = witness.len()
+    if wlen == 0u64 { fail ScriptError.WitnessProgramWitnessEmpty }
 
     let out_pk32: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 { out_pk32[i] = program[i] }
 
-    let stack_len = witness.len
+    let stack_len = wlen
     let annex: Option<Vec<u8>> = .None
-    if stack_len >= 2u64 && !witness[stack_len - 1u64].is_empty() && witness[stack_len - 1u64][0u64] == 0x50u8 {
-        annex = .Some(witness[stack_len - 1u64].clone())
-        stack_len = stack_len - 1u64
+    if stack_len >= 2u64 {
+        let last = witness.item(stack_len - 1u64)
+        if last.len > 0u64 && last[0u64] == 0x50u8 {
+            annex = .Some(last.to_vec())
+            stack_len = stack_len - 1u64
+        }
     }
 
     if stack_len == 1u64 {
         // Key-path spend
         let _ = verify_schnorr_sig_bytes(
-            witness[0u64].view_of(),
+            witness.item(0u64),
             out_pk32,
             tx,
             input_idx,
@@ -1193,8 +1200,8 @@ priv fn verify_taproot_v1(
     }
 
     // Script-path spend
-    let ctrl = witness[stack_len - 1u64].view_of()
-    let tap_script = witness[stack_len - 2u64].view_of()
+    let ctrl = witness.item(stack_len - 1u64)
+    let tap_script = witness.item(stack_len - 2u64)
     if ctrl.len < TAPROOT_CONTROL_BASE_SIZE || ((ctrl.len - TAPROOT_CONTROL_BASE_SIZE) % 32u64) != 0u64 {
         fail ScriptError.TaprootControlBlockInvalid
     }
@@ -1242,8 +1249,9 @@ priv fn verify_taproot_v1(
         if init_stack_len > MAX_STACK_SIZE { fail ScriptError.StackSize }
         let stack = Vec.with_capacity<Vec<u8>>(init_stack_len)
         for i in 0u64..init_stack_len {
-            if witness[i].len() > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
-            stack.push(witness[i].clone())
+            let item = witness.item(i)
+            if item.len > MAX_SCRIPT_ELEMENT_SIZE { fail ScriptError.PushSize }
+            stack.push(item.to_vec())
         }
         eval_script_cached(
             mut stack,
@@ -1274,7 +1282,7 @@ pub fn verify_script_cached(
     let inp = tx.inputs[input_idx]
     let script_sig = inp.script_sig.view_of()
     let script_pubkey = spent_coins[input_idx].script_pubkey.view_of()
-    let witness = inp.witness.view_of()
+    let witness = inp.witness
 
     // 1. Evaluate scriptSig
     let stack = Vec.new<Vec<u8>>()
@@ -1324,7 +1332,7 @@ pub fn verify_script_cached(
         }
     }
 
-    if flags.witness && !had_witness && witness.len != 0u64 {
+    if flags.witness && !had_witness && witness.len() != 0u64 {
         fail ScriptError.WitnessUnexpected
     }
 }

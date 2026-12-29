@@ -21,7 +21,7 @@ priv fn signet_commitment_coinbase(extra_hex: str) -> btc.wire.Tx {
         prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
         script_sig: Vec.new<u8>(),
         sequence: 0xffff_ffffu32,
-        witness: Vec.new<Vec<u8>>(),
+        witness: btc.wire.WitnessStack.new(),
     })
     let outs = Vec.new<btc.wire.TxOut>()
     outs.push(btc.wire.TxOut { value: 0i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })
@@ -118,7 +118,7 @@ priv fn make_sized_tx(in_len: u64, out_len: u64) -> btc.wire.Tx {
         prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
         script_sig: move ss,
         sequence: 42u32,
-        witness: Vec.new<Vec<u8>>(),
+        witness: btc.wire.WitnessStack.new(),
     })
     let outs = Vec.new<btc.wire.TxOut>()
     outs.push(btc.wire.TxOut { value: 42i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })

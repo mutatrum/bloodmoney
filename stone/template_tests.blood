@@ -14,7 +14,7 @@ priv fn make_test_tx(
         prevout: btc.wire.OutPoint { txid: prev_txid, vout: prev_vout },
         script_sig: move ss,
         sequence,
-        witness: Vec.new<Vec<u8>>(),
+        witness: btc.wire.WitnessStack.new(),
     })
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1

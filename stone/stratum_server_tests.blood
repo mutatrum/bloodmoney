@@ -47,7 +47,7 @@ test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, 
         let ss = Vec.new<u8>()
         ss.push(0x51u8)
         let ins = Vec.new<btc.wire.TxIn>()
-        ins.push(btc.wire.TxIn { prevout: op, script_sig: move ss, sequence: 0xffff_ffffu32, witness: Vec.new<Vec<u8>>() })
+        ins.push(btc.wire.TxIn { prevout: op, script_sig: move ss, sequence: 0xffff_ffffu32, witness: btc.wire.WitnessStack.new() })
         let outs = Vec.new<btc.wire.TxOut>()
         outs.push(btc.wire.TxOut { value: 95_000i64, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_op1.view_of()) })
         let tx = btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time: 0u32 }

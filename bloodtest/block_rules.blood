@@ -190,8 +190,8 @@ pub fn check_block_context_free(block: btc.wire.Block, check_witness: bool) fail
                 if any_wit { fail BlockRuleError.MissingWitnessCommitment }
             },
             .Some(expected_commit) => {
-                let cb_wit = block.txs[0u64].inputs[0u64].witness.view_of()
-                if cb_wit.len != 1u64 || cb_wit[0u64].len() != 32u64 {
+                let cb_wit = block.txs[0u64].inputs[0u64].witness
+                if cb_wit.len() != 1u64 || cb_wit.item(0u64).len != 32u64 {
                     fail BlockRuleError.BadWitnessNonce
                 }
                 let wtxids = Vec.with_capacity<[u8; 32]>(block.txs.len())
@@ -203,9 +203,10 @@ pub fn check_block_context_free(block: btc.wire.Block, check_witness: bool) fail
                 }
                 let wroot = btc.wire.compute_merkle_root(wtxids.view_of()).root
                 let pre: [u8; 64] = [0u8; 64]
+                let cb_wit_nonce = cb_wit.item(0u64)
                 for idx in 0u64..32u64 {
                     pre[idx] = wroot[idx]
-                    pre[32u64 + idx] = cb_wit[0u64][idx]
+                    pre[32u64 + idx] = cb_wit_nonce[idx]
                 }
                 let got = btc.wire.sha256d(pre)
                 if got != expected_commit {
@@ -421,11 +422,11 @@ priv fn parse_witness_program_meta(spk: [u8]) -> Option<(u8, u64)> {
     .Some((ver, prog_len))
 }
 
-priv fn witness_program_sigops(ver: u8, prog_len: u64, witness: [Vec<u8>]) -> u64 {
+priv fn witness_program_sigops(ver: u8, prog_len: u64, witness: btc.wire.WitnessStack) -> u64 {
     if ver == 0u8 {
         if prog_len == 20u64 { return 1u64 }
-        if prog_len == 32u64 && witness.len > 0u64 {
-            return count_script_sigops(witness[witness.len - 1u64].view_of(), true)
+        if prog_len == 32u64 && witness.len() > 0u64 {
+            return count_script_sigops(witness.item(witness.len() - 1u64), true)
         }
     }
     0u64
@@ -571,8 +572,8 @@ pub fn check_block_with_prechecks(
                 if any_wit { fail BlockRuleError.MissingWitnessCommitment }
             },
             .Some(expected_commit) => {
-                let cb_wit = block.txs[0u64].inputs[0u64].witness.view_of()
-                if cb_wit.len != 1u64 || cb_wit[0u64].len() != 32u64 {
+                let cb_wit = block.txs[0u64].inputs[0u64].witness
+                if cb_wit.len() != 1u64 || cb_wit.item(0u64).len != 32u64 {
                     fail BlockRuleError.BadWitnessNonce
                 }
                 let wtxids = Vec.with_capacity<[u8; 32]>(prechecks.len)
@@ -584,9 +585,10 @@ pub fn check_block_with_prechecks(
                 }
                 let wroot = btc.wire.compute_merkle_root(wtxids.view_of()).root
                 let pre: [u8; 64] = [0u8; 64]
+                let cb_wit_nonce = cb_wit.item(0u64)
                 for idx in 0u64..32u64 {
                     pre[idx] = wroot[idx]
-                    pre[32u64 + idx] = cb_wit[0u64][idx]
+                    pre[32u64 + idx] = cb_wit_nonce[idx]
                 }
                 let got = btc.wire.sha256d(pre)
                 if got != expected_commit {
@@ -615,13 +617,13 @@ pub fn tx_sigop_cost_with_legacy(
                 cost = cost + count_script_sigops(redeem.view_of(), true) * WITNESS_SCALE_FACTOR
                 if flags.witness {
                     if parse_witness_program_meta(redeem.view_of()) is .Some((ver, plen)) {
-                        cost = cost + witness_program_sigops(ver, plen, tx.inputs[i].witness.view_of())
+                        cost = cost + witness_program_sigops(ver, plen, tx.inputs[i].witness)
                     }
                 }
             }
         } else if flags.witness {
             if parse_witness_program_meta(spk) is .Some((ver, plen)) {
-                cost = cost + witness_program_sigops(ver, plen, tx.inputs[i].witness.view_of())
+                cost = cost + witness_program_sigops(ver, plen, tx.inputs[i].witness)
             }
         }
     }

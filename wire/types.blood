@@ -176,13 +176,84 @@ pub fn ScriptBuf.to_vec(sb: ScriptBuf) -> Vec<u8> {
     }
 }
 
+/// Flat contiguous witness stack for a `TxIn`: stores all witness item bytes in a single
+/// `data: Vec<u8>` buffer and stores up to 4 item end-offsets inline (covering >99% of
+/// P2WPKH, P2TR key-path, and P2WSH inputs with a single heap allocation instead of 3-5).
+@derive(std.Eq, std.Show)
+pub struct WitnessStack {
+    pub count: u32,
+    pub ends_inline: [u32; 4],
+    pub ends_extra: Vec<u32>,
+    pub data: Vec<u8>,
+}
+
+pub fn WitnessStack.new() -> WitnessStack {
+    WitnessStack {
+        count: 0u32,
+        ends_inline: [0u32; 4],
+        ends_extra: Vec.new<u32>(),
+        data: Vec.new<u8>(),
+    }
+}
+
+pub fn WitnessStack.with_data_capacity(cap: u64) -> WitnessStack {
+    WitnessStack {
+        count: 0u32,
+        ends_inline: [0u32; 4],
+        ends_extra: Vec.new<u32>(),
+        data: Vec.with_capacity<u8>(cap),
+    }
+}
+
+pub fn WitnessStack.len(w: WitnessStack) -> u64 {
+    w.count.to_u64()
+}
+
+pub fn WitnessStack.is_empty(w: WitnessStack) -> bool {
+    w.count == 0u32
+}
+
+pub fn WitnessStack.push_slice(mut w: WitnessStack, s: [u8]) {
+    for i in 0u64..s.len {
+        w.data.push(s[i])
+    }
+    let end = w.data.len().to_u32()
+    let idx = w.count.to_u64()
+    if idx < 4u64 {
+        w.ends_inline[idx] = end
+    } else {
+        w.ends_extra.push(end)
+    }
+    w.count = w.count + 1u32
+}
+
+pub fn WitnessStack.push(mut w: WitnessStack, move item: Vec<u8>) {
+    w.push_slice(item.view_of())
+}
+
+pub fn WitnessStack.item(w: WitnessStack, i: u64) -> [u8] from { w } {
+    let start = if i == 0u64 {
+        0u64
+    } else if i <= 4u64 {
+        w.ends_inline[i - 1u64].to_u64()
+    } else {
+        w.ends_extra[i - 5u64].to_u64()
+    }
+    let end = if i < 4u64 {
+        w.ends_inline[i].to_u64()
+    } else {
+        w.ends_extra[i - 4u64].to_u64()
+    }
+    w.data.view_of()[start..end]
+}
+
 /// Transaction input (with optional BIP141 witness stack).
 @derive(std.Eq, std.Show)
 pub struct TxIn {
     pub prevout: OutPoint,
     pub script_sig: Vec<u8>,
     pub sequence: u32,
-    pub witness: Vec<Vec<u8>>,
+    pub witness: WitnessStack,
 }
 
 /// Transaction output.
@@ -221,7 +292,7 @@ priv fn decode_txin(buf: [u8], mut cur: Cursor) -> TxIn fails { WireError } {
         prevout: OutPoint { txid, vout },
         script_sig,
         sequence,
-        witness: Vec.new<Vec<u8>>(),
+        witness: WitnessStack.new(),
     }
 }
 
@@ -277,9 +348,14 @@ pub fn Tx.decode(buf: [u8], mut cur: Cursor) -> Tx fails { WireError } {
             if cur.remaining(buf) < stack_len { fail WireError.UnexpectedEof }
             if stack_len > 0u64 {
                 any_witness = true
-                let stack = Vec.with_capacity<Vec<u8>>(stack_len)
+                let stack = WitnessStack.with_data_capacity(128u64)
                 for _ in 0u64..stack_len {
-                    stack.push(read_var_bytes(buf, mut cur, MAX_BLOCK_SERIALIZED_SIZE)?)
+                    let item_len = read_compact_size(buf, mut cur)?
+                    if item_len > MAX_BLOCK_SERIALIZED_SIZE { fail WireError.LimitExceeded }
+                    if cur.remaining(buf) < item_len { fail WireError.UnexpectedEof }
+                    let o = cur.offset
+                    stack.push_slice(buf[o..o + item_len])
+                    cur.offset = o + item_len
                 }
                 inp.witness = move stack
             }
@@ -342,9 +418,10 @@ pub fn Tx.encode(tx: Tx, mut out: std.bytes.Bytes) {
         write_var_bytes(mut out, outp.script_pubkey.view_of())
     }
     for inp in tx.inputs {
-        write_compact_size(mut out, inp.witness.len())
-        for item in inp.witness {
-            write_var_bytes(mut out, item.view_of())
+        let wlen = inp.witness.len()
+        write_compact_size(mut out, wlen)
+        for wi in 0u64..wlen {
+            write_var_bytes(mut out, inp.witness.item(wi))
         }
     }
     out.push_u32_le(tx.lock_time)
