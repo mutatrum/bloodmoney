@@ -536,6 +536,10 @@ priv fn ibd_sync_multi_core(
     let hdr_tip = header_chain.tip_height()
     let need_headers = hdr_tip <= chainstate.tip_height.saturating_add(2000u32)
         && peers[hdr_peer_idx].start_height > hdr_tip.to_i32()
+    let hdr_tried = Vec.with_capacity<bool>(peers.len())
+    for _ in 0u64..peers.len() {
+        hdr_tried.push(false)
+    }
     let hdr_start_ns = std.sys.Clock.now()
     let last_hdr_log_ns = hdr_start_ns
     if need_headers && cfg.progress_every > 0u64 {
@@ -561,10 +565,11 @@ priv fn ibd_sync_multi_core(
         }
         if !hdr_ok {
             peers[hdr_peer_idx].alive = false
+            hdr_tried[hdr_peer_idx] = true
             let next_hp: Option<u64> = .None
-            let next_h_best = -1i32
+            let next_h_best = header_chain.tip_height().to_i32()
             for pi in 0u64..peers.len() {
-                if peers[pi].alive && peers[pi].start_height > next_h_best {
+                if peers[pi].alive && !hdr_tried[pi] && peers[pi].start_height > next_h_best {
                     next_h_best = peers[pi].start_height
                     next_hp = .Some(pi)
                 }
@@ -641,10 +646,11 @@ priv fn ibd_sync_multi_core(
             }
         }
         if !peers[hdr_peer_idx].alive {
+            hdr_tried[hdr_peer_idx] = true
             let next_hp: Option<u64> = .None
-            let next_h_best = -1i32
+            let next_h_best = header_chain.tip_height().to_i32()
             for pi in 0u64..peers.len() {
-                if peers[pi].alive && peers[pi].start_height > next_h_best {
+                if peers[pi].alive && !hdr_tried[pi] && peers[pi].start_height > next_h_best {
                     next_h_best = peers[pi].start_height
                     next_hp = .Some(pi)
                 }
@@ -676,7 +682,27 @@ priv fn ibd_sync_multi_core(
                 last_hdr_log_ns = now_log
             }
         }
-        if batch_len < MAX_HEADERS_PER_MSG { break }
+        if batch_len < MAX_HEADERS_PER_MSG {
+            hdr_tried[hdr_peer_idx] = true
+            let next_hp: Option<u64> = .None
+            let next_h_best = header_chain.tip_height().to_i32()
+            for pi in 0u64..peers.len() {
+                if peers[pi].alive && !hdr_tried[pi] && peers[pi].start_height > next_h_best {
+                    next_h_best = peers[pi].start_height
+                    next_hp = .Some(pi)
+                }
+            }
+            if next_hp is .Some(npi) {
+                hdr_peer_idx = npi
+                if cfg.progress_every > 0u64 {
+                    std.sys.Stdio.write_out(
+                        "[headers] peer finished at height=${header_chain.tip_height()}, switching to peer ${npi} (peer_height=${peers[npi].start_height})\n"
+                    )?
+                }
+                continue
+            }
+            break
+        }
     }
     if headers_synced > 0u64 && cfg.headers_path != "" {
         header_chain.save_to_file(cfg.headers_path)?
@@ -835,6 +861,14 @@ priv fn ibd_sync_multi_core(
     if av_height > 0u32 && av_height < 0xffff_ffffu32 {
         let _ = try {
             std.sys.Stdio.write_out("[ibd] assumevalid active up to height=$av_height (full script verification resumes at height=${av_height + 1u32})\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else if av_height == 0u32 && cfg.assumevalid_hash.len == 64u64 {
+        let tip_h = if active_path.len() > 0u64 { active_path.len() - 1u64 } else { 0u64 }
+        let _ = try {
+            std.sys.Stdio.write_out("[ibd] WARNING: assumevalid hash ${cfg.assumevalid_hash} not found in headers (tip=$tip_h); falling back to full script verification\n")?
             true
         } catch {
             std.sys.IoError { .. } => false,
