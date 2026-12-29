@@ -1175,7 +1175,11 @@ priv fn ibd_sync_multi_core(
                 target_connect = target_connect + 1u64
                 head_wait_since_ns = after_batch_ns
                 connected_any = true
-                if cfg.progress_every > 0u64 && ((target_connect - 1u64) % cfg.progress_every) == 0u64 {
+                let dt_log = if after_batch_ns > last_log_ns { after_batch_ns - last_log_ns } else { 0u64 }
+                if cfg.progress_every > 0u64
+                    && (blocks_connected - last_log_blocks) >= cfg.progress_every
+                    && dt_log >= 1_000_000_000u64
+                {
                     log_multi_ibd_progress(
                         chainstate,
                         blocks_connected,
