@@ -192,6 +192,9 @@ priv fn extract_spent_scripts_from_undo(
                     btc.pulse.UndoOp.Created { .. } => {
                         op_cursor = op_cursor + 1u64
                     },
+                    btc.pulse.UndoOp.CreatedFast { .. } => {
+                        op_cursor = op_cursor + 1u64
+                    },
                 }
             }
         }

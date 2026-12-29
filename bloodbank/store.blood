@@ -1396,6 +1396,14 @@ pub fn GenUtxoStore.get(
     store.get_cold_only(key)?
 }
 
+/// Result of single-probe `GenUtxoStore.take_hot_for_spend`.
+pub enum TakeHotResult {
+    Put(UtxoEntry),
+    Restore(UtxoEntry),
+    Spent,
+    NotInHot,
+}
+
 priv fn GenUtxoStore.hot_insert(mut store: GenUtxoStore, key: OutPointKey, move delta: HotDelta) {
     let add_b = hot_delta_approx_bytes(delta)
     if store.hot.get_view(key) is .Some(old) {
@@ -1406,10 +1414,57 @@ priv fn GenUtxoStore.hot_insert(mut store: GenUtxoStore, key: OutPointKey, move 
     store.hot_bytes = store.hot_bytes + add_b
 }
 
+/// Fast single-probe insert when the caller already proved `key` is absent from `store.hot`
+/// (e.g. newly created UTXOs or cold-segment spends right after `take_hot_for_spend` returned `NotInHot`).
+priv fn GenUtxoStore.hot_insert_absent(mut store: GenUtxoStore, key: OutPointKey, move delta: HotDelta) {
+    let add_b = hot_delta_approx_bytes(delta)
+    let _ = store.hot.insert(key, move delta)
+    store.hot_bytes = store.hot_bytes + add_b
+}
+
+/// Fast single-probe insert for a newly created UTXO known not to exist in `store.hot`.
+pub fn GenUtxoStore.put_new(mut store: GenUtxoStore, outpoint: btc.wire.OutPoint, move entry: UtxoEntry) {
+    let key = OutPointKey.from_outpoint(outpoint)
+    store.hot_insert_absent(key, HotDelta.Put(move entry))
+}
+
+/// Fast single-probe tombstone insert for a cold-segment spend when `take_hot_for_spend`
+/// already confirmed `outpoint` is absent from `store.hot`.
+pub fn GenUtxoStore.spend_cold_absent(mut store: GenUtxoStore, outpoint: btc.wire.OutPoint, seg_id: u64, slot: u64) {
+    let key = OutPointKey.from_outpoint(outpoint)
+    store.hot_insert_absent(key, HotDelta.Spent { seg_id, slot })
+}
+
 priv fn GenUtxoStore.hot_remove(mut store: GenUtxoStore, key: OutPointKey) {
     if store.hot.remove(key) is .Some(old) {
         let old_b = hot_delta_approx_bytes(old)
         store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
+    }
+}
+
+/// Single-probe hot-tier lookup and removal for spending a UTXO.
+/// Removes `HotDelta.Put` and `HotDelta.Restore` in one hash probe (zero clone, zero second
+/// `remove` probe); leaves `HotDelta.Spent` in place to preserve cold-segment spend tombstones.
+pub fn GenUtxoStore.take_hot_for_spend(mut store: GenUtxoStore, key: OutPointKey) -> TakeHotResult {
+    match store.hot.remove(key) {
+        .Some(old) => {
+            let old_b = hot_delta_approx_bytes(old)
+            match move old {
+                HotDelta.Put(e) => {
+                    store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
+                    TakeHotResult.Put(move e)
+                },
+                HotDelta.Restore(e) => {
+                    store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
+                    TakeHotResult.Restore(move e)
+                },
+                HotDelta.Spent { seg_id, slot } => {
+                    let _ = store.hot.insert(key, HotDelta.Spent { seg_id, slot })
+                    TakeHotResult.Spent
+                },
+            }
+        },
+        .None => TakeHotResult.NotInHot,
     }
 }
 

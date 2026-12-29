@@ -1307,8 +1307,18 @@ priv fn ibd_sync_multi_core(
             let batch_prefetched = chainstate.prefetch_cold_batch(prechecked_blocks.view_of())?
             let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
             let batch_tx_counts = Vec.with_capacity<u64>(prechecked_blocks.len())
+            let saved_max_undo = chainstate.max_undo
             for bi in 0u64..prechecked_blocks.len() {
-                let h_u32 = (target_connect + bi).to_u32()
+                let h_u64 = target_connect + bi
+                let h_u32 = h_u64.to_u32()
+                // Skip BlockUndo recording when more than `max_undo` blocks below header tip
+                // (eliminates per-output UtxoEntry cloning and undo_log churn during IBD; keep
+                // depth 1 when `shindex_opt` is active so `extract_spent_scripts_from_undo` works).
+                chainstate.max_undo = if saved_max_undo > 0u64 && h_u64 + saved_max_undo < target_end {
+                    if shindex_opt is .Some(_) { 1u64 } else { 0u64 }
+                } else {
+                    saved_max_undo
+                }
                 batch_tx_counts.push(prechecked_blocks[bi].block.txs.len())
                 chainstate.connect_block_prechecked_with_prefetch(
                     prechecked_blocks[bi],
@@ -1320,6 +1330,7 @@ priv fn ibd_sync_multi_core(
                     mut batch_prefetched,
                     mut batch_jobs,
                 )?
+                chainstate.max_undo = saved_max_undo
                 if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                     let bh = active_path[target_connect + bi]
                     if std.mem.replace(mut archive_opt, .None) is .Some(arch) {

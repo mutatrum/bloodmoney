@@ -28,6 +28,7 @@ pub enum PriorCoinSource {
 @derive(std.Eq, std.Show)
 pub enum UndoOp {
     Created { op: btc.wire.OutPoint, entry: btc.bloodbank.UtxoEntry },
+    CreatedFast { op: btc.wire.OutPoint },
     Spent { op: btc.wire.OutPoint, entry: btc.bloodbank.UtxoEntry, prior: PriorCoinSource },
 }
 
@@ -124,6 +125,9 @@ priv fn rollback_block_utxo(
         i = i - 1u64
         match ops[i].clone() {
             UndoOp.Created { op, .. } => {
+                utxo.spend_known(op, .None)
+            },
+            UndoOp.CreatedFast { op } => {
                 utxo.spend_known(op, .None)
             },
             UndoOp.Spent { op, entry, prior } => {
@@ -358,33 +362,39 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
         while tx_idx < block.txs.len() {
             let tx = block.txs[tx_idx]
             let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
-            let tx_spent_entries = Vec.with_capacity<(btc.wire.OutPoint, btc.bloodbank.UtxoEntry, Option<(u64, u64)>, PriorCoinSource)>(tx.inputs.len())
 
             for inp in tx.inputs {
                 let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
-                let resolved: Option<(btc.bloodbank.UtxoEntry, Option<(u64, u64)>, PriorCoinSource)> = if cs.utxo.hot.get_view(key) is .Some(delta) {
-                    match delta {
-                        btc.bloodbank.HotDelta.Put(e) => .Some((e.clone(), .None, PriorCoinSource.FromPut)),
-                        btc.bloodbank.HotDelta.Restore(e) => .Some((e.clone(), .Some((0u64, 0u64)), PriorCoinSource.FromRestore)),
-                        btc.bloodbank.HotDelta.Spent { .. } => .None,
-                    }
-                } else if prefetched.remove(key) is .Some(hit) {
-                    .Some((move hit.entry, .Some((hit.seg_id, hit.slot)), PriorCoinSource.FromCold))
-                } else {
-                    let fallback = match try cs.utxo.get_cold_only_loc(key) {
-                        .Ok(v) => v,
-                        .Err(e) => fail ConnectError.Store(e),
-                    }
-                    match move fallback {
-                        .Some(hit) => .Some((move hit.entry, .Some((hit.seg_id, hit.slot)), PriorCoinSource.FromCold)),
-                        .None => .None,
-                    }
+                match cs.utxo.take_hot_for_spend(key) {
+                    btc.bloodbank.TakeHotResult.Put(entry) => {
+                        spent_coins.push(entry.to_spent_coin())
+                        ops.push(UndoOp.Spent { op: inp.prevout, entry: move entry, prior: PriorCoinSource.FromPut })
+                    },
+                    btc.bloodbank.TakeHotResult.Restore(entry) => {
+                        spent_coins.push(entry.to_spent_coin())
+                        cs.utxo.spend_known(inp.prevout, .Some((0u64, 0u64)))
+                        ops.push(UndoOp.Spent { op: inp.prevout, entry: move entry, prior: PriorCoinSource.FromRestore })
+                    },
+                    btc.bloodbank.TakeHotResult.Spent => {
+                        fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+                    },
+                    btc.bloodbank.TakeHotResult.NotInHot => {
+                        let cold_hit_opt: Option<btc.bloodbank.ColdHit> = if prefetched.remove(key) is .Some(hit) {
+                            .Some(move hit)
+                        } else {
+                            match try cs.utxo.get_cold_only_loc(key) {
+                                .Ok(v) => v,
+                                .Err(e) => fail ConnectError.Store(e),
+                            }
+                        }
+                        let .Some(hit) = move cold_hit_opt else {
+                            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+                        }
+                        spent_coins.push(hit.entry.to_spent_coin())
+                        cs.utxo.spend_cold_absent(inp.prevout, hit.seg_id, hit.slot)
+                        ops.push(UndoOp.Spent { op: inp.prevout, entry: move hit.entry, prior: PriorCoinSource.FromCold })
+                    },
                 }
-                let .Some((entry, cold_loc, prior)) = move resolved else {
-                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
-                }
-                spent_coins.push(entry.to_spent_coin())
-                tx_spent_entries.push((inp.prevout, move entry, cold_loc, prior))
             }
 
             let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
@@ -421,11 +431,6 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
                 out_jobs.push(BatchScriptJob { blk_idx, tx_idx, spent_coins: move spent_coins, flags })
             }
 
-            for (op, entry, cold_loc, prior) in move tx_spent_entries {
-                cs.utxo.spend_known(op, cold_loc)
-                ops.push(UndoOp.Spent { op, entry: move entry, prior })
-            }
-
             let txid = prechecks[tx_idx].txid
             for vout_i in 0u64..tx.outputs.len() {
                 let outp = tx.outputs[vout_i]
@@ -446,8 +451,13 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
                     is_coinbase: false,
                     script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 }
-                cs.utxo.put(op, new_entry.clone())
-                ops.push(UndoOp.Created { op, entry: move new_entry })
+                if record_undo {
+                    cs.utxo.put_new(op, new_entry.clone())
+                    ops.push(UndoOp.Created { op, entry: move new_entry })
+                } else {
+                    cs.utxo.put_new(op, move new_entry)
+                    ops.push(UndoOp.CreatedFast { op })
+                }
             }
             tx_idx = tx_idx + 1u64
         }
@@ -483,8 +493,13 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
                     is_coinbase: true,
                     script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 }
-                cs.utxo.put(op, new_entry.clone())
-                ops.push(UndoOp.Created { op, entry: move new_entry })
+                if record_undo {
+                    cs.utxo.put(op, new_entry.clone())
+                    ops.push(UndoOp.Created { op, entry: move new_entry })
+                } else {
+                    cs.utxo.put(op, move new_entry)
+                    ops.push(UndoOp.CreatedFast { op })
+                }
             }
         }
     }
@@ -589,6 +604,7 @@ pub fn ChainState.connect_block(
         }
     }
 
+    let record_undo = cs.max_undo > 0u64
     let ops = Vec.new<UndoOp>()
     let script_jobs = Vec.new<TxScriptJob>()
     let total_fees = 0i64
@@ -804,8 +820,13 @@ pub fn ChainState.connect_block(
                     is_coinbase: true,
                     script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
                 }
-                cs.utxo.put(op, new_entry.clone())
-                ops.push(UndoOp.Created { op, entry: move new_entry })
+                if record_undo {
+                    cs.utxo.put(op, new_entry.clone())
+                    ops.push(UndoOp.Created { op, entry: move new_entry })
+                } else {
+                    cs.utxo.put(op, move new_entry)
+                    ops.push(UndoOp.CreatedFast { op })
+                }
             }
         }
     }
@@ -876,6 +897,12 @@ pub fn ChainState.disconnect_tip(mut cs: ChainState) -> BlockUndo fails { Connec
                     .Err(e) => fail ConnectError.Store(e),
                 }
             },
+            UndoOp.CreatedFast { op } => {
+                let _ = match try cs.utxo.spend(op) {
+                    .Ok(v) => v,
+                    .Err(e) => fail ConnectError.Store(e),
+                }
+            },
             UndoOp.Spent { op, entry, .. } => {
                 cs.utxo.restore(op, move entry)
             },
@@ -915,6 +942,7 @@ priv fn ChainState.reattach_undo(mut cs: ChainState, undo: BlockUndo) fails { Co
             UndoOp.Created { op, entry } => {
                 cs.utxo.put(op, entry.clone())
             },
+            UndoOp.CreatedFast { .. } => {},
         }
     }
     cs.tip_hash = undo.block_hash
