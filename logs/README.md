@@ -1,5 +1,19 @@
 # bloodmoney Benchmark Log Index
 
+## Architecture Overview
+
+`bloodmoney` uses a custom Blood-native **single-owner staged pipeline + generational `mmap` LSM storage engine** rather than Bitcoin Core's `cs_main` + LevelDB or libbitcoin's monolithic DB/actor framework:
+
+- **Pure consensus core via Blood static services (`needs` / `provide`)**: `wire`, `bloodline`, and `bloodtest` declare zero I/O. `Coins` and `Sigs` are resolved statically at compile time, so the exact same node code runs deterministically in tests over `SimNet` + `MemFs` with zero dynamic dispatch.
+- **Staged ownership pipeline (no global `cs_main` lock)**: each mutable state (`HeaderChain`, P2P download scheduler, `ChainState`, `ShIndex`) has a single owner. Parallelism (`par_map` / `fork`) is strictly for pure or read-only stages: 8-block parallel P2P decode + Zstd + tx prechecks, 8-block parallel cold UTXO prefetching, pipelined `libsecp256k1` script verification, and background compactions.
+- **Custom generational `mmap` LSM storage (zero LevelDB/RocksDB)**:
+  - **UTXOs (`WSEG0004`)**: byte-tracked hot RAM map + immutable `mmap_ro_fd` partitioned open-addressed hash-indexed cold segments (per-txid grouped records, Core `CompressAmount` + compressed scripts, in-RAM spent bitsets + Bloom filters, constant-RAM background streaming compaction; **12.0 GB** for `160.9M` live mainnet UTXOs).
+  - **Blocks & Electrum (`SHSEG003`)**: Core-compatible `blkNNNNN.dat` with transparent per-block pure-Blood Zstd framing (`BLOODMONEY_ARCHIVE_ZSTD`, toggleable live), paired with a 64-partition constant-RAM streaming scripthash index (`block_spans.bin` binary search, zero `tx_locs` table), or **pruned + indexed** mode with Neutrino-style on-demand P2P fetches, era-matched decoy blocks, and a sparse Zstd disk cache.
+- **In-process services on one `epoll` loop**: mempool (`newblood`), native `bip-stratum-local` mining (`stone`), and Electrum 1.4 JSON-RPC (`veins`) read `ChainState` directly in-process with zero RPC polling or external indexer daemon.
+- **Opinionated IBD auto-tuning with steady-state tip down-tuning**: auto-sizes RAM to `25%` of Linux `MemAvailable` (`128..4096` MiB) with dynamic pressure throttling, auto-scales IBD peers (`8 -> 16`) from `raw_reorder` fill with 1-block unproven-peer probing and 60s slow-peer rotation, then re-tunes down to lean steady-state limits (`8` peers, `32` MiB `utxo.hot`, `25k` `shindex.hot`) upon reaching tip.
+
+## Mainnet Benchmark Runs
+
 All runs on `akhenaten` (Linux x86_64, 8 vCPUs, 15 GiB RAM, Clang 18.1.8, `--opt 3`, mainnet peer `95.168.173.100:8333` + IPv4 DNS seeds, `verify_scripts=true` with `libsecp256k1`). Runs 01-17 used `blood 0.0.23`; Run 18+ uses `blood 0.0.25`.
 
 | Run | Log file | Heights | Txs | Avg blk/s | Avg tx/s | VmRSS / VmHWM | Active UTXO disk | Notes |
@@ -49,12 +63,9 @@ Measured from live mainnet segment headers at ~186M live UTXOs:
 ```sh
 cd ~/workspace-mut/bloodmoney
 BLOODMONEY_CHAIN=mainnet \
-BLOODMONEY_PEER=95.168.173.100:8333 \
 BLOODMONEY_DNS_SEEDS=1 \
-BLOODMONEY_MAX_PEERS=8 \
-BLOODMONEY_MEM_MB=512 \
 BLOODMONEY_DATADIR=/tmp/bloodmoney-bench \
-BLOODMONEY_PROGRESS_EVERY=100 \
+BLOODMONEY_PROGRESS_EVERY=500 \
 BLOODMONEY_ASSUMEVALID=0 \
 nice -n 10 ionice -c 2 -n 7 ./target/bloodmoney 2>&1 | tee logs/bench-next.log
 ```
