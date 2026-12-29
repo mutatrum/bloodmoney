@@ -4,7 +4,7 @@ A Bitcoin full node focused on Initial Block Download (IBD), written in [Blood](
 
 ## Status
 
-Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`62/62` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
+Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`63/63` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
 
 ## Workspace layout
 
@@ -42,7 +42,6 @@ blood build node --opt 3 --symbols -o target/bloodmoney
 BLOODMONEY_CHAIN=mainnet \
 BLOODMONEY_DNS_SEEDS=1 \
 BLOODMONEY_MAX_PEERS=8 \
-BLOODMONEY_MEM_MB=512 \
 BLOODMONEY_DATADIR=/tmp/bloodmoney-data \
 BLOODMONEY_PROGRESS_EVERY=100 \
 BLOODMONEY_FOLLOW=1 \
@@ -60,7 +59,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_MEM_MB` | auto (25% `MemAvailable`, 128-4096 MiB) | Unified RAM budget (80% `utxo.hot` / 20% `raw_reorder`, or 60%/20%/20% with Electrum `shindex.hot`) |
 | `BLOODMONEY_MEMPOOL_MB` | `min(300, BLOODMONEY_MEM_MB)` | Max RAM budget (MiB) for the in-RAM mempool in live follow mode |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
-| `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/`) |
+| `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/` and `shindex/`) |
 | `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist 128 MiB `blocks/blkNNNNN.dat` (Zstd-compressed by default) + `block_index.bin` and serve `getdata` |
 | `BLOODMONEY_ARCHIVE_ZSTD` | `1` (when archive enabled) | Set `0` to write uncompressed Bitcoin Core-format `blkNNNNN.dat` instead of per-block `std.compress.zstd` |
 | `BLOODMONEY_FOLLOW` | `0` | Set `1` to stay connected after IBD, following live tip blocks and handling automatic reorgs |
