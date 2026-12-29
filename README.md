@@ -70,7 +70,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_STRATUM_PAYOUT` | unset | Hex-encoded coinbase payout `scriptPubKey` for Stratum Local templates |
 | `BLOODMONEY_ELECTRUM_TCP` | unset | Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. `0.0.0.0:50001`) in follow mode; auto-enables `BLOODMONEY_ARCHIVE=1` and `$datadir/shindex` |
 | `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` | `5000` | Max confirmed txs per scripthash query (`0` = unlimited), protecting HDD reads and live latency on high-reuse addresses |
-| `BLOODMONEY_ASSUMEVALID` | `0` | Set `1` to skip script verification (`verify_scripts=false`) |
+| `BLOODMONEY_ASSUMEVALID` | `0` | `0` = verify all scripts (default); `64-char block hash` = skip scripts up to that active-chain ancestor (Core style); `height` = skip scripts `<= height`; `1` = skip IBD scripts (live tip blocks always verify) |
 | `BLOODMONEY_HEADERS_ONLY` | `0` | Set `1` to sync headers only |
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |
 | `BLOODMONEY_HOT_LIMIT` | unset | Optional entry-count override for `utxo.hot` (disables byte-budget mode) |

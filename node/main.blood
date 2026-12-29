@@ -288,9 +288,36 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             cs.utxo.hot_bytes_limit = hot_bytes_limit
 
-            let verify_scripts = match std.sys.Env.var("BLOODMONEY_ASSUMEVALID") {
-                .Some(v) => v == "0" || v == "false",
-                .None => true,
+            let verify_scripts = true
+            let assumevalid_hash = ""
+            let assumevalid_height = 0u32
+            if std.sys.Env.var("BLOODMONEY_ASSUMEVALID") is .Some(av_raw) {
+                if av_raw == "0" || av_raw == "false" || av_raw == "" {
+                    verify_scripts = true
+                } else if av_raw == "1" || av_raw == "true" {
+                    verify_scripts = false
+                } else if av_raw.len == 64u64 {
+                    match try btc.wire.hash_from_display_hex(av_raw) {
+                        .Ok(_) => assumevalid_hash = av_raw.clone(),
+                        .Err(_) => {
+                            std.sys.Stdio.write_out("Invalid BLOODMONEY_ASSUMEVALID hash: $av_raw\n")?
+                            return 1u8
+                        },
+                    }
+                } else {
+                    let parsed_h: Option<u64> = try {
+                        .Some(std.num.parse_u64(av_raw)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match parsed_h {
+                        .Some(h) => assumevalid_height = h.to_u32(),
+                        .None => {
+                            std.sys.Stdio.write_out("Invalid BLOODMONEY_ASSUMEVALID value: $av_raw (expected 0, 1, height, or 64-char block hash)\n")?
+                            return 1u8
+                        },
+                    }
+                }
             }
             let max_blocks = match std.sys.Env.var("BLOODMONEY_MAX_BLOCKS") {
                 .Some(s) => std.num.parse_u64(s) ?? 0u64,
@@ -335,6 +362,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 max_blocks,
                 halving_interval: halving,
                 verify_scripts,
+                assumevalid_hash,
+                assumevalid_height,
                 progress_every,
                 now_unix,
                 headers_path: headers_path.clone(),
@@ -659,7 +688,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             let live_now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                             let live_cfg = btc.veins.LiveConfig {
                                 halving_interval: halving,
-                                verify_scripts,
+                                verify_scripts: true,
                                 now_unix: live_now_unix,
                                 headers_path: headers_path.clone(),
                                 peers_path: peers_path.clone(),

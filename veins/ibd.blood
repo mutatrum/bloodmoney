@@ -11,6 +11,8 @@ pub struct IbdConfig {
     pub max_blocks: u64,
     pub halving_interval: u32,
     pub verify_scripts: bool,
+    pub assumevalid_hash: str = "",
+    pub assumevalid_height: u32 = 0u32,
     pub progress_every: u64,
     pub now_unix: u32,
     pub headers_path: str,
@@ -80,6 +82,36 @@ pub fn block_flags_for_height(chain_id: btc.bloodline.ChainId, height: u32) -> b
         },
         _ => btc.bloodtest.BlockFlags { script, bip34: height >= 1u32, bip30: false },
     }
+}
+
+/// Resolves the effective assumevalid cutoff height against `active_path`:
+/// - `assumevalid_hash`: skips scripts for `height <= H` ONLY if the hash is on `active_path` at `H`.
+/// - `assumevalid_height`: skips scripts for `height <= assumevalid_height`.
+/// - `verify_scripts == false`: skips scripts for all IBD blocks.
+/// Returns `0` when all blocks must verify scripts.
+pub fn resolve_assumevalid_height(
+    active_path: [[u8; 32]],
+    cfg: IbdConfig,
+) -> u32 {
+    if cfg.assumevalid_hash.len == 64u64 {
+        if (try btc.wire.hash_from_display_hex(cfg.assumevalid_hash)) is .Ok(av_hash) {
+            let i = active_path.len
+            while i > 0u64 {
+                i = i - 1u64
+                if active_path[i] == av_hash {
+                    return i.to_u32()
+                }
+            }
+        }
+        return 0u32
+    }
+    if cfg.assumevalid_height > 0u32 {
+        return cfg.assumevalid_height
+    }
+    if !cfg.verify_scripts {
+        return 0xffff_ffffu32
+    }
+    0u32
 }
 
 priv fn log_ibd_progress(
@@ -235,6 +267,7 @@ pub fn ibd_sync_on_fd(
 
     let target_connect = next_height
     let requested_height = next_height
+    let av_height = resolve_assumevalid_height(active_path.view_of(), cfg)
 
     while target_connect < target_end {
         // Keep the pipeline full: whenever in-flight drops to <= win/2, request up to `win` ahead.
@@ -264,7 +297,7 @@ pub fn ibd_sync_on_fd(
                 h_u32,
                 cfg.halving_interval,
                 block_flags_for_height(chain_id, h_u32),
-                cfg.verify_scripts,
+                h_u32 > av_height,
             )?
             if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                 let raw_b = std.bytes.Bytes.new()
@@ -301,7 +334,7 @@ pub fn ibd_sync_on_fd(
                         h_u32,
                         cfg.halving_interval,
                         block_flags_for_height(chain_id, h_u32),
-                        cfg.verify_scripts,
+                        h_u32 > av_height,
                     )?
                     if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                         let raw_b = std.bytes.Bytes.new()
@@ -394,6 +427,8 @@ pub fn ibd_sync_from_addr(
             max_blocks: rem_blocks,
             halving_interval: cfg.halving_interval,
             verify_scripts: cfg.verify_scripts,
+            assumevalid_hash: cfg.assumevalid_hash.clone(),
+            assumevalid_height: cfg.assumevalid_height,
             progress_every: cfg.progress_every,
             now_unix: cfg.now_unix,
             headers_path: cfg.headers_path.clone(),

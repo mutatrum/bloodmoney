@@ -746,6 +746,15 @@ priv fn ibd_sync_multi_core(
     }
 
     let target_connect = next_height
+    let av_height = resolve_assumevalid_height(active_path.view_of(), cfg)
+    if av_height > 0u32 && av_height < 0xffff_ffffu32 {
+        let _ = try {
+            std.sys.Stdio.write_out("[ibd] assumevalid active up to height=$av_height (full script verification resumes at height=${av_height + 1u32})\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
     let next_assign = next_height
     let blocks_connected = 0u64
     let total_txs = 0u64
@@ -1056,7 +1065,7 @@ priv fn ibd_sync_multi_core(
                     h_u32,
                     cfg.halving_interval,
                     block_flags_for_height(chain_id, h_u32),
-                    cfg.verify_scripts,
+                    h_u32 > av_height,
                     mut batch_jobs,
                 )?
                 if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
@@ -1078,7 +1087,7 @@ priv fn ibd_sync_multi_core(
             // Batch N-1 script verification across all worker threads).
             await_pending_scripts(mut pending_scripts)?
 
-            if cfg.verify_scripts && !batch_jobs.is_empty() {
+            if !batch_jobs.is_empty() {
                 let _ = script_work_ch.send(ScriptBatchPayload {
                     blocks: move prechecked_blocks,
                     jobs: move batch_jobs,
@@ -1485,6 +1494,8 @@ pub fn ibd_sync_multi_addrs(
             max_blocks: rem_blocks,
             halving_interval: cfg.halving_interval,
             verify_scripts: cfg.verify_scripts,
+            assumevalid_hash: cfg.assumevalid_hash.clone(),
+            assumevalid_height: cfg.assumevalid_height,
             progress_every: cfg.progress_every,
             now_unix: cfg.now_unix,
             headers_path: cfg.headers_path.clone(),
