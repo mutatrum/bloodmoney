@@ -61,7 +61,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
 | `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/` and `shindex/`) |
 | `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist 128 MiB `blocks/blkNNNNN.dat` (Zstd-compressed by default) + `block_index.bin` and serve `getdata` |
-| `BLOODMONEY_ARCHIVE_ZSTD` | `1` (when archive enabled) | Set `0` to write uncompressed Bitcoin Core-format `blkNNNNN.dat` instead of per-block `std.compress.zstd` |
+| `BLOODMONEY_ARCHIVE_ZSTD` | `1` (when archive enabled) | Set `0` to write uncompressed Bitcoin Core-format `blkNNNNN.dat` instead of per-block `std.compress.zstd` (safe to toggle `0`/`1` at any time without re-syncing; raw and Zstd blocks coexist transparently) |
 | `BLOODMONEY_FOLLOW` | `0` | Set `1` to stay connected after IBD, following live tip blocks and handling automatic reorgs |
 | `BLOODMONEY_COMPACT` | `0` | Set `1` to run offline full compaction into a single `WSEG0004` base segment and exit |
 | `BLOODMONEY_STRATUM_TCP` | unset | Bind Stratum Local Direct Framed TCP listener (e.g. `127.0.0.1:3332`) in follow mode |
