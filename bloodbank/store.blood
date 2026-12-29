@@ -1074,6 +1074,61 @@ priv fn hot_delta_approx_bytes(d: HotDelta) -> u64 {
     }
 }
 
+priv const HOT_SHARDS: u64 = 64u64
+priv const HOT_SHARD_MASK: u64 = 63u64
+
+/// 64-way sharded hot UTXO map (partitioned by `txid.w0 & 63`).
+/// Keeps each hash table ~64x smaller for L3 cache locality and fast incremental rehashes,
+/// while ensuring all outputs of the same `txid` land in the same shard.
+pub struct ShardedHotMap {
+    pub shards: Vec<Map<OutPointKey, HotDelta>>,
+    pub total_len: u64,
+}
+
+pub fn ShardedHotMap.new() -> ShardedHotMap {
+    let shards = Vec.with_capacity<Map<OutPointKey, HotDelta>>(HOT_SHARDS)
+    for _ in 0u64..HOT_SHARDS {
+        shards.push(Map.new<OutPointKey, HotDelta>())
+    }
+    ShardedHotMap { shards, total_len: 0u64 }
+}
+
+pub fn ShardedHotMap.with_capacity(total_cap: u64) -> ShardedHotMap {
+    let per_shard = if total_cap > 0u64 { (total_cap + HOT_SHARD_MASK) / HOT_SHARDS } else { 0u64 }
+    let shards = Vec.with_capacity<Map<OutPointKey, HotDelta>>(HOT_SHARDS)
+    for _ in 0u64..HOT_SHARDS {
+        shards.push(Map.with_capacity<OutPointKey, HotDelta>(per_shard))
+    }
+    ShardedHotMap { shards, total_len: 0u64 }
+}
+
+pub fn ShardedHotMap.len(m: ShardedHotMap) -> u64 {
+    m.total_len
+}
+
+pub fn ShardedHotMap.get_view(m: ShardedHotMap, key: OutPointKey) -> Option<view HotDelta> from { m } {
+    let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
+    m.shards[si].get_view(key)
+}
+
+pub fn ShardedHotMap.insert(mut m: ShardedHotMap, key: OutPointKey, move val: HotDelta) {
+    let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
+    let before = m.shards[si].len()
+    let _ = m.shards[si].insert(key, move val)
+    if m.shards[si].len() > before {
+        m.total_len = m.total_len + 1u64
+    }
+}
+
+pub fn ShardedHotMap.remove(mut m: ShardedHotMap, key: OutPointKey) -> Option<HotDelta> {
+    let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
+    let r = m.shards[si].remove(key)
+    if r is .Some(_) {
+        m.total_len = m.total_len - 1u64
+    }
+    r
+}
+
 /// Pruned two-tier generational UTXO store (linear because it owns `std.ReadMap` handles).
 pub linear struct GenUtxoStore {
     pub dir: str,
@@ -1083,7 +1138,7 @@ pub linear struct GenUtxoStore {
     pub hot_limit: u64,
     pub hot_bytes: u64,
     pub hot_bytes_limit: u64,
-    pub hot: Map<OutPointKey, HotDelta>,
+    pub hot: ShardedHotMap,
     pub segments: Vec<ColdSegment>,
     pub compacting_ids: Vec<u64>,
     pub compaction_delta_log: Vec<(OutPointKey, bool)>,
@@ -1172,7 +1227,7 @@ pub fn GenUtxoStore.open(
                 hot_limit,
                 hot_bytes: 0u64,
                 hot_bytes_limit: 0u64,
-                hot: Map.new<OutPointKey, HotDelta>(),
+                hot: ShardedHotMap.new(),
                 segments: Vec.new_linear<ColdSegment>(),
                 compacting_ids: Vec.new<u64>(),
                 compaction_delta_log: Vec.new<(OutPointKey, bool)>(),
@@ -1227,7 +1282,7 @@ pub fn GenUtxoStore.open(
         hot_limit,
         hot_bytes: 0u64,
         hot_bytes_limit: 0u64,
-        hot: Map.new<OutPointKey, HotDelta>(),
+        hot: ShardedHotMap.new(),
         segments,
         compacting_ids: Vec.new<u64>(),
         compaction_delta_log: Vec.new<(OutPointKey, bool)>(),
@@ -1987,9 +2042,10 @@ pub fn GenUtxoStore.flush_defer_compact(
     let new_puts = Vec.new<KeyedEntry>()
     let prev_hot_len = store.hot.len()
     let next_hot_cap = if prev_hot_len > 1024u64 { (prev_hot_len * 5u64) / 4u64 } else { 0u64 }
-    let old_hot = std.mem.replace(mut store.hot, Map.with_capacity<OutPointKey, HotDelta>(next_hot_cap))
+    let old_hot = std.mem.replace(mut store.hot, ShardedHotMap.with_capacity(next_hot_cap))
     store.hot_bytes = 0u64
-    for (key, delta) in move old_hot.into_entries() {
+    for shard in move old_hot.shards {
+    for (key, delta) in move shard.into_entries() {
         match move delta {
             HotDelta.Spent { seg_id, slot } => {
                 // Fast O(1) path: flip bit directly in the known segment/slot (zero binary searches).
@@ -2057,6 +2113,7 @@ pub fn GenUtxoStore.flush_defer_compact(
                 }
             },
         }
+    }
     }
 
     for i in 0u64..store.segments.len() {
