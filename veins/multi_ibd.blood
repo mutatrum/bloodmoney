@@ -554,6 +554,18 @@ priv fn ibd_sync_multi_core(
         }
         if !hdr_ok {
             peers[hdr_peer_idx].alive = false
+            let next_hp: Option<u64> = .None
+            let next_h_best = -1i32
+            for pi in 0u64..peers.len() {
+                if peers[pi].alive && peers[pi].start_height > next_h_best {
+                    next_h_best = peers[pi].start_height
+                    next_hp = .Some(pi)
+                }
+            }
+            if next_hp is .Some(npi) {
+                hdr_peer_idx = npi
+                continue
+            }
             break
         }
         let batch_len = 0u64
@@ -616,7 +628,21 @@ priv fn ibd_sync_multi_core(
                 },
             }
         }
-        if !peers[hdr_peer_idx].alive { break }
+        if !peers[hdr_peer_idx].alive {
+            let next_hp: Option<u64> = .None
+            let next_h_best = -1i32
+            for pi in 0u64..peers.len() {
+                if peers[pi].alive && peers[pi].start_height > next_h_best {
+                    next_h_best = peers[pi].start_height
+                    next_hp = .Some(pi)
+                }
+            }
+            if next_hp is .Some(npi) {
+                hdr_peer_idx = npi
+                continue
+            }
+            break
+        }
         rounds = rounds + 1u64
         if headers_synced > 0u64 && cfg.headers_path != "" && (rounds % 50u64) == 0u64 {
             header_chain.save_to_file(cfg.headers_path)?
