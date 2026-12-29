@@ -682,7 +682,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             let live_shindex_hot = if shindex_hot_limit > 25_000u64 { 25_000u64 } else { shindex_hot_limit }
                             let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum {
                                 try {
-                                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, live_shindex_hot)?)
+                                    let si = btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, live_shindex_hot)?
+                                    if si.has_blocks && si.tip_height > cs.tip_height {
+                                        si.disconnect_from_height(cs.tip_height + 1u32)?
+                                    }
+                                    .Some(move si)
                                 } catch {
                                     _ => {
                                         std.sys.Stdio.write_out("Failed to open ShIndex in $shindex_dir\n")?

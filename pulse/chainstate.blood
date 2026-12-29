@@ -3,6 +3,8 @@
 namespace btc.pulse;
 
 pub const DEFAULT_MAX_UNDO_DEPTH: u64 = 288u64
+priv const UNDO_MAGIC: [u8; 8] = [0x55u8, 0x4eu8, 0x44u8, 0x4fu8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "UNDO0001"
+priv const MAX_PERSISTED_UNDO: u64 = 32u64
 
 @derive(Copy, std.Eq, std.Show)
 pub enum ConnectError {
@@ -63,6 +65,145 @@ pub linear struct ChainState {
     pub events: Vec<ChainEvent>,
 }
 
+priv fn write_utxo_entry_undo(mut out: std.bytes.Bytes, e: btc.bloodbank.UtxoEntry) {
+    btc.wire.write_i64_le(mut out, e.value)
+    out.push_u32_le(e.height)
+    out.push_byte(if e.is_coinbase { 1u8 } else { 0u8 })
+    e.script_pubkey.write_var_bytes(mut out)
+}
+
+priv fn read_utxo_entry_undo(buf: [u8], mut cur: btc.wire.Cursor) -> btc.bloodbank.UtxoEntry fails { btc.wire.WireError } {
+    let value = btc.wire.read_i64_le(buf, mut cur)?
+    let height = btc.wire.read_u32_le(buf, mut cur)?
+    let cb = btc.wire.read_u8(buf, mut cur)? != 0u8
+    let spk = btc.wire.read_var_script(buf, mut cur, btc.wire.MAX_BLOCK_SERIALIZED_SIZE)?
+    btc.bloodbank.UtxoEntry { value, height, is_coinbase: cb, script_pubkey: move spk }
+}
+
+/// Atomically persists the most recent `MAX_PERSISTED_UNDO` (32) `BlockUndo` records to
+/// `$dir/undo.bin` so restarts across a stale block or live reorg can unwind cleanly.
+priv fn save_undo_log(dir: str, undo_log: [BlockUndo]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/undo.bin"
+    if undo_log.len == 0u64 {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+    let start = if undo_log.len > MAX_PERSISTED_UNDO { undo_log.len - MAX_PERSISTED_UNDO } else { 0u64 }
+    let count = undo_log.len - start
+    let out = std.bytes.Bytes.new()
+    let mag: [u8] = UNDO_MAGIC
+    out.push_bytes(mag)
+    out.push_u32_le(count.to_u32())
+    for i in start..undo_log.len {
+        let bu = undo_log[i]
+        btc.wire.write_hash32(mut out, bu.block_hash)
+        btc.wire.write_hash32(mut out, bu.prev_hash)
+        out.push_u32_le(bu.height)
+        out.push_u32_le(bu.block_time)
+        out.push_u32_le(bu.ops.len().to_u32())
+        for op_ev in bu.ops {
+            match op_ev {
+                UndoOp.Created { op, entry } => {
+                    out.push_byte(0u8)
+                    btc.wire.write_hash32(mut out, op.txid)
+                    out.push_u32_le(op.vout)
+                    write_utxo_entry_undo(mut out, entry)
+                },
+                UndoOp.CreatedFast { op } => {
+                    out.push_byte(1u8)
+                    btc.wire.write_hash32(mut out, op.txid)
+                    out.push_u32_le(op.vout)
+                },
+                UndoOp.Spent { op, entry, prior } => {
+                    out.push_byte(2u8)
+                    btc.wire.write_hash32(mut out, op.txid)
+                    out.push_u32_le(op.vout)
+                    let ptag = match prior {
+                        PriorCoinSource.FromPut => 0u8,
+                        PriorCoinSource.FromRestore => 1u8,
+                        PriorCoinSource.FromCold => 2u8,
+                    }
+                    out.push_byte(ptag)
+                    write_utxo_entry_undo(mut out, entry)
+                },
+            }
+        }
+    }
+    let tmp = "$dir/undo.bin.tmp"
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+    let wres = try std.sys.Fs.write_all(fd, out.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match wres {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Loads persisted `BlockUndo` records from `$dir/undo.bin` if present and valid; returns empty
+/// on missing/corrupt files so existing datadirs upgrade seamlessly.
+priv fn load_undo_log(dir: str) -> Vec<BlockUndo> needs { std.sys.Fs } {
+    let path = "$dir/undo.bin"
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = move raw_opt else { return Vec.new<BlockUndo>() }
+    let buf = raw.view_of()
+    if buf.len < 12u64 { return Vec.new<BlockUndo>() }
+    for k in 0u64..8u64 {
+        if buf[k] != UNDO_MAGIC[k] { return Vec.new<BlockUndo>() }
+    }
+    let parsed: Option<Vec<BlockUndo>> = try {
+        let cur = btc.wire.Cursor { offset: 8u64 }
+        let count = btc.wire.read_u32_le(buf, mut cur)?.to_u64()
+        if count > 512u64 { fail btc.wire.WireError.LimitExceeded }
+        let out = Vec.with_capacity<BlockUndo>(count)
+        for _ in 0u64..count {
+            let block_hash = btc.wire.read_hash32(buf, mut cur)?
+            let prev_hash = btc.wire.read_hash32(buf, mut cur)?
+            let height = btc.wire.read_u32_le(buf, mut cur)?
+            let block_time = btc.wire.read_u32_le(buf, mut cur)?
+            let n_ops = btc.wire.read_u32_le(buf, mut cur)?.to_u64()
+            let ops = Vec.with_capacity<UndoOp>(n_ops)
+            for _ in 0u64..n_ops {
+                let tag = btc.wire.read_u8(buf, mut cur)?
+                let txid = btc.wire.read_hash32(buf, mut cur)?
+                let vout = btc.wire.read_u32_le(buf, mut cur)?
+                let op = btc.wire.OutPoint { txid, vout }
+                if tag == 0u8 {
+                    let entry = read_utxo_entry_undo(buf, mut cur)?
+                    ops.push(UndoOp.Created { op, entry: move entry })
+                } else if tag == 1u8 {
+                    ops.push(UndoOp.CreatedFast { op })
+                } else if tag == 2u8 {
+                    let ptag = btc.wire.read_u8(buf, mut cur)?
+                    let prior = if ptag == 0u8 {
+                        PriorCoinSource.FromPut
+                    } else if ptag == 1u8 {
+                        PriorCoinSource.FromRestore
+                    } else {
+                        PriorCoinSource.FromCold
+                    }
+                    let entry = read_utxo_entry_undo(buf, mut cur)?
+                    ops.push(UndoOp.Spent { op, entry: move entry, prior })
+                } else {
+                    fail btc.wire.WireError.LimitExceeded
+                }
+            }
+            out.push(BlockUndo { block_hash, prev_hash, height, block_time, ops })
+        }
+        .Some(move out)
+    } catch {
+        _ => .None,
+    }
+    match move parsed {
+        .Some(v) => v,
+        .None => Vec.new<BlockUndo>(),
+    }
+}
+
 pub fn ChainState.open(
     dir: str,
     hot_limit: u64,
@@ -72,6 +213,7 @@ pub fn ChainState.open(
     let tip_hash = utxo.tip_hash
     let tip_height = utxo.tip_height
     let has_genesis = tip_hash != [0u8; 32]
+    let undo_log = if has_genesis && max_undo > 0u64 { load_undo_log(dir) } else { Vec.new<BlockUndo>() }
     ChainState {
         utxo,
         tip_hash,
@@ -79,7 +221,7 @@ pub fn ChainState.open(
         has_genesis,
         max_undo,
         block_times: Vec.new<u32>(),
-        undo_log: Vec.new<BlockUndo>(),
+        undo_log,
         events: Vec.new<ChainEvent>(),
     }
 }
@@ -98,6 +240,24 @@ pub fn ChainState.close(move cs: ChainState) {
 
 pub fn ChainState.flush(mut cs: ChainState) needs { std.sys.Fs } fails { std.sys.IoError, btc.bloodbank.StoreError } {
     cs.utxo.flush(cs.tip_hash, cs.tip_height)?
+    save_undo_log(cs.utxo.dir, cs.undo_log.view_of())?
+}
+
+/// Disconnects orphaned tip blocks using persisted `undo_log` until `cs.tip_hash` matches
+/// `active_path[cs.tip_height]` (enabling automatic startup recovery after a restart across
+/// a stale mined block or live reorg). Returns the number of disconnected blocks.
+pub fn ChainState.rewind_to_active_path(
+    mut cs: ChainState,
+    active_path: [[u8; 32]],
+) -> u64 fails { ConnectError } {
+    let rewound = 0u64
+    while cs.has_genesis
+        && (cs.tip_height.to_u64() >= active_path.len || active_path[cs.tip_height.to_u64()] != cs.tip_hash)
+    {
+        cs.disconnect_tip()?
+        rewound = rewound + 1u64
+    }
+    rewound
 }
 
 pub fn ChainState.flush_defer_compact(

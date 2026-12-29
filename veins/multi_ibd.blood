@@ -732,7 +732,14 @@ priv fn ibd_sync_multi_core(
     } else if chainstate.tip_height.to_u64() >= active_path.len()
         || active_path[chainstate.tip_height.to_u64()] != chainstate.tip_hash
     {
-        fail btc.pulse.ConnectError.BadPrevBlock
+        let rewound = chainstate.rewind_to_active_path(active_path.view_of())?
+        chainstate.flush()?
+        let _ = try {
+            std.sys.Stdio.write_out("[ibd] rewound $rewound orphaned block(s) to common ancestor height=${chainstate.tip_height}\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
     }
     if chainstate.block_times.len() <= chainstate.tip_height.to_u64() {
         let seeded = Vec.with_capacity<u32>(chainstate.tip_height.to_u64() + 1u64)

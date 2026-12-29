@@ -341,3 +341,53 @@ test "ChainState.reorg_to_branch disconnects old fork and connects competing hea
         assert cs.utxo.get(btc.wire.OutPoint { txid: b5_cb_txid, vout: 0u32 })? is .Some(_)
     }
 }
+
+test "ChainState persists undo.bin across restart and rewinds orphaned tip to active_path" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let flags = btc.bloodtest.BlockFlags.consensus_all()
+        let gen_txs = Vec.new<btc.wire.Tx>()
+        gen_txs.push(make_coinbase_tx(0u32, 5_000_000_000i64, 0x51u8))
+        let gen = build_block([0u8; 32], 1_700_000_000u32, move gen_txs)
+        let gen_hash = gen.header.block_hash()
+
+        let cb1 = make_coinbase_tx(1u32, 5_000_000_000i64, 0x51u8)
+        let cb1_txid = cb1.txid()
+        let b1_txs = Vec.new<btc.wire.Tx>()
+        b1_txs.push(move cb1)
+        let blk1 = build_block(gen_hash, 1_700_000_600u32, move b1_txs)
+        let b1_hash = blk1.header.block_hash()
+
+        let cb2 = make_coinbase_tx(2u32, 5_000_000_000i64, 0x51u8)
+        let cb2_txid = cb2.txid()
+        let b2_txs = Vec.new<btc.wire.Tx>()
+        b2_txs.push(move cb2)
+        let blk2 = build_block(b1_hash, 1_700_001_200u32, move b2_txs)
+
+        {
+            let cs = ChainState.open("cs_undo_persist", 100u64, 288u64)?
+            defer cs.close()
+            cs.connect_block(gen, 0u32, 210_000u32, flags, true)?
+            cs.connect_block(blk1, 1u32, 210_000u32, flags, true)?
+            cs.connect_block(blk2, 2u32, 210_000u32, flags, true)?
+            cs.flush()?
+        }
+
+        // Simulate restart where competing chain forked after height 1 (orphaning blk2).
+        let cs2 = ChainState.open("cs_undo_persist", 100u64, 288u64)?
+        defer cs2.close()
+        assert cs2.tip_height == 2u32
+        assert cs2.undo_log.len() == 3u64
+        let comp_path = Vec.new<[u8; 32]>()
+        comp_path.push(gen_hash)
+        comp_path.push(b1_hash)
+        comp_path.push([0x99u8; 32]) // competing block 2 hash
+        comp_path.push([0xaau8; 32]) // competing block 3 hash
+
+        let rewound = cs2.rewind_to_active_path(comp_path.view_of())?
+        assert rewound == 1u64
+        assert cs2.tip_height == 1u32
+        assert cs2.tip_hash == b1_hash
+        assert cs2.utxo.get(btc.wire.OutPoint { txid: cb1_txid, vout: 0u32 })? is .Some(_)
+        assert cs2.utxo.get(btc.wire.OutPoint { txid: cb2_txid, vout: 0u32 })? is .None
+    }
+}
