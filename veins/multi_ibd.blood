@@ -257,6 +257,13 @@ priv fn remove_in_flight(mut in_flight: Vec<u64>, h: u64) {
 struct RawBlockWork {
     frame: RawP2pFrame,
     check_witness: bool,
+    compress_zstd: bool,
+}
+
+struct DecodedBatchBlock {
+    prechecked: btc.pulse.PrecheckedBlock,
+    zstd_payload: Vec<u8>,
+    is_zstd: bool,
 }
 
 priv enum BatchDecodeErr {
@@ -264,7 +271,17 @@ priv enum BatchDecodeErr {
     Rule(btc.bloodtest.BlockRuleError),
 }
 
-priv fn decode_and_precheck_work(w: RawBlockWork) -> btc.pulse.PrecheckedBlock fails { BatchDecodeErr } {
+priv fn decode_and_precheck_work(w: RawBlockWork) -> DecodedBatchBlock fails { BatchDecodeErr } {
+    let raw_len = w.frame.payload.len()
+    let zstd_payload = Vec.new<u8>()
+    let is_zstd = false
+    if w.compress_zstd && raw_len >= 256u64 {
+        let c = std.compress.zstd.compress(w.frame.payload.view_of())
+        if c.len() < raw_len {
+            zstd_payload = move c
+            is_zstd = true
+        }
+    }
     let blk = match try decode_raw_block_frame(w.frame) {
         .Ok(b) => b,
         .Err(e) => fail BatchDecodeErr.P2p(e),
@@ -283,7 +300,11 @@ priv fn decode_and_precheck_work(w: RawBlockWork) -> btc.pulse.PrecheckedBlock f
         .Ok(_) => {},
         .Err(e) => fail BatchDecodeErr.Rule(e),
     }
-    btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks }
+    DecodedBatchBlock {
+        prechecked: btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks },
+        zstd_payload: move zstd_payload,
+        is_zstd,
+    }
 }
 
 /// Parses `(MemAvailable_MiB, MemTotal_MiB)` from Linux `/proc/meminfo` (pure Blood, no FFI).
@@ -1020,7 +1041,8 @@ priv fn ibd_sync_multi_core(
                 reorder_bytes = reorder_bytes.saturating_sub(flen)
                 avg_blk_bytes = (avg_blk_bytes * 15u64 + flen) / 16u64
                 let bf = block_flags_for_height(chain_id, batch_h.to_u32())
-                raw_batch.push(RawBlockWork { frame: move rf, check_witness: bf.script.witness })
+                let do_zstd = cfg.archive_zstd && (archive_opt is .Some(_))
+                raw_batch.push(RawBlockWork { frame: move rf, check_witness: bf.script.witness, compress_zstd: do_zstd })
                 batch_h = batch_h + 1u64
             } else {
                 break
@@ -1029,23 +1051,30 @@ priv fn ibd_sync_multi_core(
         if !raw_batch.is_empty() {
             let before_batch_ns = std.sys.Clock.now()
             let prechecked_blocks = Vec.with_capacity<btc.pulse.PrecheckedBlock>(raw_batch.len())
+            let batch_zstd = Vec.with_capacity<(Vec<u8>, bool)>(raw_batch.len())
             if raw_batch.len() == 1u64 {
                 let single_res = try decode_and_precheck_work(raw_batch[0u64])
                 match move single_res {
-                    .Ok(pb) => prechecked_blocks.push(move pb),
+                    .Ok(db) => {
+                        prechecked_blocks.push(move db.prechecked)
+                        batch_zstd.push((move db.zstd_payload, db.is_zstd))
+                    },
                     .Err(err) => match err {
                         BatchDecodeErr.P2p(e) => fail e,
                         BatchDecodeErr.Rule(e) => fail btc.pulse.ConnectError.BlockRule(e),
                     },
                 }
             } else {
-                let dec_res: Vec<Result<btc.pulse.PrecheckedBlock, BatchDecodeErr>> = std.tasks.par_map(
+                let dec_res: Vec<Result<DecodedBatchBlock, BatchDecodeErr>> = std.tasks.par_map(
                     raw_batch.view_of(),
                     { w: RawBlockWork => try decode_and_precheck_work(w) },
                 )
                 for dr in move dec_res {
                     match move dr {
-                        .Ok(pb) => prechecked_blocks.push(move pb),
+                        .Ok(db) => {
+                            prechecked_blocks.push(move db.prechecked)
+                            batch_zstd.push((move db.zstd_payload, db.is_zstd))
+                        },
                         .Err(err) => match err {
                             BatchDecodeErr.P2p(e) => fail e,
                             BatchDecodeErr.Rule(e) => fail btc.pulse.ConnectError.BlockRule(e),
@@ -1070,15 +1099,22 @@ priv fn ibd_sync_multi_core(
                 )?
                 if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
                     let bh = active_path[target_connect + bi]
-                    let _ = archive_and_index_block(
-                        mut archive_opt,
-                        mut shindex_opt,
-                        chainstate,
-                        prechecked_blocks[bi].block,
-                        bh,
-                        raw_batch[bi].frame.payload.view_of(),
-                        h_u32,
-                    )?
+                    if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+                        let (zpayload, use_z) = batch_zstd[bi]
+                        let ares = if use_z {
+                            try arch.put_precompressed_block(bh, zpayload.view_of(), true)
+                        } else {
+                            try arch.put_precompressed_block(bh, raw_batch[bi].frame.payload.view_of(), false)
+                        }
+                        archive_opt = .Some(move arch)
+                        if ares is .Err(e) { fail e }
+                    }
+                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                        let spent = extract_spent_scripts_from_undo(chainstate, prechecked_blocks[bi].block, bh)
+                        let sres = try si.index_block(prechecked_blocks[bi].block, h_u32, spent.view_of())
+                        shindex_opt = .Some(move si)
+                        if sres is .Err(e) { fail e }
+                    }
                 }
             }
 

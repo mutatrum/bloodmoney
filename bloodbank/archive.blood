@@ -144,28 +144,20 @@ pub fn BlockArchive.len(a: BlockArchive) -> u64 {
     a.index.len()
 }
 
-/// Appends a raw serialized block to the active `blkNNNNN.dat` file (rolling over at `max_file_size`)
-/// and persists its 48-byte index entry to `block_index.bin`. Idempotent if `block_hash` is already stored.
-pub fn BlockArchive.put_raw_block(
+/// Appends a pre-compressed (or raw) block payload directly to `blkNNNNN.dat` without
+/// re-running Zstd compression on the caller thread.
+pub fn BlockArchive.put_precompressed_block(
     mut a: BlockArchive,
     block_hash: [u8; 32],
-    raw_block: [u8],
+    payload: [u8],
+    use_zstd: bool,
 ) -> BlockLoc needs { std.sys.Fs } fails { std.sys.IoError } {
     let key = uint.U256.from_le_bytes(block_hash)
     if a.index.get_view(key) is .Some(existing) {
         return existing.to_owned()
     }
 
-    let use_zstd = false
-    let comp_buf = Vec.new<u8>()
-    if a.compress_zstd && raw_block.len >= 256u64 {
-        let c = std.compress.zstd.compress(raw_block)
-        if c.len() < raw_block.len {
-            comp_buf = move c
-            use_zstd = true
-        }
-    }
-    let payload_len = if use_zstd { comp_buf.len() } else { raw_block.len }
+    let payload_len = payload.len
     let rec_total = 8u64 + payload_len
     let next_fnum = a.cur_file_num
     let next_fsize = a.cur_file_size
@@ -183,14 +175,12 @@ pub fn BlockArchive.put_raw_block(
         if use_zstd {
             let zmag: [u8] = ZSTD_BLK_MAGIC
             framed.push_bytes(zmag)
-            framed.push_u32_le(payload_len.to_u32())
-            framed.push_bytes(comp_buf.view_of())
         } else {
             let mag: [u8] = a.magic
             framed.push_bytes(mag)
-            framed.push_u32_le(payload_len.to_u32())
-            framed.push_bytes(raw_block)
         }
+        framed.push_u32_le(payload_len.to_u32())
+        framed.push_bytes(payload)
         std.sys.Fs.write_all(fd, framed.view_of())?
     }
     a.cur_file_num = next_fnum
@@ -213,6 +203,26 @@ pub fn BlockArchive.put_raw_block(
     }
     let _ = a.index.insert(key, loc)
     loc
+}
+
+/// Appends a raw serialized block to the active `blkNNNNN.dat` file (rolling over at `max_file_size`)
+/// and persists its 48-byte index entry to `block_index.bin`. Idempotent if `block_hash` is already stored.
+pub fn BlockArchive.put_raw_block(
+    mut a: BlockArchive,
+    block_hash: [u8; 32],
+    raw_block: [u8],
+) -> BlockLoc needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = uint.U256.from_le_bytes(block_hash)
+    if a.index.get_view(key) is .Some(existing) {
+        return existing.to_owned()
+    }
+    if a.compress_zstd && raw_block.len >= 256u64 {
+        let c = std.compress.zstd.compress(raw_block)
+        if c.len() < raw_block.len {
+            return a.put_precompressed_block(block_hash, c.view_of(), true)?
+        }
+    }
+    a.put_precompressed_block(block_hash, raw_block, false)?
 }
 
 /// Reads the raw serialized block bytes for `block_hash` using O(1) `pread` (`read_at`).
