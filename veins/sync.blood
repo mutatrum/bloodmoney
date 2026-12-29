@@ -287,6 +287,19 @@ pub fn handshake_timeout(
     now_unix: i64,
     timeout_ns: u64,
 ) -> VersionPayload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, P2pError } {
+    handshake_timeout_with_relay(fd, magic, mut buf, start_height, nonce, now_unix, timeout_ns, false)?
+}
+
+pub fn handshake_timeout_with_relay(
+    fd: std.os.Fd,
+    magic: [u8; 4],
+    mut buf: PeerBuf,
+    start_height: i32,
+    nonce: u64,
+    now_unix: i64,
+    timeout_ns: u64,
+    relay: bool,
+) -> VersionPayload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, P2pError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let ours = VersionPayload {
         version: PROTOCOL_VERSION,
@@ -295,7 +308,7 @@ pub fn handshake_timeout(
         nonce,
         user_agent: "/bloodmoney:0.1.0/",
         start_height,
-        relay: false,
+        relay,
     }
     send_msg(fd, magic, P2pMessage.Version(ours))?
 
