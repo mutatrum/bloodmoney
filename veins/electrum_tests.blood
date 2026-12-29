@@ -175,7 +175,7 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
         let spend_txid = spend_tx.txid()
         let spend_raw = std.bytes.Bytes.new()
         spend_tx.encode(mut spend_raw)
-        let spend_hex = bytes_to_hex(spend_raw.view_of())
+        let spend_hex = std.enc.hex_str(spend_raw.view_of())
 
         let arch = btc.bloodbank.BlockArchive.open_with_zstd("el_blocks", magic, 0u64, true)?
         let b1_raw = std.bytes.Bytes.new()

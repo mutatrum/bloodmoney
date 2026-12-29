@@ -57,7 +57,7 @@ pub fn run_electrum_disk_job(job: ElectrumDiskJob) -> ElectrumDiskResult needs {
                         if ti < blk.txs.len() && blk.txs[ti].txid() == job.txid {
                             let raw_tx = std.bytes.Bytes.new()
                             blk.txs[ti].encode(mut raw_tx)
-                            let hex_out = bytes_to_hex(raw_tx.view_of())
+                            let hex_out = std.enc.hex_str(raw_tx.view_of())
                             return ElectrumDiskResult {
                                 client_id: job.client_id,
                                 response_line: json_ok(job.id_json, "\"$hex_out\""),
@@ -304,26 +304,10 @@ priv fn ElectrumServer.accept_pending(mut srv: ElectrumServer) needs { std.sys.N
 
 // --- JSON & Electrum Protocol Helpers ---
 
-priv fn hex_nibble(n: u8) -> u8 {
-    if n < 10u8 { 0x30u8 + n } else { 0x61u8 + (n - 10u8) }
-}
-
-priv fn bytes_to_hex(data: [u8]) -> str {
-    let out = Vec.with_capacity<u8>(data.len * 2u64)
-    for b in data {
-        out.push(hex_nibble((b >> 4u8) & 0x0fu8))
-        out.push(hex_nibble(b & 0x0fu8))
-    }
-    match try std.text.from_utf8(out) {
-        .Ok(s) => s,
-        .Err(_) => "",
-    }
-}
-
 priv fn encode_header_hex(hdr: btc.wire.Header) -> str {
     let b = std.bytes.Bytes.with_capacity(80u64)
     hdr.encode(mut b)
-    bytes_to_hex(b.view_of())
+    std.enc.hex_str(b.view_of())
 }
 
 priv fn parse_display_hash32(hex_s: str) -> Option<[u8; 32]> {
@@ -823,7 +807,7 @@ priv fn handle_electrum_line(
         if mempool.get_tx(txid) is .Some(mtx) {
             let raw = std.bytes.Bytes.new()
             mtx.encode(mut raw)
-            let hex_out = bytes_to_hex(raw.view_of())
+            let hex_out = std.enc.hex_str(raw.view_of())
             client.queue_line(json_ok(id_json, "\"$hex_out\""))
             return .None
         }
