@@ -393,6 +393,7 @@ priv fn serve_getdata(
         let is_blk = inv.kind == MSG_BLOCK || inv.kind == MSG_WITNESS_BLOCK
         let is_cmpct = inv.kind == MSG_CMPCT_BLOCK
         let is_tx = inv.kind == MSG_TX || inv.kind == MSG_WITNESS_TX
+        let is_wtx = inv.kind == MSG_WTX
         if is_blk || is_cmpct {
             let raw_opt: Option<Vec<u8>> = match archive_opt {
                 .Some(arch) => try {
@@ -420,8 +421,13 @@ priv fn serve_getdata(
             } else {
                 missing.push(inv)
             }
-        } else if is_tx {
-            if mempool.get_tx(inv.hash) is .Some(tx) {
+        } else if is_tx || is_wtx {
+            let tx_opt = if is_wtx {
+                mempool.get_tx_by_wtxid(inv.hash)
+            } else {
+                mempool.get_tx(inv.hash)
+            }
+            if tx_opt is .Some(tx) {
                 if queue_peer_msg(mut tx_buf, tx_off, magic, P2pMessage.Tx(move tx)) {
                     served_tx = served_tx + 1u64
                 }
@@ -534,13 +540,22 @@ pub fn follow_tip_on_fds_full(
     let peer_tx_bufs = Vec.new<std.bytes.Bytes>()
     let peer_tx_offs = Vec.new<u64>()
     let peer_ping_sent = Vec.new<bool>()
+    let peer_wtxid_relay = Vec.new<bool>()
+    let peer_feefilter = Vec.new<u64>()
+    let init_feefilter = if mempool.mempool_min_feerate > mempool.min_relay_feerate {
+        mempool.mempool_min_feerate
+    } else {
+        mempool.min_relay_feerate
+    }
+    let last_sent_feefilter = init_feefilter
+    let last_feefilter_ns = std.sys.Clock.now()
 
     let nonce_base = 0x6c69_7665_6274_6300u64
     let seq = 0u64
     for fd in move fds {
         let buf = PeerBuf.new()
-        let hs: Option<VersionPayload> = try {
-            let v = handshake_timeout_with_relay(
+        let hs: Option<HandshakeInfo> = try {
+            let info = handshake_timeout_live(
                 fd,
                 magic,
                 mut buf,
@@ -555,14 +570,17 @@ pub fn follow_tip_on_fds_full(
                 announce: seq < 3u64,
                 version: CMPCT_VERSION_2,
             }))?
-            if v.start_height > header_chain.tip_height().to_i32() {
+            if init_feefilter > 0u64 {
+                send_msg(fd, magic, P2pMessage.FeeFilter(init_feefilter))?
+            }
+            if info.version.start_height > header_chain.tip_height().to_i32() {
                 send_msg(fd, magic, P2pMessage.GetHeaders(GetHeadersPayload {
                     version: PROTOCOL_VERSION.to_u32(),
                     locators: header_chain.block_locator(),
                     stop_hash: [0u8; 32],
                 }))?
             }
-            .Some(v)
+            .Some(info)
         } catch {
             std.sys.IoError { .. } => .None,
             P2pError.UnexpectedEof => .None,
@@ -574,7 +592,8 @@ pub fn follow_tip_on_fds_full(
         }
         seq = seq + 1u64
         match hs {
-            .Some(ver) => {
+            .Some(info) => {
+                let ver = info.version
                 peers.push_linear(PeerSlot {
                     fd: move fd,
                     buf: move buf,
@@ -589,6 +608,8 @@ pub fn follow_tip_on_fds_full(
                 peer_tx_bufs.push(std.bytes.Bytes.new())
                 peer_tx_offs.push(0u64)
                 peer_ping_sent.push(false)
+                peer_wtxid_relay.push(info.wtxid_relay)
+                peer_feefilter.push(0u64)
             },
             .None => {
                 std.sys.Net.close_quiet(move fd)
@@ -718,6 +739,29 @@ pub fn follow_tip_on_fds_full(
                         if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
                         continue
                     }
+                }
+            }
+        }
+
+        // Periodic BIP133 feefilter broadcast when our mempool floor changes (every 60s).
+        let cur_feefilter = if mempool.mempool_min_feerate > mempool.min_relay_feerate {
+            mempool.mempool_min_feerate
+        } else {
+            mempool.min_relay_feerate
+        }
+        if cur_feefilter != last_sent_feefilter
+            && live_now_ns > last_feefilter_ns
+            && (live_now_ns - last_feefilter_ns) >= 60_000_000_000u64
+        {
+            last_sent_feefilter = cur_feefilter
+            last_feefilter_ns = live_now_ns
+            for pi in 0u64..peers.len() {
+                if !peers[pi].alive { continue }
+                if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.FeeFilter(cur_feefilter))
+                    || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
+                {
+                    peers[pi].alive = false
+                    if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
                 }
             }
         }
@@ -1283,6 +1327,10 @@ pub fn follow_tip_on_fds_full(
             }
             for btxid in bcast_txids {
                 txs_accepted = txs_accepted + 1u64
+                let (bwtxid, brate) = match mempool.relay_info(btxid) {
+                    .Some(ri) => ri,
+                    .None => (btxid, 0u64),
+                }
                 // Broadcast isolation: prefer peers not used for recent historical block fetches.
                 let has_isolated = false
                 for pi in 0u64..peers.len() {
@@ -1294,8 +1342,13 @@ pub fn follow_tip_on_fds_full(
                 for pi in 0u64..peers.len() {
                     if !peers[pi].alive { continue }
                     if has_isolated && peer_in_list(recent_fetch_peers.view_of(), pi) { continue }
+                    if peer_feefilter[pi] > 0u64 && brate < peer_feefilter[pi] { continue }
                     let ann = Vec.with_capacity<InvVector>(1u64)
-                    ann.push(InvVector { kind: MSG_WITNESS_TX, hash: btxid })
+                    if peer_wtxid_relay[pi] {
+                        ann.push(InvVector { kind: MSG_WTX, hash: bwtxid })
+                    } else {
+                        ann.push(InvVector { kind: MSG_WITNESS_TX, hash: btxid })
+                    }
                     if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.Inv(move ann))
                         || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi]) {
                         peers[pi].alive = false
@@ -1451,6 +1504,8 @@ pub fn follow_tip_on_fds_full(
                         for inv in invs {
                             if (inv.kind == MSG_BLOCK || inv.kind == MSG_WITNESS_BLOCK) && !header_chain.contains(inv.hash) {
                                 need_hdrs = true
+                            } else if inv.kind == MSG_WTX && !mempool.contains_wtxid(inv.hash) {
+                                want_txs.push(InvVector { kind: MSG_WTX, hash: inv.hash })
                             } else if (inv.kind == MSG_TX || inv.kind == MSG_WITNESS_TX) && !mempool.contains(inv.hash) {
                                 want_txs.push(InvVector { kind: MSG_WITNESS_TX, hash: inv.hash })
                             }
@@ -1490,11 +1545,21 @@ pub fn follow_tip_on_fds_full(
                         }
                         if accepted_opt is .Some(txid) {
                             txs_accepted = txs_accepted + 1u64
-                            // Relay newly admitted txid to all other alive peers via non-blocking queue.
+                            let (twtxid, trate) = match mempool.relay_info(txid) {
+                                .Some(ri) => ri,
+                                .None => (txid, 0u64),
+                            }
+                            // Relay newly admitted tx to other alive peers respecting BIP133 feefilter
+                            // and BIP339 wtxidrelay negotiation.
                             for oi in 0u64..peers.len() {
                                 if oi == pi || !peers[oi].alive { continue }
+                                if peer_feefilter[oi] > 0u64 && trate < peer_feefilter[oi] { continue }
                                 let ann = Vec.with_capacity<InvVector>(1u64)
-                                ann.push(InvVector { kind: MSG_TX, hash: txid })
+                                if peer_wtxid_relay[oi] {
+                                    ann.push(InvVector { kind: MSG_WTX, hash: twtxid })
+                                } else {
+                                    ann.push(InvVector { kind: MSG_TX, hash: txid })
+                                }
                                 if !queue_peer_msg(mut peer_tx_bufs[oi], peer_tx_offs[oi], magic, P2pMessage.Inv(move ann))
                                     || !flush_peer_tx(peers[oi].fd, mut peer_tx_bufs[oi], mut peer_tx_offs[oi])
                                 {
@@ -1503,6 +1568,9 @@ pub fn follow_tip_on_fds_full(
                                 }
                             }
                         }
+                    },
+                    P2pMessage.FeeFilter(min_rate) => {
+                        peer_feefilter[pi] = min_rate
                     },
                     P2pMessage.Headers(hdrs) => {
                         let added_any = false

@@ -47,6 +47,7 @@ pub struct MempoolEntry {
 
 pub struct Mempool {
     pub entries: Map<uint.U256, MempoolEntry>,
+    pub wtxid_index: Map<uint.U256, uint.U256>,
     pub spent_outpoints: Map<btc.bloodbank.OutPointKey, uint.U256>,
     pub total_bytes: u64,
     pub max_bytes: u64,
@@ -60,6 +61,7 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
     let min_r = if min_relay_feerate == 0u64 { DEFAULT_MIN_RELAY_FEERATE } else { min_relay_feerate }
     Mempool {
         entries: Map.new<uint.U256, MempoolEntry>(),
+        wtxid_index: Map.new<uint.U256, uint.U256>(),
         spent_outpoints: Map.new<btc.bloodbank.OutPointKey, uint.U256>(),
         total_bytes: 0u64,
         max_bytes: cap,
@@ -77,9 +79,38 @@ pub fn Mempool.contains(mp: Mempool, txid: [u8; 32]) -> bool {
     mp.entries.get_view(uint.U256.from_le_bytes(txid)) is .Some(_)
 }
 
+pub fn Mempool.contains_wtxid(mp: Mempool, wtxid: [u8; 32]) -> bool {
+    mp.wtxid_index.get_view(uint.U256.from_le_bytes(wtxid)) is .Some(_)
+}
+
 pub fn Mempool.get_tx(mp: Mempool, txid: [u8; 32]) -> Option<btc.wire.Tx> {
     match mp.entries.get_view(uint.U256.from_le_bytes(txid)) {
         .Some(e) => .Some(e.tx.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Mempool.get_tx_by_wtxid(mp: Mempool, wtxid: [u8; 32]) -> Option<btc.wire.Tx> {
+    match mp.wtxid_index.get_view(uint.U256.from_le_bytes(wtxid)) {
+        .Some(tk) => match mp.entries.get_view(tk.to_owned()) {
+            .Some(e) => .Some(e.tx.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Returns `(wtxid, feerate_sat_kvb)` for an admitted mempool `txid`, used for BIP339 + BIP133 relay.
+pub fn Mempool.relay_info(mp: Mempool, txid: [u8; 32]) -> Option<([u8; 32], u64)> {
+    match mp.entries.get_view(uint.U256.from_le_bytes(txid)) {
+        .Some(e) => {
+            let rate_kvb = if e.vsize > 0u64 && e.fee > 0i64 {
+                (e.fee.to_u64() * 1000u64) / e.vsize
+            } else {
+                0u64
+            }
+            .Some((e.wtxid, rate_kvb))
+        },
         .None => .None,
     }
 }
@@ -215,6 +246,7 @@ priv fn remove_txid_from_vec(mut v: Vec<[u8; 32]>, target: [u8; 32]) {
 priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
     let affected = Vec.new<uint.U256>()
     let .Some(e) = mp.entries.remove(key) else { return affected }
+    let _ = mp.wtxid_index.remove(uint.U256.from_le_bytes(e.wtxid))
     mp.total_bytes = mp.total_bytes.saturating_sub(e.approx_bytes)
 
     for inp in e.tx.inputs {
@@ -575,7 +607,9 @@ pub fn Mempool.accept_tx(
         descendant_vsize: vsize,
         approx_bytes: approx_b,
     }
+    let entry_wtxid = entry.wtxid
     let _ = mp.entries.insert(key, move entry)
+    let _ = mp.wtxid_index.insert(uint.U256.from_le_bytes(entry_wtxid), key)
     mp.total_bytes = mp.total_bytes + approx_b
     for inp in tx.inputs {
         let _ = mp.spent_outpoints.insert(btc.bloodbank.OutPointKey.from_outpoint(inp.prevout), key)

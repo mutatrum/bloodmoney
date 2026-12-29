@@ -198,3 +198,69 @@ test "BIP152 live tip-following reconstructs compact blocks from mempool and Blo
         assert saw_getblocktxn
     }
 }
+
+test "BIP133 feefilter and BIP339 wtxidrelay P2P wire codecs and handshake negotiation" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+
+    // 1. Wire round-trip for WtxidRelay and FeeFilter.
+    let f_wtx = encode_frame(magic, P2pMessage.WtxidRelay)
+    let b1 = PeerBuf.new()
+    b1.rx.push_bytes(f_wtx.view_of())
+    assert try_pop_msg(magic, mut b1)? == .Some(P2pMessage.WtxidRelay)
+
+    let f_ff = encode_frame(magic, P2pMessage.FeeFilter(2500u64))
+    let b2 = PeerBuf.new()
+    b2.rx.push_bytes(f_ff.view_of())
+    assert try_pop_msg(magic, mut b2)? == .Some(P2pMessage.FeeFilter(2500u64))
+
+    // 2. BIP339 handshake negotiation over SimNet.pair().
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+    } {
+        let (c_fd, s_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move c_fd)
+        defer std.sys.Net.close_quiet(move s_fd)
+
+        send_msg(s_fd, magic, P2pMessage.Version(VersionPayload {
+            version: PROTOCOL_VERSION,
+            services: 1u64,
+            timestamp: 1_700_000_000i64,
+            nonce: 0x1234u64,
+            user_agent: "/bip339-peer/",
+            start_height: 100i32,
+            relay: true,
+        }))?
+        send_msg(s_fd, magic, P2pMessage.WtxidRelay)?
+        send_msg(s_fd, magic, P2pMessage.Verack)?
+
+        let cbuf = PeerBuf.new()
+        let info = handshake_timeout_live(
+            c_fd,
+            magic,
+            mut cbuf,
+            100i32,
+            0x5678u64,
+            1_700_000_000i64,
+            5_000_000_000u64,
+            true,
+        )?
+        assert info.wtxid_relay
+
+        // Verify our client sent Version(relay=true), WtxidRelay, then Verack in order.
+        let sbuf = PeerBuf.new()
+        let m1 = recv_msg_timeout(s_fd, magic, mut sbuf, 1_000_000_000u64)?
+        let m2 = recv_msg_timeout(s_fd, magic, mut sbuf, 1_000_000_000u64)?
+        let m3 = recv_msg_timeout(s_fd, magic, mut sbuf, 1_000_000_000u64)?
+        let v_ok = match m1 {
+            P2pMessage.Version(v) => v.relay,
+            _ => false,
+        }
+        assert v_ok
+        assert m2 == P2pMessage.WtxidRelay
+        assert m3 == P2pMessage.Verack
+    }
+}

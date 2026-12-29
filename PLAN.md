@@ -94,7 +94,7 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Native Electrum TLS (`50002`, via `std.tls.Tls` once upgraded to Blood `0.0.26+`).
 - SOCKS5 / Tor proxy support (`BLOODMONEY_PROXY`) + `.onion` peer dialing via `addrv2` (BIP155).
 - Blood-native node control (`$datadir/control.sock` + `bloodmoney ctl` sharing typed `@derive(ToJson, FromJson)` `NodeRequest`/`NodeResponse`), plus optional `BLOODMONEY_HTTP_TCP` serving `/metrics` (Prometheus), `/status` (JSON), an embedded single-page live status dashboard at `GET /`, and an optional minimal `bitcoin-cli` JSON-RPC adapter.
-- Modern P2P tx-relay polish: BIP133 `feefilter` + BIP339 `wtxidrelay`.
+- **Modern P2P tx-relay polish (`veins/p2p.blood`, `veins/sync.blood`, `veins/live.blood`, `newblood/mempool.blood`) (Done):** BIP133 `feefilter` (advertises our mempool/relay floor on connect + periodic 60s updates on floor change, and honors each peer's `feefilter` before relaying `inv`) + BIP339 `wtxidrelay` (negotiated pre-`verack`, O(1) `wtxid_index` in `Mempool`, `MSG_WTX` `inv`/`getdata` relay and serving).
 - `WSEG0004` UTXO snapshot export/import (AssumeUTXO-style hash-verified fast bootstrap).
 - Per-`txid` grouped in-RAM `utxo.hot` (Gocoin-style `txid -> outputs` map, cutting `utxo.hot` entries by ~2x and eliminating `tx_to_group` grouping in `write_cold_segment`) plus in-place `connect_block` UTXO map updates without `remove` + `insert` churn (blocked on [`anomalyco/blood#9708`](https://github.com/anomalyco/blood/issues/9708)).
 

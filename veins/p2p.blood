@@ -8,6 +8,7 @@ pub const MAX_P2P_PAYLOAD_LEN: u64 = 4_000_000u64
 pub const MAX_HEADERS_PER_MSG: u64 = 2000u64
 pub const MSG_TX: u32 = 1u32
 pub const MSG_BLOCK: u32 = 2u32
+pub const MSG_WTX: u32 = 5u32
 pub const MSG_WITNESS_TX: u32 = 0x4000_0001u32
 pub const MSG_WITNESS_BLOCK: u32 = 0x4000_0002u32
 
@@ -89,6 +90,8 @@ pub enum P2pMessage {
     CmpctBlock(CompactBlock),
     GetBlockTxn(GetBlockTxnPayload),
     BlockTxn(BlockTxnPayload),
+    WtxidRelay,
+    FeeFilter(u64),
     Unknown { command: str, payload: Vec<u8> },
 }
 
@@ -116,6 +119,8 @@ priv fn command_name(msg: P2pMessage) -> str {
         P2pMessage.CmpctBlock(_) => "cmpctblock",
         P2pMessage.GetBlockTxn(_) => "getblocktxn",
         P2pMessage.BlockTxn(_) => "blocktxn",
+        P2pMessage.WtxidRelay => "wtxidrelay",
+        P2pMessage.FeeFilter(_) => "feefilter",
         P2pMessage.Unknown { command, .. } => command.clone(),
     }
 }
@@ -188,6 +193,10 @@ priv fn encode_payload(msg: P2pMessage, mut out: std.bytes.Bytes) {
         },
         P2pMessage.BlockTxn(bt) => {
             encode_blocktxn(bt, mut out)
+        },
+        P2pMessage.WtxidRelay => {},
+        P2pMessage.FeeFilter(min_rate) => {
+            out.push_u64_le(min_rate)
         },
         P2pMessage.Unknown { payload, .. } => {
             out.push_bytes(payload.view_of())
@@ -398,6 +407,16 @@ pub fn decode_payload(command: str, payload: [u8]) -> P2pMessage fails { P2pErro
     }
     if command == "blocktxn" {
         return P2pMessage.BlockTxn(decode_blocktxn(payload)?)
+    }
+    if command == "wtxidrelay" {
+        return P2pMessage.WtxidRelay
+    }
+    if command == "feefilter" {
+        let cur = btc.wire.Cursor.new()
+        return match try btc.wire.read_u64_le(payload, mut cur) {
+            .Ok(rate) => P2pMessage.FeeFilter(rate),
+            .Err(_) => fail P2pError.MalformedPayload,
+        }
     }
     P2pMessage.Unknown { command: command.clone(), payload: payload.to_vec() }
 }

@@ -290,6 +290,13 @@ pub fn handshake_timeout(
     handshake_timeout_with_relay(fd, magic, mut buf, start_height, nonce, now_unix, timeout_ns, false)?
 }
 
+/// Result of a live-mode handshake carrying the peer's `VersionPayload` and whether BIP339
+/// `wtxidrelay` was negotiated before `verack`.
+pub struct HandshakeInfo {
+    pub version: VersionPayload,
+    pub wtxid_relay: bool,
+}
+
 pub fn handshake_timeout_with_relay(
     fd: std.os.Fd,
     magic: [u8; 4],
@@ -300,6 +307,20 @@ pub fn handshake_timeout_with_relay(
     timeout_ns: u64,
     relay: bool,
 ) -> VersionPayload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, P2pError } {
+    handshake_timeout_live(fd, magic, mut buf, start_height, nonce, now_unix, timeout_ns, relay)?.version
+}
+
+/// Performs the P2P handshake with optional BIP339 `wtxidrelay` negotiation when `relay == true`.
+pub fn handshake_timeout_live(
+    fd: std.os.Fd,
+    magic: [u8; 4],
+    mut buf: PeerBuf,
+    start_height: i32,
+    nonce: u64,
+    now_unix: i64,
+    timeout_ns: u64,
+    relay: bool,
+) -> HandshakeInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, P2pError } {
     std.sys.Net.set_nonblocking(fd, true)?
     let ours = VersionPayload {
         version: PROTOCOL_VERSION,
@@ -314,6 +335,7 @@ pub fn handshake_timeout_with_relay(
 
     let deadline = std.sys.Clock.now() + timeout_ns
     let peer_version: Option<VersionPayload> = .None
+    let peer_wtxid_relay = false
     let got_verack = false
 
     while peer_version is .None || !got_verack {
@@ -324,8 +346,17 @@ pub fn handshake_timeout_with_relay(
         let msg = recv_msg_timeout(fd, magic, mut buf, deadline - now)?
         match msg {
             P2pMessage.Version(v) => {
+                // Per BIP339, send `wtxidrelay` after receiving `version` (>= 70016) and before `verack`.
+                if relay && v.version >= 70016i32 {
+                    send_msg(fd, magic, P2pMessage.WtxidRelay)?
+                }
                 send_msg(fd, magic, P2pMessage.Verack)?
                 peer_version = .Some(v)
+            },
+            P2pMessage.WtxidRelay => {
+                if !got_verack {
+                    peer_wtxid_relay = true
+                }
             },
             P2pMessage.Verack => {
                 got_verack = true
@@ -338,7 +369,10 @@ pub fn handshake_timeout_with_relay(
     }
 
     match peer_version {
-        .Some(v) => v,
+        .Some(v) => HandshakeInfo {
+            wtxid_relay: relay && peer_wtxid_relay && v.version >= 70016i32,
+            version: v,
+        },
         .None => fail P2pError.ProtocolViolation,
     }
 }
