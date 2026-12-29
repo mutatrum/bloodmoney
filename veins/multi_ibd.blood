@@ -433,8 +433,8 @@ priv fn log_multi_ibd_progress(
     for s in 0u64..chainstate.utxo.segments.len() {
         cold_live = cold_live + (chainstate.utxo.segments[s].count - chainstate.utxo.segments[s].spent_count)
     }
-    std.sys.Stdio.write_out(
-        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s, ${in_per_s} in/s, ${mb_whole}.${mb_frac} MB/s, avg ${avg_tx_s}) peers=$alive_peers hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms\n"
+    log_ts_line(
+        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s, ${in_per_s} in/s, ${mb_whole}.${mb_frac} MB/s, avg ${avg_tx_s}) peers=$alive_peers hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms"
     )?
 }
 

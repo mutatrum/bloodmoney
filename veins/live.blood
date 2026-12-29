@@ -690,7 +690,7 @@ pub fn follow_tip_on_fds_full(
     }
     loop {
         if ShutdownSignal.requested() is .Some(sig) {
-            std.sys.Stdio.write_out("[live] received $sig; flushing UTXO state, headers, and mempool.dat...\n")?
+            log_ts_line("[live] received $sig; flushing UTXO state, headers, and mempool.dat...")?
             let _ = try {
                 chainstate.flush()?
                 true
@@ -723,12 +723,7 @@ pub fn follow_tip_on_fds_full(
                 if idle_ns >= LIVE_PING_TIMEOUT_NS {
                     peers[pi].alive = false
                     if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
-                    let _ = try {
-                        std.sys.Stdio.write_out("[live] peer #$pi timed out after 180s silence; disconnecting\n")?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
+                    log_ts_quiet("[live] peer #$pi timed out after 180s silence; disconnecting")
                     continue
                 } else if !peer_ping_sent[pi] && idle_ns >= LIVE_PING_IDLE_NS {
                     peer_ping_sent[pi] = true
@@ -837,12 +832,7 @@ pub fn follow_tip_on_fds_full(
                                 touched.view_of(),
                             )
                             let bh_hex = btc.wire.hash_to_display_hex(bh)
-                            let _ = try {
-                                std.sys.Stdio.write_out("[live] tip height=$h_u32 hash=$bh_hex txs=${entry.block.txs.len()} mempool=${mempool.len()} peers=$alive_count\n")?
-                                true
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                            }
+                            log_ts_quiet("[live] tip height=$h_u32 hash=$bh_hex txs=${entry.block.txs.len()} mempool=${mempool.len()} peers=$alive_count")
                             blocks_connected = blocks_connected + 1u64
                             tip_updates = tip_updates + 1u64
                             h = h + 1u64
@@ -937,12 +927,7 @@ pub fn follow_tip_on_fds_full(
                             all_touched.view_of(),
                         )
                         let tip_hex = btc.wire.hash_to_display_hex(chainstate.tip_hash)
-                        let _ = try {
-                            std.sys.Stdio.write_out("[live] REORG fork=$fork_h -> tip=${chainstate.tip_height} hash=$tip_hex connected=${branch.len()} mempool=${mempool.len()} peers=$alive_count\n")?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false,
-                        }
+                        log_ts_quiet("[live] REORG fork=$fork_h -> tip=${chainstate.tip_height} hash=$tip_hex connected=${branch.len()} mempool=${mempool.len()} peers=$alive_count")
                         blocks_connected = blocks_connected + branch.len()
                         reorgs = reorgs + 1u64
                         tip_updates = tip_updates + 1u64
@@ -1119,12 +1104,7 @@ pub fn follow_tip_on_fds_full(
                     _ => false,
                 }
                 let bh_hex = btc.wire.hash_to_display_hex(sbh)
-                let _ = try {
-                    std.sys.Stdio.write_out("[stratum] MINED BLOCK height=${chainstate.tip_height} hash=$bh_hex txs=${sb.txs.len()} peers=${peers.len()}\n")?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
+                log_ts_quiet("[stratum] MINED BLOCK height=${chainstate.tip_height} hash=$bh_hex txs=${sb.txs.len()} peers=${peers.len()}")
                 for pi in 0u64..peers.len() {
                     if !peers[pi].alive { continue }
                     // Queue full block + Inv via non-blocking outbound buffer (safe against partial writes).
@@ -1667,12 +1647,7 @@ pub fn follow_tip_on_fds_full(
                                         let _ = requested.remove(bkey)
                                         compact_blocks_reconstructed = compact_blocks_reconstructed + 1u64
                                         let bh_hex = btc.wire.hash_to_display_hex(bh)
-                                        let _ = try {
-                                            std.sys.Stdio.write_out("[live] BIP152 compact block reconstructed (0-RTT, txs=$total_txs) hash=$bh_hex peer=#$pi\n")?
-                                            true
-                                        } catch {
-                                            std.sys.IoError { .. } => false,
-                                        }
+                                        log_ts_quiet("[live] BIP152 compact block reconstructed (0-RTT, txs=$total_txs) hash=$bh_hex peer=#$pi")
                                     }
                                 } else if partial_compact.len() < 16u64 {
                                     let miss_n = pdb.missing_indexes.len()
@@ -1683,12 +1658,7 @@ pub fn follow_tip_on_fds_full(
                                         let _ = partial_compact.insert(bkey, move pdb)
                                         let _ = requested.insert(bkey, (std.sys.Clock.now(), pi))
                                         let bh_hex = btc.wire.hash_to_display_hex(bh)
-                                        let _ = try {
-                                            std.sys.Stdio.write_out("[live] BIP152 compact block partial (missing=$miss_n/$total_txs; sent getblocktxn) hash=$bh_hex peer=#$pi\n")?
-                                            true
-                                        } catch {
-                                            std.sys.IoError { .. } => false,
-                                        }
+                                        log_ts_quiet("[live] BIP152 compact block partial (missing=$miss_n/$total_txs; sent getblocktxn) hash=$bh_hex peer=#$pi")
                                     } else {
                                         still_open = false
                                     }
@@ -1712,21 +1682,11 @@ pub fn follow_tip_on_fds_full(
                                     )
                                     let _ = requested.remove(bkey)
                                     compact_blocks_reconstructed = compact_blocks_reconstructed + 1u64
-                                    let _ = try {
-                                        std.sys.Stdio.write_out("[live] BIP152 compact block completed via blocktxn (txs=$n_txs) hash=$bh_hex peer=#$pi\n")?
-                                        true
-                                    } catch {
-                                        std.sys.IoError { .. } => false,
-                                    }
+                                    log_ts_quiet("[live] BIP152 compact block completed via blocktxn (txs=$n_txs) hash=$bh_hex peer=#$pi")
                                 },
                                 .None => {
                                     // Collision or invalid BlockTxn: fall back to full MSG_WITNESS_BLOCK download.
-                                    let _ = try {
-                                        std.sys.Stdio.write_out("[live] BIP152 compact block mismatch; falling back to full block hash=$bh_hex peer=#$pi\n")?
-                                        true
-                                    } catch {
-                                        std.sys.IoError { .. } => false,
-                                    }
+                                    log_ts_quiet("[live] BIP152 compact block mismatch; falling back to full block hash=$bh_hex peer=#$pi")
                                     let fb = Vec.with_capacity<InvVector>(1u64)
                                     fb.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: bh })
                                     if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.GetData(move fb))
