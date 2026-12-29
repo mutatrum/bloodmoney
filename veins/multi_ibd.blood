@@ -719,7 +719,11 @@ priv fn ibd_sync_multi_core(
     }
     let shindex_opt: Option<btc.bloodbank.ShIndex> = if cfg.shindex_dir != "" {
         try {
-            .Some(btc.bloodbank.ShIndex.open(cfg.shindex_dir)?)
+            let si = btc.bloodbank.ShIndex.open_with_hot_limit(cfg.shindex_dir, cfg.shindex_hot_limit)?
+            if si.has_blocks && si.tip_height > chainstate.tip_height {
+                si.disconnect_from_height(chainstate.tip_height + 1u32)?
+            }
+            .Some(move si)
         } catch {
             std.sys.IoError { .. } => .None,
             btc.bloodbank.ShIndexError.CorruptMeta => .None,
@@ -1488,6 +1492,7 @@ pub fn ibd_sync_multi_addrs(
             archive_dir: cfg.archive_dir.clone(),
             archive_zstd: cfg.archive_zstd,
             shindex_dir: cfg.shindex_dir.clone(),
+            shindex_hot_limit: cfg.shindex_hot_limit,
             max_reconnects: cfg.max_reconnects,
         }
 

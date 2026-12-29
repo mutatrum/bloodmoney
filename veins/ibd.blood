@@ -18,6 +18,7 @@ pub struct IbdConfig {
     pub archive_dir: str = "",
     pub archive_zstd: bool = false,
     pub shindex_dir: str = "",
+    pub shindex_hot_limit: u64 = 0u64,
     pub max_reconnects: u64,
 }
 
@@ -213,7 +214,11 @@ pub fn ibd_sync_on_fd(
     }
     let shindex_opt: Option<btc.bloodbank.ShIndex> = if cfg.shindex_dir != "" {
         try {
-            .Some(btc.bloodbank.ShIndex.open(cfg.shindex_dir)?)
+            let si = btc.bloodbank.ShIndex.open_with_hot_limit(cfg.shindex_dir, cfg.shindex_hot_limit)?
+            if si.has_blocks && si.tip_height > chainstate.tip_height {
+                si.disconnect_from_height(chainstate.tip_height + 1u32)?
+            }
+            .Some(move si)
         } catch {
             btc.bloodbank.ShIndexError.CorruptMeta => .None,
             btc.bloodbank.ShIndexError.CorruptTxLocs => .None,
@@ -396,6 +401,7 @@ pub fn ibd_sync_from_addr(
             archive_dir: cfg.archive_dir.clone(),
             archive_zstd: cfg.archive_zstd,
             shindex_dir: cfg.shindex_dir.clone(),
+            shindex_hot_limit: cfg.shindex_hot_limit,
             max_reconnects: cfg.max_reconnects,
         }
 

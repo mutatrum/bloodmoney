@@ -105,6 +105,25 @@ test "ShIndex persists, reloads, reads raw tx in O(1), and rewinds cleanly on re
         assert si3.find_tx_candidates(tx2_id).is_empty()
         assert si3.get_scripthash_tx_positions(sh1).len() == 1u64
         assert si3.get_scripthash_tx_count(sh1) == 1u64
+
+        // Index 10 more blocks with hot_limit=1 to trigger 64-partition streaming compaction (> 8 segs).
+        let prev_h = blk1.header.block_hash()
+        let last_txid = tx1_id
+        for h in 2u32..12u32 {
+            let b = mine_ibd_block(prev_h, h, base_t + h * 10u32)
+            prev_h = b.header.block_hash()
+            last_txid = b.txs[0u64].txid()
+            let _ = si3.index_block(b, h, empty_spent1.view_of())?
+        }
+        assert si3.cold_segs.len() <= 8u64
+        assert si3.tip_height == 11u32
+        assert si3.find_tx_candidates(tx1_id).len() == 1u64
+        assert si3.find_tx_candidates(last_txid).len() == 1u64
+        assert si3.get_scripthash_tx_count(sh1) == 11u64
+        let si4 = btc.bloodbank.ShIndex.open_with_hot_limit("sh_idx", 1u64)?
+        assert si4.cold_segs.len() <= 8u64
+        assert si4.find_tx_candidates(last_txid).len() == 1u64
+        assert si4.get_scripthash_tx_count(sh1) == 11u64
     }
 }
 

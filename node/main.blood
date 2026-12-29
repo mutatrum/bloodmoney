@@ -230,9 +230,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
 
             // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 10% of Linux MemAvailable, 128..2048 MiB):
-            //   80% -> byte-tracked `utxo.hot` (`hot_bytes_limit`)
-            //   20% -> byte-budgeted `raw_reorder` (clamped to 32..256 MiB)
-            // Explicit `BLOODMONEY_HOT_LIMIT` or `BLOODMONEY_BATCH_WINDOW` overrides remain supported.
+            //   Without Electrum: 80% `utxo.hot`, 20% `raw_reorder`
+            //   With Electrum:    60% `utxo.hot`, 20% `raw_reorder`, 20% `shindex.hot`
+            let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
+            let enable_electrum = electrum_tcp_env.len > 0u64
             let mem_mb = match std.sys.Env.var("BLOODMONEY_MEM_MB") {
                 .Some(s) => std.num.parse_u64(s) ?? auto_mem_mb(),
                 .None => auto_mem_mb(),
@@ -243,10 +244,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(s) => std.num.parse_u64(s) ?? 200_000u64,
                 .None => 200_000u64,
             }
+            let utxo_pct = if enable_electrum { 60u64 } else { 80u64 }
             let hot_bytes_limit = if hot_limit_override is .Some(_) {
                 0u64
             } else {
-                ((eff_mem_mb * 80u64) / 100u64) * 1_048_576u64
+                ((eff_mem_mb * utxo_pct) / 100u64) * 1_048_576u64
+            }
+            let shindex_mb = (eff_mem_mb * 20u64) / 100u64
+            // ~512 bytes/tx in ShIndex hot maps -> clamp to [10_000, 500_000] txs.
+            let shindex_hot_raw = (shindex_mb * 1_048_576u64) / 512u64
+            let shindex_hot_limit = if shindex_hot_raw < 10_000u64 {
+                10_000u64
+            } else if shindex_hot_raw > 500_000u64 {
+                500_000u64
+            } else {
+                shindex_hot_raw
             }
             let reorder_mb_raw = (eff_mem_mb * 20u64) / 100u64
             let reorder_mb = if reorder_mb_raw < 32u64 {
@@ -300,8 +312,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(s) => std.num.parse_u64(s) ?? 1000u64,
                 .None => 1000u64,
             }
-            let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
-            let enable_electrum = electrum_tcp_env.len > 0u64
             let enable_archive = enable_electrum || match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
@@ -332,6 +342,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 archive_dir: archive_dir.clone(),
                 archive_zstd: enable_archive_zstd,
                 shindex_dir: shindex_dir.clone(),
+                shindex_hot_limit,
                 max_reconnects,
             }
 
@@ -604,7 +615,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             }
                             let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum {
                                 try {
-                                    .Some(btc.bloodbank.ShIndex.open(shindex_dir)?)
+                                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, shindex_hot_limit)?)
                                 } catch {
                                     _ => {
                                         std.sys.Stdio.write_out("Failed to open ShIndex in $shindex_dir\n")?
