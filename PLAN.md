@@ -89,3 +89,24 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Inbound P2P listener (`BLOODMONEY_LISTEN`) + `addr`/`addrv2` peer gossip.
 - Fee estimator (confirmed block fee-rate buckets).
 - BIP324 v2 encrypted transport (opportunistic wire privacy).
+
+### Upstream Blood Tracking (`anomalyco/blood`)
+
+Open upstream issues/enhancements to periodically check and adopt once landed:
+
+| Issue | Status | Impact on `bloodmoney` |
+|---|---|---|
+| [#9753](https://github.com/anomalyco/blood/issues/9753) | Open | `[pkg/secp256k1]` BIP340 Schnorr, x-only pubkey/tweak, and shareable read-only `Context` (replaces custom C FFI in `bloodtest/secp.blood`) |
+| [#9708](https://github.com/anomalyco/blood/issues/9708) | Open | `[std/lang]` In-place `Map` mutation (`get_mut` / `entry`) and `mut` pattern bindings (eliminates `remove` + `insert` churn in `bloodbank`, `shindex`, `mempool`) |
+| [#9705](https://github.com/anomalyco/blood/issues/9705) | Open | `[compiler]` Move captures for non-`Copy` and linear values in `fork {}` (eliminates 1-slot `Channel` workarounds in `live.blood` and `multi_ibd.blood`) |
+| [#8310](https://github.com/anomalyco/blood/issues/8310) | Open | `[std]` `std.Hash` / `std.SipHash` for `[u8; N]` (removes `uint.U256` wrapper keys in `Map`s across `bloodbank`, `bloodline`, `veins`) |
+| [#1579](https://github.com/anomalyco/blood/issues/1579) | Open (P1) | `[compiler]` `@derive(Show)` / `std.Show` for `[u8; N]` and `Option<[u8; N]>` (allows typed `Option<[u8; 32]>` directly in derived config structs like `IbdConfig`) |
+| [#8313](https://github.com/anomalyco/blood/issues/8313) | Open | `[compiler]` Typed error re-propagation and whole-error binding in multi-error `catch` (simplifies multi-error handling in `node/main.blood`) |
+| [#8314](https://github.com/anomalyco/blood/issues/8314) | Open | `[compiler]` `view_escapes` ergonomics for `Option<linear T>` (replaces `std.mem.replace(mut opt, .None)` ceremony in `live.blood` / `stratum_server.blood`) |
+| [#8315](https://github.com/anomalyco/blood/issues/8315) | Open | `[lint]` Idiomatic best-effort cleanup without `silent_try_discard` / `empty_catch_swallow` |
+| [#8309](https://github.com/anomalyco/blood/issues/8309) | Open | `[compiler]` `layer` with `let` + `defer` (`layer_step`) |
+| [#8311](https://github.com/anomalyco/blood/issues/8311) | Open | `[compiler]` Linear FFI handle destructor diagnostics |
+| [#8312](https://github.com/anomalyco/blood/issues/8312) | Open | `[test]` Preserve `assert a == b` operand diffs inside test helpers |
+| [#6391](https://github.com/anomalyco/blood/issues/6391) / [#9153](https://github.com/anomalyco/blood/issues/9153) | Open | `[compiler]` `try` expression ergonomics on multi-error calls (e.g. `std.num.parse_u64`) |
+
+*(Previously filed & already landed in `blood 0.0.25`: `#9706` `ReadMap.advise`, `#9707` AVX2/ARMv8 `sha256`, `#9709` `--symbols` on `--opt 3`, `#8316` `layer_service_mismatch` diagnostics.)*
