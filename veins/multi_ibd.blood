@@ -893,6 +893,11 @@ priv fn ibd_sync_multi_core(
     let hedge_cursor = 0u64
     let topup_cursor = target_peers
     let last_topup_ns = start_ns
+    let last_rotate_ns = start_ns
+    let peer_prev_delivered = Vec.with_capacity<u64>(peers.len())
+    for _ in 0u64..peers.len() {
+        peer_prev_delivered.push(0u64)
+    }
     let topup_dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
 
     let script_work_ch = std.sync.Channel.new<ScriptBatchPayload>(1u64)
@@ -955,13 +960,60 @@ priv fn ibd_sync_multi_core(
             alive_count = alive_count + 1u64
         }
 
-        // 1b. In-place peer top-up: when alive peers drop to <= target_peers-2 (or 0),
+        // 1a. Adaptive slow-peer rotation: every 60s, if untried candidates exist and the
+        // slowest alive peer delivered < 25% of the pool average, evict it so 1b replaces it.
+        let force_topup = false
+        if candidate_addrs.len > target_peers
+            && alive_count >= 4u64
+            && now_ns > last_rotate_ns
+            && (now_ns - last_rotate_ns) >= 60_000_000_000u64
+        {
+            while peer_prev_delivered.len() < peers.len() {
+                peer_prev_delivered.push(0u64)
+            }
+            let sum_del = 0u64
+            let slow_idx: Option<u64> = .None
+            let min_del = 0xffff_ffff_ffff_ffffu64
+            for i in 0u64..peers.len() {
+                if !peers[i].alive { continue }
+                let cur_d = peers[i].blocks_delivered
+                let win_d = if cur_d >= peer_prev_delivered[i] { cur_d - peer_prev_delivered[i] } else { 0u64 }
+                peer_prev_delivered[i] = cur_d
+                sum_del = sum_del + win_d
+                if win_d < min_del {
+                    min_del = win_d
+                    slow_idx = .Some(i)
+                }
+            }
+            let avg_del = sum_del / alive_count
+            if avg_del >= 4u64 && min_del * 4u64 < avg_del {
+                if slow_idx is .Some(si) {
+                    peers[si].alive = false
+                    if use_poller { deregister_quiet(mut poller, peers[si].fd) }
+                    for h in peers[si].in_flight {
+                        requeue.push(h)
+                    }
+                    peers[si].in_flight.clear()
+                    alive_count = alive_count - 1u64
+                    force_topup = true
+                    if cfg.progress_every > 0u64 {
+                        std.sys.Stdio.write_out(
+                            "[ibd] rotating slow peer #$si ($min_del blks vs avg $avg_del in 60s)\n"
+                        )?
+                    }
+                }
+            }
+            last_rotate_ns = now_ns
+        }
+
+        // 1b. In-place peer top-up: when alive peers drop to <= target_peers-2 (or 0, or after rotation),
         // dial replacement peers and register them on the existing `poller` WITHOUT closing
         // healthy peers or discarding `raw_reorder`.
         let topup_threshold = if target_peers >= 4u64 { target_peers - 2u64 } else { 1u64 }
         let want_topup = candidate_addrs.len > 0u64
             && target_peers > 0u64
             && (alive_count == 0u64
+                || force_topup
                 || (alive_count <= topup_threshold
                     && now_ns > last_topup_ns
                     && (now_ns - last_topup_ns) >= 15_000_000_000u64))
@@ -974,6 +1026,18 @@ priv fn ibd_sync_multi_core(
             while added < need_n && tried < max_tries {
                 let idx = (topup_cursor + tried) % candidate_addrs.len
                 tried = tried + 1u64
+                let already_conn = false
+                for pi in 0u64..peers.len() {
+                    if peers[pi].alive {
+                        if peers[pi].addr is .Some(pa) {
+                            if pa == candidate_addrs[idx] {
+                                already_conn = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if already_conn { continue }
                 let conn: Option<std.os.Fd> = try {
                     let fd = std.sys.Net.connect(candidate_addrs[idx], .Some(topup_dial_timeout))?
                     .Some(move fd)
