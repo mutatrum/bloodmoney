@@ -561,6 +561,10 @@ priv fn ibd_sync_multi_core(
         )?
     }
     while need_headers && rounds < cfg.max_header_rounds {
+        if ShutdownSignal.requested() is .Some(sig) {
+            log_ts_quiet("[headers] received $sig; stopping header sync cleanly")
+            break
+        }
         let locators = header_chain.block_locator()
         let hdr_ok = try {
             send_msg(
@@ -732,6 +736,15 @@ priv fn ibd_sync_multi_core(
         std.sys.Stdio.write_out(
             "[headers] synced to height=${header_chain.tip_height()} (total=${headers_synced} headers, avg ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
         )?
+    }
+
+    if ShutdownSignal.requested() is .Some(_) {
+        return IbdStats {
+            headers_synced,
+            blocks_connected: 0u64,
+            total_txs: 0u64,
+            tip_height: chainstate.tip_height,
+        }
     }
 
     // Prepare active path & ChainState resume state.

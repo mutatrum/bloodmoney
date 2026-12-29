@@ -142,7 +142,7 @@ pub fn ibd_sync_on_fd(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -173,6 +173,10 @@ pub fn ibd_sync_on_fd(
         )?
     }
     while rounds < cfg.max_header_rounds {
+        if ShutdownSignal.requested() is .Some(sig) {
+            log_ts_quiet("[headers] received $sig; stopping header sync cleanly")
+            break
+        }
         let locators = header_chain.block_locator()
         send_msg(
             fd,
@@ -236,6 +240,15 @@ pub fn ibd_sync_on_fd(
         std.sys.Stdio.write_out(
             "[headers] synced to height=${header_chain.tip_height()} (total=${headers_synced} headers, avg ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
         )?
+    }
+
+    if ShutdownSignal.requested() is .Some(_) {
+        return IbdStats {
+            headers_synced,
+            blocks_connected: 0u64,
+            total_txs: 0u64,
+            tip_height: chainstate.tip_height,
+        }
     }
 
     // Phase 2: Height-window block download with out-of-order reorder buffer.
@@ -433,7 +446,7 @@ pub fn ibd_sync_from_addr(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
