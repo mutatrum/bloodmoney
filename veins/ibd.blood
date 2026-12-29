@@ -21,6 +21,7 @@ pub struct IbdConfig {
     pub archive_zstd: bool = false,
     pub shindex_dir: str = "",
     pub shindex_hot_limit: u64 = 0u64,
+    pub max_peers_cap: u64 = 0u64, // > target_peers enables raw_reorder-driven peer auto-scaling
     pub max_reconnects: u64,
 }
 

@@ -891,9 +891,11 @@ priv fn ibd_sync_multi_core(
     let mem_throttled = false
     let head_wait_since_ns = start_ns
     let hedge_cursor = 0u64
+    let dyn_target_peers = target_peers
     let topup_cursor = target_peers
     let last_topup_ns = start_ns
     let last_rotate_ns = start_ns
+    let last_scale_ns = start_ns
     let peer_prev_delivered = Vec.with_capacity<u64>(peers.len())
     for _ in 0u64..peers.len() {
         peer_prev_delivered.push(0u64)
@@ -965,10 +967,36 @@ priv fn ibd_sync_multi_core(
             alive_count = alive_count + 1u64
         }
 
+        // 1a-pre. Opinionated IBD peer auto-scaling: when `cfg.max_peers_cap > dyn_target_peers`
+        // and `raw_reorder` is < 25% full for 30s, scale `dyn_target_peers` up by +2.
+        let force_topup = false
+        if cfg.max_peers_cap > dyn_target_peers
+            && candidate_addrs.len > dyn_target_peers
+            && now_ns > last_scale_ns
+            && (now_ns - last_scale_ns) >= 30_000_000_000u64
+        {
+            let bytes_low = if cfg.reorder_budget_bytes > 0u64 {
+                reorder_bytes * 4u64 < cfg.reorder_budget_bytes
+            } else {
+                true
+            }
+            let count_low = raw_reorder.len() * 4u64 < max_reorder
+            if bytes_low && count_low && alive_count >= dyn_target_peers.saturating_sub(1u64) {
+                let next_tp = dyn_target_peers + 2u64
+                dyn_target_peers = if next_tp > cfg.max_peers_cap { cfg.max_peers_cap } else { next_tp }
+                force_topup = true
+                if cfg.progress_every > 0u64 {
+                    std.sys.Stdio.write_out(
+                        "[ibd] auto-scaling target peers to $dyn_target_peers (reorder=${raw_reorder.len()}/$max_reorder)\n"
+                    )?
+                }
+            }
+            last_scale_ns = now_ns
+        }
+
         // 1a. Adaptive slow-peer rotation: every 60s, if untried candidates exist and the
         // slowest alive peer delivered < 25% of the pool average, evict it so 1b replaces it.
-        let force_topup = false
-        if candidate_addrs.len > target_peers
+        if candidate_addrs.len > dyn_target_peers
             && alive_count >= 4u64
             && now_ns > last_rotate_ns
             && (now_ns - last_rotate_ns) >= 60_000_000_000u64
@@ -1014,16 +1042,16 @@ priv fn ibd_sync_multi_core(
         // 1b. In-place peer top-up: when alive peers drop to <= target_peers-2 (or 0, or after rotation),
         // dial replacement peers and register them on the existing `poller` WITHOUT closing
         // healthy peers or discarding `raw_reorder`.
-        let topup_threshold = if target_peers >= 4u64 { target_peers - 2u64 } else { 1u64 }
+        let topup_threshold = if dyn_target_peers >= 4u64 { dyn_target_peers - 2u64 } else { 1u64 }
         let want_topup = candidate_addrs.len > 0u64
-            && target_peers > 0u64
+            && dyn_target_peers > 0u64
             && (alive_count == 0u64
                 || force_topup
                 || (alive_count <= topup_threshold
                     && now_ns > last_topup_ns
                     && (now_ns - last_topup_ns) >= 15_000_000_000u64))
         if want_topup {
-            let need_n = if target_peers > alive_count { target_peers - alive_count } else { 0u64 }
+            let need_n = if dyn_target_peers > alive_count { dyn_target_peers - alive_count } else { 0u64 }
             let added = 0u64
             let tried = 0u64
             let max_tries = if candidate_addrs.len < need_n * 3u64 { candidate_addrs.len } else { need_n * 3u64 }
@@ -1788,6 +1816,7 @@ pub fn ibd_sync_multi_addrs(
             archive_zstd: cfg.archive_zstd,
             shindex_dir: cfg.shindex_dir.clone(),
             shindex_hot_limit: cfg.shindex_hot_limit,
+            max_peers_cap: cfg.max_peers_cap,
             max_reconnects: cfg.max_reconnects,
         }
 

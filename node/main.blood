@@ -207,9 +207,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
         return 0u8
     }
 
-    let max_peers = match std.sys.Env.var("BLOODMONEY_MAX_PEERS") {
-        .Some(s) => std.num.parse_u64(s) ?? 4u64,
-        .None => 4u64,
+    let max_peers_env = std.sys.Env.var("BLOODMONEY_MAX_PEERS")
+    let max_peers = match max_peers_env {
+        .Some(s) => std.num.parse_u64(s) ?? 8u64,
+        .None => 8u64,
+    }
+    let max_peers_cap = match max_peers_env {
+        .Some(_) => max_peers, // respect explicit user bound
+        .None => 16u64,        // opinionated IBD auto-scaling up to 16 peers
+    }
+    let live_max_peers = match max_peers_env {
+        .Some(_) => max_peers,
+        .None => 8u64,         // re-tune down to lean 8 peers at steady-state chain tip
     }
     let raw_addr = if addrs.len() == 1u64 {
         std.sys.Env.var("BLOODMONEY_PEER") ?? std.sys.Env.var("BLOODMONEY_PEERS") ?? "1 peer"
@@ -378,6 +387,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 archive_zstd: enable_archive_zstd,
                 shindex_dir: shindex_dir.clone(),
                 shindex_hot_limit,
+                max_peers_cap,
                 max_reconnects,
             }
 
@@ -648,9 +658,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             if enable_electrum {
                                 std.sys.Stdio.write_out("Electrum 1.4 JSON-RPC listening on $electrum_tcp_env\n")?
                             }
+                            // Re-tune hot-tier budgets down to lean steady-state sizes at chain tip.
+                            let live_hot_bytes = 32u64 * 1_048_576u64
+                            if cs.utxo.hot_bytes_limit == 0u64 || cs.utxo.hot_bytes_limit > live_hot_bytes {
+                                cs.utxo.hot_bytes_limit = live_hot_bytes
+                            }
+                            if cs.utxo.hot_limit > 50_000u64 {
+                                cs.utxo.hot_limit = 50_000u64
+                            }
+                            let live_shindex_hot = if shindex_hot_limit > 25_000u64 { 25_000u64 } else { shindex_hot_limit }
                             let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum {
                                 try {
-                                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, shindex_hot_limit)?)
+                                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, live_shindex_hot)?)
                                 } catch {
                                     _ => {
                                         std.sys.Stdio.write_out("Failed to open ShIndex in $shindex_dir\n")?
@@ -707,7 +726,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             }
                             let _ = btc.veins.follow_tip_multi_addrs_full(
                                 addrs.view_of(),
-                                max_peers,
+                                live_max_peers,
                                 mut header_chain,
                                 mut cs,
                                 mut mp,
