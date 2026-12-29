@@ -203,6 +203,7 @@ pub struct ShIndex {
     pub next_tx_num: u32,
     pub hot_limit: u64,
     pub next_seg_id: u32,
+    pub defer_compact: bool,
     pub block_spans: Vec<BlockSpan>,
     pub cold_segs: Vec<ShColdSeg>,
     pub orphaned_ranges: Vec<(u32, u32)>,
@@ -210,6 +211,20 @@ pub struct ShIndex {
     pub hot_sh_to_txs: Map<uint.U256, Vec<u32>>,
     pub hot_min_tx_num: u32,
     pub hot_tx_count: u64,
+}
+
+/// Self-contained background compaction job for immutable `SHSEG003` cold segments.
+pub struct ShCompactionJob {
+    pub dir: str,
+    pub merge_segs: Vec<ShColdSeg>,
+    pub new_id: u32,
+    pub orphaned_ranges: Vec<(u32, u32)>,
+}
+
+/// Output of a completed background `ShIndex` compaction job.
+pub struct ShCompactionResult {
+    pub old_ids: Vec<u32>,
+    pub new_seg: ShColdSeg,
 }
 
 priv fn write_sh_meta(idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -258,6 +273,7 @@ pub fn ShIndex.open_with_hot_limit(
                 next_tx_num: 0u32,
                 hot_limit: eff_hot,
                 next_seg_id: 1u32,
+                defer_compact: false,
                 block_spans: Vec.new<BlockSpan>(),
                 cold_segs: Vec.new<ShColdSeg>(),
                 orphaned_ranges: Vec.new<(u32, u32)>(),
@@ -329,6 +345,7 @@ pub fn ShIndex.open_with_hot_limit(
         next_tx_num,
         hot_limit: eff_hot,
         next_seg_id,
+        defer_compact: false,
         block_spans,
         cold_segs,
         orphaned_ranges,
@@ -612,8 +629,8 @@ priv fn cold_seg_find_sh_entry(
 }
 
 /// Flushes the in-RAM hot tier into a new immutable 64-partition `SHSEG003` cold segment
-/// and runs constant-RAM streaming size-tiered compaction when `cold_segs.len() > SH_MAX_COLD_SEGS`.
-pub fn ShIndex.flush(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// and writes `SH_META` without blocking on cold-segment compaction.
+pub fn ShIndex.flush_hot_only(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
     if idx.hot_tx_count > 0u64 {
         let seg_id = idx.next_seg_id
         idx.next_seg_id = idx.next_seg_id + 1u32
@@ -630,10 +647,20 @@ pub fn ShIndex.flush(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoEr
         idx.hot_sh_to_txs = Map.new<uint.U256, Vec<u32>>()
         idx.hot_min_tx_num = idx.next_tx_num
         idx.hot_tx_count = 0u64
+        write_sh_meta(idx)?
     }
+}
 
+/// Flushes the in-RAM hot tier and runs synchronous streaming compaction if `cold_segs.len() > SH_MAX_COLD_SEGS`.
+pub fn ShIndex.flush(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
+    idx.flush_hot_only()?
     while idx.cold_segs.len() > SH_MAX_COLD_SEGS {
-        idx.compact_tiered_streaming()?
+        if idx.prepare_compaction_job()? is .Some(job) {
+            let res = run_sh_compaction_job(job)?
+            idx.apply_compaction_result(res)?
+        } else {
+            break
+        }
     }
     write_sh_meta(idx)?
 }
@@ -656,20 +683,38 @@ priv fn pick_sh_compact_start(segs: [ShColdSeg]) -> u64 {
     0u64
 }
 
-/// Constant-RAM 64-partition streaming compaction: processes 1/64th of the keyspace at a time
-/// via `read_at` (never loading full segment files into RAM), keeping peak RAM < ~200 MB at
-/// 1.15B mainnet transactions.
-priv fn ShIndex.compact_tiered_streaming(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Prepares a background `ShCompactionJob` when `cold_segs.len() > SH_MAX_COLD_SEGS`.
+/// Persists the incremented `next_seg_id` in `SH_META` so subsequent flushes never collide.
+pub fn ShIndex.prepare_compaction_job(
+    mut idx: ShIndex,
+) -> Option<ShCompactionJob> needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = idx.cold_segs.len()
-    if n < 2u64 { return }
+    if n <= SH_MAX_COLD_SEGS { return .None }
     let merge_start = pick_sh_compact_start(idx.cold_segs.view_of())
-    let min_tn = idx.cold_segs[merge_start].min_tx_num
-    let max_tn = idx.cold_segs[n - 1u64].max_tx_num_excl
+    let merge_segs = Vec.with_capacity<ShColdSeg>(n - merge_start)
+    for i in merge_start..n {
+        merge_segs.push(idx.cold_segs[i])
+    }
     let new_id = idx.next_seg_id
     idx.next_seg_id = idx.next_seg_id + 1u32
+    write_sh_meta(idx)?
+    .Some(ShCompactionJob {
+        dir: idx.dir.clone(),
+        merge_segs: move merge_segs,
+        new_id,
+        orphaned_ranges: idx.orphaned_ranges.clone(),
+    })
+}
 
-    let tmp_p = sh_seg_tmp_path(idx.dir, new_id)
-    let final_p = sh_seg_path(idx.dir, new_id)
+/// Runs a 64-partition constant-RAM streaming compaction job (safe to run on a background `fork` thread).
+pub fn run_sh_compaction_job(
+    job: ShCompactionJob,
+) -> ShCompactionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = job.merge_segs.len()
+    let min_tn = job.merge_segs[0u64].min_tx_num
+    let max_tn = job.merge_segs[n - 1u64].max_tx_num_excl
+    let tmp_p = sh_seg_tmp_path(job.dir, job.new_id)
+    let final_p = sh_seg_path(job.dir, job.new_id)
     let tx_dir = Vec.with_capacity<(u64, u64)>(SH_NUM_PARTS)
     let sh_dir = Vec.with_capacity<(u64, u64)>(SH_NUM_PARTS)
 
@@ -684,9 +729,9 @@ priv fn ShIndex.compact_tiered_streaming(mut idx: ShIndex) needs { std.sys.Fs } 
         // Pass 1: Stream-merge tx_by_id one 1/64th partition at a time.
         for p in 0u64..SH_NUM_PARTS {
             let part_tx = Map.new<u64, Vec<u32>>()
-            for si in merge_start..n {
-                let seg = idx.cold_segs[si]
-                let sfd = std.sys.Fs.open(sh_seg_path(idx.dir, seg.id), std.sys.OpenHow.Read)?
+            for si in 0u64..n {
+                let seg = job.merge_segs[si]
+                let sfd = std.sys.Fs.open(sh_seg_path(job.dir, seg.id), std.sys.OpenHow.Read)?
                 defer std.sys.Fs.close_quiet(move sfd)
                 let (poff, pslots) = read_part_dir_entry(sfd, p, false)
                 if pslots == 0u64 { continue }
@@ -700,7 +745,7 @@ priv fn ShIndex.compact_tiered_streaming(mut idx: ShIndex) needs { std.sys.Fs } 
                     let tnp1 = read_u32_at(b, base + 8u64)
                     if tnp1 == 0u32 { continue }
                     let tn = tnp1 - 1u32
-                    if is_orphaned(idx.orphaned_ranges.view_of(), tn) { continue }
+                    if is_orphaned(job.orphaned_ranges.view_of(), tn) { continue }
                     let p8 = read_u64_at(b, base)
                     match part_tx.remove(p8) {
                         .Some(v) => {
@@ -723,9 +768,9 @@ priv fn ShIndex.compact_tiered_streaming(mut idx: ShIndex) needs { std.sys.Fs } 
         // Pass 2: Stream-merge sh_to_txs one 1/64th partition at a time.
         for p in 0u64..SH_NUM_PARTS {
             let part_sh = Map.new<uint.U256, Vec<u32>>()
-            for si in merge_start..n {
-                let seg = idx.cold_segs[si]
-                let sfd = std.sys.Fs.open(sh_seg_path(idx.dir, seg.id), std.sys.OpenHow.Read)?
+            for si in 0u64..n {
+                let seg = job.merge_segs[si]
+                let sfd = std.sys.Fs.open(sh_seg_path(job.dir, seg.id), std.sys.OpenHow.Read)?
                 defer std.sys.Fs.close_quiet(move sfd)
                 let (poff, pslots) = read_part_dir_entry(sfd, p, true)
                 if pslots == 0u64 { continue }
@@ -744,7 +789,7 @@ priv fn ShIndex.compact_tiered_streaming(mut idx: ShIndex) needs { std.sys.Fs } 
                     pbuf.clear()
                     let pgot = std.sys.Fs.read_at(sfd, list_off, blen.to_u64(), mut pbuf)?
                     let dec = Vec.new<u32>()
-                    decode_delta_postings(pbuf.view_of()[0u64..pgot], idx.orphaned_ranges.view_of(), mut dec)
+                    decode_delta_postings(pbuf.view_of()[0u64..pgot], job.orphaned_ranges.view_of(), mut dec)
                     for tn in dec {
                         match part_sh.remove(k12) {
                             .Some(v) => {
@@ -771,19 +816,47 @@ priv fn ShIndex.compact_tiered_streaming(mut idx: ShIndex) needs { std.sys.Fs } 
     }
     std.sys.Fs.rename(tmp_p, final_p)?
 
-    let new_seg = ShColdSeg { id: new_id, min_tx_num: min_tn, max_tx_num_excl: max_tn }
-    let old_ids = Vec.with_capacity<u32>(n - merge_start)
-    let next_segs = Vec.with_capacity<ShColdSeg>(merge_start + 1u64)
-    for i in 0u64..merge_start {
-        next_segs.push(idx.cold_segs[i])
+    let old_ids = Vec.with_capacity<u32>(n)
+    for seg in job.merge_segs {
+        old_ids.push(seg.id)
     }
-    next_segs.push(new_seg)
-    for i in merge_start..n {
-        old_ids.push(idx.cold_segs[i].id)
+    ShCompactionResult {
+        old_ids: move old_ids,
+        new_seg: ShColdSeg { id: job.new_id, min_tx_num: min_tn, max_tx_num_excl: max_tn },
+    }
+}
+
+/// Atomically splices a completed background `ShCompactionResult` into `idx.cold_segs`
+/// (preserving any newer segments flushed while compaction ran) and deletes superseded files.
+pub fn ShIndex.apply_compaction_result(
+    mut idx: ShIndex,
+    res: ShCompactionResult,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if res.old_ids.is_empty() { return }
+    let first_old = res.old_ids[0u64]
+    let next_segs = Vec.with_capacity<ShColdSeg>(idx.cold_segs.len())
+    let inserted = false
+    for seg in idx.cold_segs {
+        let is_old = for oid in res.old_ids {
+            if seg.id == oid { break true }
+        } else {
+            false
+        }
+        if is_old {
+            if !inserted && seg.id == first_old {
+                next_segs.push(res.new_seg)
+                inserted = true
+            }
+        } else {
+            next_segs.push(seg)
+        }
+    }
+    if !inserted {
+        next_segs.push(res.new_seg)
     }
     idx.cold_segs = move next_segs
     write_sh_meta(idx)?
-    for oid in old_ids {
+    for oid in res.old_ids {
         let _ = try std.sys.Fs.remove(sh_seg_path(idx.dir, oid))
     }
 }
@@ -895,7 +968,11 @@ pub fn ShIndex.index_block(
     idx.tip_height = height
     idx.has_blocks = true
     if idx.hot_tx_count >= idx.hot_limit {
-        idx.flush()?
+        if idx.defer_compact {
+            idx.flush_hot_only()?
+        } else {
+            idx.flush()?
+        }
     }
     touched
 }
