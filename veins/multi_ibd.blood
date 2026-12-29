@@ -1303,18 +1303,21 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
+            // Prefetch all cold-segment inputs across the entire 8-block batch in ONE parallel pass!
+            let batch_prefetched = chainstate.prefetch_cold_batch(prechecked_blocks.view_of())?
             let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
             let batch_tx_counts = Vec.with_capacity<u64>(prechecked_blocks.len())
             for bi in 0u64..prechecked_blocks.len() {
                 let h_u32 = (target_connect + bi).to_u32()
                 batch_tx_counts.push(prechecked_blocks[bi].block.txs.len())
-                chainstate.connect_block_prechecked_deferred(
+                chainstate.connect_block_prechecked_with_prefetch(
                     prechecked_blocks[bi],
                     bi,
                     h_u32,
                     cfg.halving_interval,
                     block_flags_for_height(chain_id, h_u32),
                     h_u32 > av_height,
+                    mut batch_prefetched,
                     mut batch_jobs,
                 )?
                 if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
