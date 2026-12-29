@@ -927,6 +927,7 @@ pub fn ShIndex.catch_up_from_archive(
     if start_h > limit_h { return 0u64 }
 
     let indexed = 0u64
+    let utxo_spk = Map.new<OutPointKey, Vec<u8>>()
     let cached_ph = 0xffff_ffffu32
     let cached_pblk: Option<btc.wire.Block> = .None
     let h = start_h
@@ -949,24 +950,18 @@ pub fn ShIndex.catch_up_from_archive(
             },
         }
 
-        let blk_tx_idx = Map.new<uint.U256, u64>()
-        for ti in 0u64..blk.txs.len() {
-            let _ = blk_tx_idx.insert(uint.U256.from_le_bytes(blk.txs[ti].txid()), ti)
-        }
-
         let spent_per_tx = Vec.with_capacity<Vec<Vec<u8>>>(blk.txs.len())
         for ti in 0u64..blk.txs.len() {
+            let tx = blk.txs[ti]
+            let txid = tx.txid()
             let spks = Vec.new<Vec<u8>>()
             if ti > 0u64 {
-                for inp in blk.txs[ti].inputs {
-                    let prev_key = uint.U256.from_le_bytes(inp.prevout.txid)
-                    let vout_i = inp.prevout.vout.to_u64()
-                    if blk_tx_idx.get_view(prev_key) is .Some(pti_v) {
-                        let pti = pti_v.to_owned()
-                        if vout_i < blk.txs[pti].outputs.len() {
-                            spks.push(blk.txs[pti].outputs[vout_i].script_pubkey.clone())
-                        }
+                for inp in tx.inputs {
+                    let op_key = OutPointKey.from_outpoint(inp.prevout)
+                    if utxo_spk.remove(op_key) is .Some(spk) {
+                        spks.push(move spk)
                     } else {
+                        let vout_i = inp.prevout.vout.to_u64()
                         for cand in idx.find_tx_candidates(inp.prevout.txid) {
                             let ch = cand.height.to_u64()
                             if ch >= active_hashes.len { continue }
@@ -995,6 +990,17 @@ pub fn ShIndex.catch_up_from_archive(
                                 }
                             }
                         }
+                    }
+                }
+            }
+            // Cache newly created outputs (capped at 200k entries to bound RAM) so subsequent
+            // spends resolve in O(1) without re-reading archived blocks.
+            if utxo_spk.len() < 200_000u64 {
+                for vi in 0u64..tx.outputs.len() {
+                    let outp = tx.outputs[vi]
+                    if !outp.script_pubkey.is_empty() {
+                        let op_key = OutPointKey.from_outpoint(btc.wire.OutPoint { txid, vout: vi.to_u32() })
+                        let _ = utxo_spk.insert(op_key, outp.script_pubkey.clone())
                     }
                 }
             }
