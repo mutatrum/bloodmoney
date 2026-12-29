@@ -1512,6 +1512,7 @@ pub fn follow_tip_on_fds_full(
                             && pending_blocks.len() < 64u64
                         {
                             if begin_compact_reconstruct(cb, mempool, pi) is .Some(pdb) {
+                                let total_txs = pdb.txs.len()
                                 if pdb.is_complete() {
                                     if pdb.finish_complete() is .Some(blk) {
                                         let raw_b = std.bytes.Bytes.new()
@@ -1522,14 +1523,29 @@ pub fn follow_tip_on_fds_full(
                                         )
                                         let _ = requested.remove(bkey)
                                         compact_blocks_reconstructed = compact_blocks_reconstructed + 1u64
+                                        let bh_hex = btc.wire.hash_to_display_hex(bh)
+                                        let _ = try {
+                                            std.sys.Stdio.write_out("[live] BIP152 compact block reconstructed (0-RTT, txs=$total_txs) hash=$bh_hex peer=#$pi\n")?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false,
+                                        }
                                     }
                                 } else if partial_compact.len() < 16u64 {
+                                    let miss_n = pdb.missing_indexes.len()
                                     let req = pdb.to_getblocktxn()
                                     if queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.GetBlockTxn(move req))
                                         && flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
                                     {
                                         let _ = partial_compact.insert(bkey, move pdb)
                                         let _ = requested.insert(bkey, true)
+                                        let bh_hex = btc.wire.hash_to_display_hex(bh)
+                                        let _ = try {
+                                            std.sys.Stdio.write_out("[live] BIP152 compact block partial (missing=$miss_n/$total_txs; sent getblocktxn) hash=$bh_hex peer=#$pi\n")?
+                                            true
+                                        } catch {
+                                            std.sys.IoError { .. } => false,
+                                        }
                                     } else {
                                         still_open = false
                                     }
@@ -1541,8 +1557,10 @@ pub fn follow_tip_on_fds_full(
                         let bh = btxn.block_hash
                         let bkey = uint.U256.from_le_bytes(bh)
                         if partial_compact.remove(bkey) is .Some(pdb) {
+                            let bh_hex = btc.wire.hash_to_display_hex(bh)
                             match pdb.finish_with_blocktxn(btxn) {
                                 .Some(blk) => {
+                                    let n_txs = blk.txs.len()
                                     let raw_b = std.bytes.Bytes.new()
                                     blk.encode(mut raw_b)
                                     let _ = pending_blocks.insert(
@@ -1551,9 +1569,21 @@ pub fn follow_tip_on_fds_full(
                                     )
                                     let _ = requested.remove(bkey)
                                     compact_blocks_reconstructed = compact_blocks_reconstructed + 1u64
+                                    let _ = try {
+                                        std.sys.Stdio.write_out("[live] BIP152 compact block completed via blocktxn (txs=$n_txs) hash=$bh_hex peer=#$pi\n")?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false,
+                                    }
                                 },
                                 .None => {
                                     // Collision or invalid BlockTxn: fall back to full MSG_WITNESS_BLOCK download.
+                                    let _ = try {
+                                        std.sys.Stdio.write_out("[live] BIP152 compact block mismatch; falling back to full block hash=$bh_hex peer=#$pi\n")?
+                                        true
+                                    } catch {
+                                        std.sys.IoError { .. } => false,
+                                    }
                                     let fb = Vec.with_capacity<InvVector>(1u64)
                                     fb.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: bh })
                                     if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.GetData(move fb))

@@ -93,7 +93,7 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Cluster mempool in `newblood` + deferred exact-weight template sealing in `stone` (snapshot >4,000,000 WU of linearized feerate chunks once per tip/refresh and pack the exact tail once coinbase weight and sigops are finalized, eliminating upfront reserve-weight underfill; cf. `bitcoin/bitcoin#35596` / `#36834`).
 - Native Electrum TLS (`50002`, via `std.tls.Tls` once upgraded to Blood `0.0.26+`).
 - SOCKS5 / Tor proxy support (`BLOODMONEY_PROXY`) + `.onion` peer dialing via `addrv2` (BIP155).
-- Lightweight HTTP `/metrics` & `/status` endpoint (Prometheus/JSON) and optional minimal `bitcoin-cli` JSON-RPC subset.
+- Blood-native node control (`$datadir/control.sock` + `bloodmoney ctl` sharing typed `@derive(ToJson, FromJson)` `NodeRequest`/`NodeResponse`), plus optional `BLOODMONEY_HTTP_TCP` serving `/metrics` (Prometheus), `/status` (JSON), an embedded single-page live status dashboard at `GET /`, and an optional minimal `bitcoin-cli` JSON-RPC adapter.
 - Modern P2P tx-relay polish: BIP133 `feefilter` + BIP339 `wtxidrelay`.
 - `WSEG0004` UTXO snapshot export/import (AssumeUTXO-style hash-verified fast bootstrap).
 
