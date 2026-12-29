@@ -19,6 +19,7 @@ priv const ON_DEMAND_TIMEOUT_NS: u64 = 8_000_000_000u64
 priv const ON_DEMAND_MAX_ATTEMPTS: u32 = 3u32
 priv const LIVE_PING_IDLE_NS: u64 = 120_000_000_000u64
 priv const LIVE_PING_TIMEOUT_NS: u64 = 180_000_000_000u64
+priv const LIVE_BLOCK_RETRY_NS: u64 = 5_000_000_000u64
 
 priv struct OnDemandEntry {
     hash: [u8; 32],
@@ -628,7 +629,10 @@ pub fn follow_tip_on_fds_full(
 
     let pending_blocks = Map.new<uint.U256, PendingBlockEntry>()
     let partial_compact = Map.new<uint.U256, PartiallyDownloadedBlock>()
-    let requested = Map.new<uint.U256, bool>()
+    let requested = Map.new<uint.U256, (u64, u64)>() // hash -> (sent_at_ns, peer_idx)
+    let live_req_rr = 0u64
+    let cached_active_tip: [u8; 32] = [0u8; 32]
+    let cached_active_path = Vec.new<[u8; 32]>()
     let on_demand_pending = Map.new<uint.U256, OnDemandEntry>()
     let recent_fetch_peers = Vec.new<u64>()
     let od_rng = std.sys.Clock.now() ^ 0x9e37_79b9_7f4a_7c15u64
@@ -725,14 +729,18 @@ pub fn follow_tip_on_fds_full(
 
         // Check if header_chain is ahead of chainstate (normal extension or live fork).
         if header_chain.tip_hash() != chainstate.tip_hash {
-            let active_path = header_chain.active_path_hashes()
-            if find_fork_height(chainstate, active_path.view_of()) is .Some(fork_h) {
+            let cur_hdr_tip = header_chain.tip_hash()
+            if cur_hdr_tip != cached_active_tip || cached_active_path.is_empty() {
+                cached_active_path = header_chain.active_path_hashes()
+                cached_active_tip = cur_hdr_tip
+            }
+            if find_fork_height(chainstate, cached_active_path.view_of()) is .Some(fork_h) {
                 let need_start = fork_h.to_u64() + 1u64
                 if fork_h == chainstate.tip_height {
                     // Case 1: Normal forward extension from current tip.
                     let h = need_start
-                    while h < active_path.len() {
-                        let bh = active_path[h]
+                    while h < cached_active_path.len() {
+                        let bh = cached_active_path[h]
                         let bkey = uint.U256.from_le_bytes(bh)
                         if pending_blocks.remove(bkey) is .Some(entry) {
                             let _ = requested.remove(bkey)
@@ -800,18 +808,18 @@ pub fn follow_tip_on_fds_full(
                 } else {
                     // Case 2: Competing heavier branch -> check if every block in the new branch has arrived.
                     let all_ready = true
-                    for h in need_start..active_path.len() {
-                        let bkey = uint.U256.from_le_bytes(active_path[h])
+                    for h in need_start..cached_active_path.len() {
+                        let bkey = uint.U256.from_le_bytes(cached_active_path[h])
                         if pending_blocks.get_view(bkey) is .None {
                             all_ready = false
                             break
                         }
                     }
-                    if all_ready && need_start < active_path.len() {
-                        let branch = Vec.with_capacity<btc.wire.Block>(active_path.len() - need_start)
-                        let raws = Vec.with_capacity<([u8; 32], Vec<u8>)>(active_path.len() - need_start)
-                        for h in need_start..active_path.len() {
-                            let bh = active_path[h]
+                    if all_ready && need_start < cached_active_path.len() {
+                        let branch = Vec.with_capacity<btc.wire.Block>(cached_active_path.len() - need_start)
+                        let raws = Vec.with_capacity<([u8; 32], Vec<u8>)>(cached_active_path.len() - need_start)
+                        for h in need_start..cached_active_path.len() {
+                            let bh = cached_active_path[h]
                             let bkey = uint.U256.from_le_bytes(bh)
                             let _ = requested.remove(bkey)
                             if pending_blocks.remove(bkey) is .Some(entry) {
@@ -896,34 +904,46 @@ pub fn follow_tip_on_fds_full(
                     }
                 }
 
-                // Request any still-missing blocks along the active path from the first alive peer.
+                // Request any still-missing (or >5s timed-out) blocks along the active path,
+                // rotating across alive peers so one missing/slow peer never stalls the tip.
                 let want_invs = Vec.new<InvVector>()
-                for h in need_start..active_path.len() {
-                    let bh = active_path[h]
+                for h in need_start..cached_active_path.len() {
+                    if want_invs.len() >= 16u64 { break }
+                    let bh = cached_active_path[h]
                     let bkey = uint.U256.from_le_bytes(bh)
-                    if pending_blocks.get_view(bkey) is .None && requested.get_view(bkey) is .None {
+                    if pending_blocks.get_view(bkey) is .Some(_) { continue }
+                    let need_req = match requested.get_view(bkey) {
+                        .None => true,
+                        .Some(prev_v) => {
+                            let (sent_ns, _) = prev_v.to_owned()
+                            live_now_ns > sent_ns && (live_now_ns - sent_ns) >= LIVE_BLOCK_RETRY_NS
+                        },
+                    }
+                    if need_req {
                         want_invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: bh })
-                        let _ = requested.insert(bkey, true)
                     }
                 }
                 if !want_invs.is_empty() {
-                    let sent_any = false
-                    for pi in 0u64..peers.len() {
+                    let n_peers = peers.len()
+                    let chosen_pi: Option<u64> = .None
+                    for step in 0u64..n_peers {
+                        let pi = (live_req_rr + step) % n_peers
                         if !peers[pi].alive { continue }
-                        let ok = try {
-                            send_msg(peers[pi].fd, magic, P2pMessage.GetData(want_invs.clone()))?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false,
-                        }
+                        let ok = queue_peer_msg(
+                            mut peer_tx_bufs[pi],
+                            peer_tx_offs[pi],
+                            magic,
+                            P2pMessage.GetData(want_invs.clone()),
+                        ) && flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
                         if ok {
-                            sent_any = true
+                            chosen_pi = .Some(pi)
+                            live_req_rr = (pi + 1u64) % n_peers
                             break
                         }
                     }
-                    if !sent_any {
+                    if chosen_pi is .Some(cpi) {
                         for inv in want_invs {
-                            let _ = requested.remove(uint.U256.from_le_bytes(inv.hash))
+                            let _ = requested.insert(uint.U256.from_le_bytes(inv.hash), (live_now_ns, cpi))
                         }
                     }
                 }
@@ -1516,6 +1536,12 @@ pub fn follow_tip_on_fds_full(
                         let now_od = std.sys.Clock.now()
                         for inv in invs {
                             let nk = uint.U256.from_le_bytes(inv.hash)
+                            if requested.remove(nk) is .Some(_) {
+                                // Peer didn't have this tip block; immediately rotate next tick.
+                                if peers.len() > 0u64 {
+                                    live_req_rr = (pi + 1u64) % peers.len()
+                                }
+                            }
                             if on_demand_pending.remove(nk) is .Some(od) {
                                 if !od.is_decoy && od.attempts < ON_DEMAND_MAX_ATTEMPTS {
                                     if pick_archival_peer(peers.view_of(), od.height, tip_h, .Some(pi), od_rr) is .Some(npi) {
@@ -1583,7 +1609,7 @@ pub fn follow_tip_on_fds_full(
                                         && flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
                                     {
                                         let _ = partial_compact.insert(bkey, move pdb)
-                                        let _ = requested.insert(bkey, true)
+                                        let _ = requested.insert(bkey, (std.sys.Clock.now(), pi))
                                         let bh_hex = btc.wire.hash_to_display_hex(bh)
                                         let _ = try {
                                             std.sys.Stdio.write_out("[live] BIP152 compact block partial (missing=$miss_n/$total_txs; sent getblocktxn) hash=$bh_hex peer=#$pi\n")?
