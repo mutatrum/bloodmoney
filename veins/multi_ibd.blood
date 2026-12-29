@@ -542,6 +542,7 @@ priv fn ibd_sync_multi_core(
     }
     let hdr_start_ns = std.sys.Clock.now()
     let last_hdr_log_ns = hdr_start_ns
+    let last_hdr_synced = 0u64
     if need_headers && cfg.progress_every > 0u64 {
         std.sys.Stdio.write_out(
             "[headers] syncing from height=${hdr_tip} (peer_height=${peers[hdr_peer_idx].start_height}, peers=${peers.len()})\n"
@@ -675,11 +676,16 @@ priv fn ibd_sync_multi_core(
             if now_log >= last_hdr_log_ns + 2_000_000_000u64 {
                 let elapsed_ms = (now_log - hdr_start_ns) / 1_000_000u64
                 let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
-                let hdr_per_s = (headers_synced * 1000u64) / eff_ms
+                let delta_ms = (now_log - last_hdr_log_ns) / 1_000_000u64
+                let eff_delta_ms = if delta_ms == 0u64 { 1u64 } else { delta_ms }
+                let delta_hdrs = headers_synced - last_hdr_synced
+                let inst_hdr_per_s = (delta_hdrs * 1000u64) / eff_delta_ms
+                let avg_hdr_per_s = (headers_synced * 1000u64) / eff_ms
                 std.sys.Stdio.write_out(
-                    "[headers] height=${header_chain.tip_height()} (+${headers_synced} headers, ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
+                    "[headers] height=${header_chain.tip_height()} (+${delta_hdrs} headers, ${inst_hdr_per_s} hdr/s, avg ${avg_hdr_per_s}, elapsed=${elapsed_ms}ms)\n"
                 )?
                 last_hdr_log_ns = now_log
+                last_hdr_synced = headers_synced
             }
         }
         if batch_len < MAX_HEADERS_PER_MSG {
@@ -712,7 +718,7 @@ priv fn ibd_sync_multi_core(
         let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
         let hdr_per_s = (headers_synced * 1000u64) / eff_ms
         std.sys.Stdio.write_out(
-            "[headers] synced to height=${header_chain.tip_height()} (+${headers_synced} headers, ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
+            "[headers] synced to height=${header_chain.tip_height()} (total=${headers_synced} headers, avg ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
         )?
     }
 
