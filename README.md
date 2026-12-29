@@ -87,3 +87,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |
 | `BLOODMONEY_HOT_LIMIT` | unset | Optional entry-count override for `utxo.hot` (disables byte-budget mode) |
 | `BLOODMONEY_BATCH_WINDOW` | `0` (auto) | Optional fixed per-peer in-flight block window override |
+
+## License
+
+Licensed under the [MIT License](LICENSE).
