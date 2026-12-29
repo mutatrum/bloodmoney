@@ -1,0 +1,11 @@
+bloodmoney chain=mainnet genesis=000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+Loaded 8 cached peer(s) from /tmp/bloodmoney-bench/peers.txt.
+Resolved 64 DNS seed peer(s) for mainnet.
+Resuming IBD from height=758694 (0000000000000000000338a0482fd3c3bef23e07fe1ca3fbb2a9d00db11990b8) via 72 candidate peers (max_peers=8) (threads=6/8, mem_mb=544, verify_scripts=true, max_blocks=0)...
+[ibd] connected 8 peers (8 full, hdr_tip=981752); syncing from height=758695...
+[ibd] height=758700 blocks=6 txs=10162 (1 blk/s, 1766 tx/s) peers=8 hot=70665 cold_segs=4 cold_live=84328775 elapsed=5751ms
+[ibd] height=758711 blocks=16 txs=22300 (1 blk/s, 1519 tx/s) peers=8 hot=172012 cold_segs=4 cold_live=84328775 elapsed=14673ms
+[ibd] height=758727 blocks=26 txs=35548 (1 blk/s, 2203 tx/s) peers=8 hot=251334 cold_segs=4 cold_live=84328775 elapsed=16130ms
+[ibd] height=758735 blocks=36 txs=46513 (2 blk/s, 2654 tx/s) peers=8 hot=318908 cold_segs=4 cold_live=84328775 elapsed=17523ms
+[ibd] height=758741 blocks=46 txs=62209 (2 blk/s, 3350 tx/s) peers=8 hot=348781 cold_segs=4 cold_live=84328775 elapsed=18568ms
+IBD consensus Script error at tip=758749: ScriptError.CleanStack
