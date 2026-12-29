@@ -674,14 +674,25 @@ pub fn ShIndex.flush(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoEr
     write_sh_meta(idx)?
 }
 
-/// Picks the best size-tiered run `[merge_start .. n)` to compact (preserving large base
-/// segments until newer tiers reach at least 50% of their size, avoiding mid-IBD base rewrites).
+/// Picks the best size-tiered run `[merge_start .. n)` to compact:
+/// - Never re-merges huge base segments (`>= 150M` txs, ~12-15+ GB) when `>= 4` newer segments
+///   exist after them, keeping every 1/64th compaction partition under ~300 MB RAM even on 8 GB hosts.
+/// - Preserves large tiers until newer tiers reach at least 50% of their size.
 priv fn pick_sh_compact_start(segs: [ShColdSeg]) -> u64 {
     let n = segs.len
     if n <= 4u64 { return 0u64 }
+    let min_start = 0u64
+    while min_start + 4u64 <= n {
+        let stxs = (segs[min_start].max_tx_num_excl - segs[min_start].min_tx_num).to_u64()
+        if stxs >= 150_000_000u64 {
+            min_start = min_start + 1u64
+        } else {
+            break
+        }
+    }
     let tail_txs = (segs[n - 1u64].max_tx_num_excl - segs[n - 1u64].min_tx_num).to_u64()
     let i = n - 1u64
-    while i > 0u64 {
+    while i > min_start {
         let prev_txs = (segs[i - 1u64].max_tx_num_excl - segs[i - 1u64].min_tx_num).to_u64()
         if prev_txs > tail_txs * 2u64 && (n - i) >= 4u64 {
             return i
@@ -689,7 +700,7 @@ priv fn pick_sh_compact_start(segs: [ShColdSeg]) -> u64 {
         tail_txs = tail_txs + prev_txs
         i = i - 1u64
     }
-    0u64
+    min_start
 }
 
 /// Prepares a background `ShCompactionJob` when `cold_segs.len() > SH_MAX_COLD_SEGS`.
@@ -747,8 +758,9 @@ pub fn run_sh_compaction_job_cancellable(
         let cursor = SH_SEG_FULL_HDR
 
         let total_txs = if max_tn > min_tn { (max_tn - min_tn).to_u64() } else { 0u64 }
-        let est_tx_part = (total_txs / SH_NUM_PARTS) + 64u64
-        let est_sh_part = ((total_txs * 2u64) / SH_NUM_PARTS) + 64u64
+        let raw_tx_part = (total_txs / SH_NUM_PARTS) + 64u64
+        let est_tx_part = if raw_tx_part > 1_000_000u64 { 1_000_000u64 } else { raw_tx_part }
+        let est_sh_part = est_tx_part
 
         // Pass 1: Stream-merge tx_by_id one 1/64th partition at a time.
         for p in 0u64..SH_NUM_PARTS {
