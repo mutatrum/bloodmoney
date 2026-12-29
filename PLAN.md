@@ -96,6 +96,7 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - Blood-native node control (`$datadir/control.sock` + `bloodmoney ctl` sharing typed `@derive(ToJson, FromJson)` `NodeRequest`/`NodeResponse`), plus optional `BLOODMONEY_HTTP_TCP` serving `/metrics` (Prometheus), `/status` (JSON), an embedded single-page live status dashboard at `GET /`, and an optional minimal `bitcoin-cli` JSON-RPC adapter.
 - Modern P2P tx-relay polish: BIP133 `feefilter` + BIP339 `wtxidrelay`.
 - `WSEG0004` UTXO snapshot export/import (AssumeUTXO-style hash-verified fast bootstrap).
+- Per-`txid` grouped in-RAM `utxo.hot` (Gocoin-style `txid -> outputs` map, cutting `utxo.hot` entries by ~2x and eliminating `tx_to_group` grouping in `write_cold_segment`) plus in-place `connect_block` UTXO map updates without `remove` + `insert` churn (blocked on [`anomalyco/blood#9708`](https://github.com/anomalyco/blood/issues/9708)).
 
 ### Upstream Blood Tracking (`anomalyco/blood`)
 
@@ -104,7 +105,7 @@ Open upstream issues/enhancements to periodically check and adopt once landed:
 | Issue | Status | Impact on `bloodmoney` |
 |---|---|---|
 | [#9753](https://github.com/anomalyco/blood/issues/9753) | Open | `[pkg/secp256k1]` BIP340 Schnorr, x-only pubkey/tweak, and shareable read-only `Context` (replaces custom C FFI in `bloodtest/secp.blood`) |
-| [#9708](https://github.com/anomalyco/blood/issues/9708) | Open | `[std/lang]` In-place `Map` mutation (`get_mut` / `entry`) and `mut` pattern bindings (eliminates `remove` + `insert` churn in `bloodbank`, `shindex`, `mempool`) |
+| [#9708](https://github.com/anomalyco/blood/issues/9708) | Open | `[std/lang]` In-place `Map` mutation (`get_mut` / `entry`) and `mut` pattern bindings (unlocks Gocoin-style per-`txid` grouped `utxo.hot` in RAM and eliminates remaining `remove` + `insert` churn during `connect_block` UTXO updates, `bloodbank`, `shindex`, and `mempool`) |
 | [#9705](https://github.com/anomalyco/blood/issues/9705) | Open | `[compiler]` Move captures for non-`Copy` and linear values in `fork {}` (eliminates 1-slot `Channel` workarounds in `live.blood` and `multi_ibd.blood`) |
 | [#8310](https://github.com/anomalyco/blood/issues/8310) | Open | `[std]` `std.Hash` / `std.SipHash` for `[u8; N]` (removes `uint.U256` wrapper keys in `Map`s across `bloodbank`, `bloodline`, `veins`) |
 | [#1579](https://github.com/anomalyco/blood/issues/1579) | Open (P1) | `[compiler]` `@derive(Show)` / `std.Show` for `[u8; N]` and `Option<[u8; N]>` (allows typed `Option<[u8; 32]>` directly in derived config structs like `IbdConfig`) |
