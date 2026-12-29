@@ -33,65 +33,13 @@ pub fn OutPointKey.to_outpoint(k: OutPointKey) -> btc.wire.OutPoint {
     btc.wire.OutPoint { txid: k.txid.to_le_bytes(), vout: k.vout }
 }
 
-/// Inline small-buffer script storage: avoids heap allocation for all standard scripts
-/// (P2WPKH=22B, P2SH=23B, P2PKH=25B, P2WSH=34B, P2TR=34B), falling back to `Vec<u8>`
-/// only for scripts longer than 34 bytes.
-pub const INLINE_SCRIPT_MAX: u64 = 34u64
-
-@derive(std.Eq, std.Show)
-pub enum ScriptBuf {
-    Inline { len: u8, bytes: [u8; 34] },
-    Heap(Vec<u8>),
-}
-
-pub fn ScriptBuf.from_slice(s: [u8]) -> ScriptBuf {
-    if s.len <= INLINE_SCRIPT_MAX {
-        let arr: [u8; 34] = [0u8; 34]
-        for i in 0u64..s.len {
-            arr[i] = s[i]
-        }
-        ScriptBuf.Inline { len: s.len.to_u8(), bytes: arr }
-    } else {
-        let v = Vec.with_capacity<u8>(s.len)
-        for i in 0u64..s.len {
-            v.push(s[i])
-        }
-        ScriptBuf.Heap(move v)
-    }
-}
-
-pub fn ScriptBuf.write_var_bytes(sb: ScriptBuf, mut out: std.bytes.Bytes) {
-    match sb {
-        ScriptBuf.Inline { len, bytes } => {
-            btc.wire.write_var_bytes(mut out, bytes[0u64..len.to_u64()])
-        },
-        ScriptBuf.Heap(v) => {
-            btc.wire.write_var_bytes(mut out, v.view_of())
-        },
-    }
-}
-
-pub fn ScriptBuf.to_vec(sb: ScriptBuf) -> Vec<u8> {
-    match sb {
-        ScriptBuf.Inline { len, bytes } => {
-            let n = len.to_u64()
-            let v = Vec.with_capacity<u8>(n)
-            for i in 0u64..n {
-                v.push(bytes[i])
-            }
-            v
-        },
-        ScriptBuf.Heap(v) => v.clone(),
-    }
-}
-
 /// Stored UTXO coin payload.
 @derive(std.Eq, std.Show)
 pub struct UtxoEntry {
     pub value: i64,
     pub height: u32,
     pub is_coinbase: bool,
-    pub script_pubkey: ScriptBuf,
+    pub script_pubkey: btc.wire.ScriptBuf,
 }
 
 pub fn UtxoEntry.to_spent_coin(u: UtxoEntry) -> btc.bloodtest.SpentCoin {
@@ -99,7 +47,7 @@ pub fn UtxoEntry.to_spent_coin(u: UtxoEntry) -> btc.bloodtest.SpentCoin {
         value: u.value,
         height: u.height,
         is_coinbase: u.is_coinbase,
-        script_pubkey: u.script_pubkey.to_vec(),
+        script_pubkey: u.script_pubkey.clone(),
     }
 }
 
@@ -469,14 +417,11 @@ priv fn write_compressed_script_slice(mut out: std.bytes.Bytes, s: [u8]) {
     }
 }
 
-priv fn write_compressed_script(mut out: std.bytes.Bytes, sb: ScriptBuf) {
-    match sb {
-        ScriptBuf.Inline { len, bytes } => write_compressed_script_slice(mut out, bytes[0u64..len.to_u64()]),
-        ScriptBuf.Heap(v) => write_compressed_script_slice(mut out, v.view_of()),
-    }
+priv fn write_compressed_script(mut out: std.bytes.Bytes, sb: btc.wire.ScriptBuf) {
+    write_compressed_script_slice(mut out, sb.view_of())
 }
 
-priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf fails { StoreError } {
+priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> btc.wire.ScriptBuf fails { StoreError } {
     if cur.offset >= buf.len { fail StoreError.CorruptSegment }
     let tag = buf[cur.offset]
     cur.offset = cur.offset + 1u64
@@ -490,7 +435,7 @@ priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf
         arr[23u64] = 0x88u8
         arr[24u64] = 0xacu8
         cur.offset = cur.offset + 20u64
-        return ScriptBuf.Inline { len: 25u8, bytes: arr }
+        return btc.wire.ScriptBuf { inline_len: 25u8, inline_bytes: arr, heap: Vec.new<u8>() }
     } else if tag == 0x01u8 {
         if cur.remaining(buf) < 20u64 { fail StoreError.CorruptSegment }
         let arr: [u8; 34] = [0u8; 34]
@@ -499,7 +444,7 @@ priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf
         for i in 0u64..20u64 { arr[2u64 + i] = buf[cur.offset + i] }
         arr[22u64] = 0x87u8
         cur.offset = cur.offset + 20u64
-        return ScriptBuf.Inline { len: 23u8, bytes: arr }
+        return btc.wire.ScriptBuf { inline_len: 23u8, inline_bytes: arr, heap: Vec.new<u8>() }
     } else if tag == 0x02u8 {
         if cur.remaining(buf) < 20u64 { fail StoreError.CorruptSegment }
         let arr: [u8; 34] = [0u8; 34]
@@ -507,7 +452,7 @@ priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf
         arr[1u64] = 0x14u8
         for i in 0u64..20u64 { arr[2u64 + i] = buf[cur.offset + i] }
         cur.offset = cur.offset + 20u64
-        return ScriptBuf.Inline { len: 22u8, bytes: arr }
+        return btc.wire.ScriptBuf { inline_len: 22u8, inline_bytes: arr, heap: Vec.new<u8>() }
     } else if tag == 0x03u8 {
         if cur.remaining(buf) < 32u64 { fail StoreError.CorruptSegment }
         let arr: [u8; 34] = [0u8; 34]
@@ -515,7 +460,7 @@ priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf
         arr[1u64] = 0x20u8
         for i in 0u64..32u64 { arr[2u64 + i] = buf[cur.offset + i] }
         cur.offset = cur.offset + 32u64
-        return ScriptBuf.Inline { len: 34u8, bytes: arr }
+        return btc.wire.ScriptBuf { inline_len: 34u8, inline_bytes: arr, heap: Vec.new<u8>() }
     } else if tag == 0x04u8 {
         if cur.remaining(buf) < 32u64 { fail StoreError.CorruptSegment }
         let arr: [u8; 34] = [0u8; 34]
@@ -523,13 +468,13 @@ priv fn read_compressed_script(buf: [u8], mut cur: btc.wire.Cursor) -> ScriptBuf
         arr[1u64] = 0x20u8
         for i in 0u64..32u64 { arr[2u64 + i] = buf[cur.offset + i] }
         cur.offset = cur.offset + 32u64
-        return ScriptBuf.Inline { len: 34u8, bytes: arr }
+        return btc.wire.ScriptBuf { inline_len: 34u8, inline_bytes: arr, heap: Vec.new<u8>() }
     } else if tag == 0x05u8 {
         let spk_len = read_uvarint(buf, mut cur)?
         if spk_len > btc.wire.MAX_BLOCK_SERIALIZED_SIZE || cur.remaining(buf) < spk_len {
             fail StoreError.CorruptSegment
         }
-        let spk = ScriptBuf.from_slice(buf[cur.offset..cur.offset + spk_len])
+        let spk = btc.wire.ScriptBuf.from_slice(buf[cur.offset..cur.offset + spk_len])
         cur.offset = cur.offset + spk_len
         return spk
     }
@@ -1115,13 +1060,15 @@ priv fn vec_contains_u64(v: [u64], x: u64) -> bool {
 priv fn hot_delta_approx_bytes(d: HotDelta) -> u64 {
     // Includes ~2x factor for `std.Map` open-addressed bucket table (~50% load factor).
     match d {
-        HotDelta.Put(e) => match e.script_pubkey {
-            ScriptBuf.Inline { .. } => 288u64,
-            ScriptBuf.Heap(v) => 288u64 + v.len() + 32u64,
+        HotDelta.Put(e) => if e.script_pubkey.is_heap() {
+            320u64 + e.script_pubkey.heap.len() + 32u64
+        } else {
+            320u64
         },
-        HotDelta.Restore(e) => match e.script_pubkey {
-            ScriptBuf.Inline { .. } => 288u64,
-            ScriptBuf.Heap(v) => 288u64 + v.len() + 32u64,
+        HotDelta.Restore(e) => if e.script_pubkey.is_heap() {
+            320u64 + e.script_pubkey.heap.len() + 32u64
+        } else {
+            320u64
         },
         HotDelta.Spent { .. } => 224u64,
     }

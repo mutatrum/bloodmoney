@@ -141,7 +141,7 @@ pub fn build_signet_txs(
         modified_cb.outputs[cidx].script_pubkey.view_of(),
     )
     if found {
-        modified_cb.outputs[cidx].script_pubkey = move cleared
+        modified_cb.outputs[cidx].script_pubkey = btc.wire.ScriptBuf.from_vec(move cleared)
     }
 
     let spend_script_sig = Vec.new<u8>()
@@ -191,10 +191,8 @@ pub fn build_signet_txs(
         sequence: 0u32,
         witness: Vec.new<Vec<u8>>(),
     })
-    let chal_vec = Vec.with_capacity<u8>(challenge.len)
-    for i in 0u64..challenge.len { chal_vec.push(challenge[i]) }
     let to_spend_out = Vec.new<btc.wire.TxOut>()
-    to_spend_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: move chal_vec })
+    to_spend_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: btc.wire.ScriptBuf.from_slice(challenge) })
     let tx_to_spend = btc.wire.Tx {
         version: 0i32,
         inputs: to_spend_in,
@@ -212,7 +210,7 @@ pub fn build_signet_txs(
     let op_ret = Vec.new<u8>()
     op_ret.push(0x6au8) // OP_RETURN
     let spending_out = Vec.new<btc.wire.TxOut>()
-    spending_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: move op_ret })
+    spending_out.push(btc.wire.TxOut { value: 0i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move op_ret) })
     let tx_spending = btc.wire.Tx {
         version: 0i32,
         inputs: spending_in,

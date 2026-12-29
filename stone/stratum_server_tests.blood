@@ -41,7 +41,7 @@ test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, 
             value: 100_000i64,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk_op1.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(spk_op1.view_of()),
         })
         let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
         let ss = Vec.new<u8>()
@@ -49,7 +49,7 @@ test "StratumServer end-to-end Register, SetTarget, MiningJob, PoW SubmitShare, 
         let ins = Vec.new<btc.wire.TxIn>()
         ins.push(btc.wire.TxIn { prevout: op, script_sig: move ss, sequence: 0xffff_ffffu32, witness: Vec.new<Vec<u8>>() })
         let outs = Vec.new<btc.wire.TxOut>()
-        outs.push(btc.wire.TxOut { value: 95_000i64, script_pubkey: spk_op1.clone() })
+        outs.push(btc.wire.TxOut { value: 95_000i64, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_op1.view_of()) })
         let tx = btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time: 0u32 }
         let _ = mp.accept_tx(tx, cs, btc.bloodtest.ScriptFlags.genesis(), (params.genesis.time + 10u32).to_u64())?
         assert mp.len() == 1u64

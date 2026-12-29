@@ -116,7 +116,7 @@ test "BIP152 live tip-following reconstructs compact blocks from mempool and Blo
             value: 60_000i64,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(spk.view_of()),
         }
         cs.utxo.put(op_a, u_entry.clone())
         cs.utxo.put(op_b, move u_entry)

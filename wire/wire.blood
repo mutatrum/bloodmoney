@@ -159,10 +159,23 @@ pub fn read_var_bytes(buf: [u8], mut cur: Cursor, max_len: u64) -> Vec<u8> fails
     let len = read_compact_size(buf, mut cur)?
     if len > max_len { fail WireError.LimitExceeded }
     if cur.remaining(buf) < len { fail WireError.UnexpectedEof }
+    if len == 0u64 { return Vec.new<u8>() }
     let o = cur.offset
     let v = buf[o..o + len].to_vec()
     cur.offset = o + len
     v
+}
+
+/// Reads a CompactSize-prefixed script directly into inline `ScriptBuf` (zero heap allocation
+/// for all standard `<= 34B` scripts: P2WPKH, P2SH, P2PKH, P2WSH, P2TR).
+pub fn read_var_script(buf: [u8], mut cur: Cursor, max_len: u64) -> ScriptBuf fails { WireError } {
+    let len = read_compact_size(buf, mut cur)?
+    if len > max_len { fail WireError.LimitExceeded }
+    if cur.remaining(buf) < len { fail WireError.UnexpectedEof }
+    let o = cur.offset
+    let sb = ScriptBuf.from_slice(buf[o..o + len])
+    cur.offset = o + len
+    sb
 }
 
 /// Writes a canonical Bitcoin CompactSize integer.

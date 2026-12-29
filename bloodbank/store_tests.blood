@@ -11,7 +11,7 @@ priv fn make_outpoint(id: u32, vout: u32) -> btc.wire.OutPoint {
 priv fn make_entry(val: i64, height: u32) -> UtxoEntry {
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1
-    UtxoEntry { value: val, height, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(spk.view_of()) }
+    UtxoEntry { value: val, height, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(spk.view_of()) }
 }
 
 test "GenUtxoStore hot churn, cold ReadMap flush, compaction, and crash-safe reload via MemFs" {
@@ -220,12 +220,12 @@ test "WSEG0002 round-trips all 5 Core-style compressed scripts plus raw >34B scr
         let raw_big = Vec.new<u8>()
         for i in 0u8..40u8 { raw_big.push(0xc0u8 + i) }
 
-        let e0 = UtxoEntry { value: 50_000_000i64, height: 100u32, is_coinbase: true, script_pubkey: ScriptBuf.from_slice(p2pkh.view_of()) }
-        let e1 = UtxoEntry { value: 123_456i64, height: 200u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2sh.view_of()) }
-        let e2 = UtxoEntry { value: 777i64, height: 500_000u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2wpkh.view_of()) }
-        let e3 = UtxoEntry { value: 9_999_999_999i64, height: 600_000u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2wsh.view_of()) }
-        let e4 = UtxoEntry { value: 21_000_000_000i64, height: 709_632u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(p2tr.view_of()) }
-        let e5 = UtxoEntry { value: 1i64, height: 800_000u32, is_coinbase: false, script_pubkey: ScriptBuf.from_slice(raw_big.view_of()) }
+        let e0 = UtxoEntry { value: 50_000_000i64, height: 100u32, is_coinbase: true, script_pubkey: btc.wire.ScriptBuf.from_slice(p2pkh.view_of()) }
+        let e1 = UtxoEntry { value: 123_456i64, height: 200u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2sh.view_of()) }
+        let e2 = UtxoEntry { value: 777i64, height: 500_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2wpkh.view_of()) }
+        let e3 = UtxoEntry { value: 9_999_999_999i64, height: 600_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2wsh.view_of()) }
+        let e4 = UtxoEntry { value: 21_000_000_000i64, height: 709_632u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2tr.view_of()) }
+        let e5 = UtxoEntry { value: 1i64, height: 800_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(raw_big.view_of()) }
 
         store.put(make_outpoint(1u32, 0u32), e0.clone())
         store.put(make_outpoint(2u32, 1u32), e1.clone())

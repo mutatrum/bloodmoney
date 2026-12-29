@@ -60,7 +60,7 @@ test "Live tip-following connects new blocks, performs automatic fork reorg, and
             value: 50_000i64,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(seed_spk.view_of()),
         })
         let live_tx = make_spend_tx(seed_op, 0x51u8, 45_000i64) // 5,000 sat fee
         let live_txid = live_tx.txid()

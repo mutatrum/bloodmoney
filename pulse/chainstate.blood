@@ -449,7 +449,7 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
                     value: outp.value,
                     height,
                     is_coinbase: false,
-                    script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
+                    script_pubkey: outp.script_pubkey.clone(),
                 }
                 if record_undo {
                     cs.utxo.put_new(op, new_entry.clone())
@@ -491,7 +491,7 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
                     value: outp.value,
                     height,
                     is_coinbase: true,
-                    script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
+                    script_pubkey: outp.script_pubkey.clone(),
                 }
                 if record_undo {
                     cs.utxo.put(op, new_entry.clone())
@@ -742,7 +742,7 @@ pub fn ChainState.connect_block(
                     value: outp.value,
                     height,
                     is_coinbase: false,
-                    script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
+                    script_pubkey: outp.script_pubkey.clone(),
                 }
                 cs.utxo.put(op, new_entry.clone())
                 ops.push(UndoOp.Created { op, entry: move new_entry })
@@ -818,7 +818,7 @@ pub fn ChainState.connect_block(
                     value: outp.value,
                     height,
                     is_coinbase: true,
-                    script_pubkey: btc.bloodbank.ScriptBuf.from_slice(outp.script_pubkey.view_of()),
+                    script_pubkey: outp.script_pubkey.clone(),
                 }
                 if record_undo {
                     cs.utxo.put(op, new_entry.clone())

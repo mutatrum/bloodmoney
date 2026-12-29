@@ -294,11 +294,11 @@ pub fn BlockTemplate.build_coinbase(
     let outputs = Vec.new<btc.wire.TxOut>()
     outputs.push(btc.wire.TxOut {
         value: tpl.coinbase_value,
-        script_pubkey: payout_script.to_vec(),
+        script_pubkey: btc.wire.ScriptBuf.from_slice(payout_script),
     })
     outputs.push(btc.wire.TxOut {
         value: 0i64,
-        script_pubkey: tpl.default_witness_commitment.clone(),
+        script_pubkey: btc.wire.ScriptBuf.from_slice(tpl.default_witness_commitment.view_of()),
     })
 
     btc.wire.Tx {

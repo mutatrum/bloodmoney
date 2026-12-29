@@ -978,13 +978,11 @@ pub fn ShIndex.index_block(
 
         let tx_sh_seen = Map.new<uint.U256, bool>()
         for outp in tx.outputs {
-            if outp.script_pubkey.is_empty()
-                || outp.script_pubkey[0u64] == 0x6au8
-                || outp.script_pubkey.len() > 10_000u64
-            {
+            let spk = outp.script_pubkey.view_of()
+            if spk.len == 0u64 || spk[0u64] == 0x6au8 || spk.len > 10_000u64 {
                 continue
             }
-            let sh = electrum_scripthash(outp.script_pubkey.view_of())
+            let sh = electrum_scripthash(spk)
             let k12 = sh_key12(sh)
             if tx_sh_seen.get_view(k12) is .None {
                 let _ = tx_sh_seen.insert(k12, true)
@@ -1263,7 +1261,7 @@ pub fn ShIndex.catch_up_from_archive(
                                 let pti = cand.tx_pos.to_u64()
                                 if pti < pblk.txs.len() && pblk.txs[pti].txid() == inp.prevout.txid {
                                     if vout_i < pblk.txs[pti].outputs.len() {
-                                        spks.push(pblk.txs[pti].outputs[vout_i].script_pubkey.clone())
+                                        spks.push(pblk.txs[pti].outputs[vout_i].script_pubkey.to_vec())
                                     }
                                     break
                                 }
@@ -1277,7 +1275,7 @@ pub fn ShIndex.catch_up_from_archive(
                     let outp = tx.outputs[vi]
                     if !outp.script_pubkey.is_empty() {
                         let op_key = OutPointKey.from_outpoint(btc.wire.OutPoint { txid, vout: vi.to_u32() })
-                        let _ = utxo_spk.insert(op_key, outp.script_pubkey.clone())
+                        let _ = utxo_spk.insert(op_key, outp.script_pubkey.to_vec())
                     }
                 }
             }

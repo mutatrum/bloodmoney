@@ -496,13 +496,13 @@ priv fn collect_scripthash_history(
         }
         if !touches {
             for inp in me.tx.inputs {
-                let p_spk: Option<Vec<u8>> = match mempool.entries.get_view(uint.U256.from_le_bytes(inp.prevout.txid)) {
+                let p_spk: Option<btc.wire.ScriptBuf> = match mempool.entries.get_view(uint.U256.from_le_bytes(inp.prevout.txid)) {
                     .Some(pe) => {
                         let vi = inp.prevout.vout.to_u64()
                         if vi < pe.tx.outputs.len() { .Some(pe.tx.outputs[vi].script_pubkey.clone()) } else { .None }
                     },
                     .None => match try chainstate.utxo.get(inp.prevout) {
-                        .Ok(.Some(ue)) => .Some(ue.script_pubkey.to_vec()),
+                        .Ok(.Some(ue)) => .Some(ue.script_pubkey.clone()),
                         _ => .None,
                     },
                 }

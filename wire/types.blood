@@ -69,6 +69,113 @@ pub fn OutPoint.is_null(o: OutPoint) -> bool {
     true
 }
 
+/// Inline small-buffer script storage: avoids heap allocation for all standard scripts
+/// (P2WPKH=22B, P2SH=23B, P2PKH=25B, P2WSH=34B, P2TR=34B), falling back to `Vec<u8>`
+/// only for scripts longer than 34 bytes.
+pub const INLINE_SCRIPT_MAX: u64 = 34u64
+priv const SCRIPT_HEAP_TAG: u8 = 255u8
+
+@derive(std.Eq, std.Show)
+pub struct ScriptBuf {
+    pub inline_len: u8,
+    pub inline_bytes: [u8; 34],
+    pub heap: Vec<u8>,
+}
+
+pub fn ScriptBuf.empty() -> ScriptBuf {
+    ScriptBuf {
+        inline_len: 0u8,
+        inline_bytes: [0u8; 34],
+        heap: Vec.new<u8>(),
+    }
+}
+
+pub fn ScriptBuf.from_slice(s: [u8]) -> ScriptBuf {
+    if s.len <= INLINE_SCRIPT_MAX {
+        let arr: [u8; 34] = [0u8; 34]
+        for i in 0u64..s.len {
+            arr[i] = s[i]
+        }
+        ScriptBuf {
+            inline_len: s.len.to_u8(),
+            inline_bytes: arr,
+            heap: Vec.new<u8>(),
+        }
+    } else {
+        let v = Vec.with_capacity<u8>(s.len)
+        for i in 0u64..s.len {
+            v.push(s[i])
+        }
+        ScriptBuf {
+            inline_len: SCRIPT_HEAP_TAG,
+            inline_bytes: [0u8; 34],
+            heap: move v,
+        }
+    }
+}
+
+pub fn ScriptBuf.from_vec(move v: Vec<u8>) -> ScriptBuf {
+    if v.len() <= INLINE_SCRIPT_MAX {
+        let arr: [u8; 34] = [0u8; 34]
+        let n = v.len()
+        for i in 0u64..n {
+            arr[i] = v[i]
+        }
+        ScriptBuf {
+            inline_len: n.to_u8(),
+            inline_bytes: arr,
+            heap: Vec.new<u8>(),
+        }
+    } else {
+        ScriptBuf {
+            inline_len: SCRIPT_HEAP_TAG,
+            inline_bytes: [0u8; 34],
+            heap: move v,
+        }
+    }
+}
+
+pub fn ScriptBuf.len(sb: ScriptBuf) -> u64 {
+    if sb.inline_len <= 34u8 {
+        sb.inline_len.to_u64()
+    } else {
+        sb.heap.len()
+    }
+}
+
+pub fn ScriptBuf.is_empty(sb: ScriptBuf) -> bool {
+    sb.len() == 0u64
+}
+
+pub fn ScriptBuf.is_heap(sb: ScriptBuf) -> bool {
+    sb.inline_len == SCRIPT_HEAP_TAG
+}
+
+pub fn ScriptBuf.view_of(sb: ScriptBuf) -> [u8] from { sb } {
+    if sb.inline_len <= 34u8 {
+        sb.inline_bytes[0u64..sb.inline_len.to_u64()]
+    } else {
+        sb.heap.view_of()
+    }
+}
+
+pub fn ScriptBuf.write_var_bytes(sb: ScriptBuf, mut out: std.bytes.Bytes) {
+    write_var_bytes(mut out, sb.view_of())
+}
+
+pub fn ScriptBuf.to_vec(sb: ScriptBuf) -> Vec<u8> {
+    if sb.inline_len <= 34u8 {
+        let n = sb.inline_len.to_u64()
+        let v = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            v.push(sb.inline_bytes[i])
+        }
+        v
+    } else {
+        sb.heap.clone()
+    }
+}
+
 /// Transaction input (with optional BIP141 witness stack).
 @derive(std.Eq, std.Show)
 pub struct TxIn {
@@ -82,7 +189,7 @@ pub struct TxIn {
 @derive(std.Eq, std.Show)
 pub struct TxOut {
     pub value: i64,
-    pub script_pubkey: Vec<u8>,
+    pub script_pubkey: ScriptBuf,
 }
 
 /// Bitcoin transaction (legacy or BIP141 SegWit).
@@ -120,7 +227,7 @@ priv fn decode_txin(buf: [u8], mut cur: Cursor) -> TxIn fails { WireError } {
 
 priv fn decode_txout(buf: [u8], mut cur: Cursor) -> TxOut fails { WireError } {
     let value = read_i64_le(buf, mut cur)?
-    let script_pubkey = read_var_bytes(buf, mut cur, MAX_BLOCK_SERIALIZED_SIZE)?
+    let script_pubkey = read_var_script(buf, mut cur, MAX_BLOCK_SERIALIZED_SIZE)?
     TxOut { value, script_pubkey }
 }
 

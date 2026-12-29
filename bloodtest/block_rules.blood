@@ -55,7 +55,7 @@ pub struct SpentCoin {
     pub value: i64,
     pub height: u32,
     pub is_coinbase: bool,
-    pub script_pubkey: Vec<u8>,
+    pub script_pubkey: btc.wire.ScriptBuf,
 }
 
 /// Computes the Bitcoin block subsidy at `height` (halving every `halving_interval`,

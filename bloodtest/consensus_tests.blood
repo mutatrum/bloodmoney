@@ -10,7 +10,7 @@ priv fn make_dummy_tx(version: i32, lock_time: u32, sequence: u32, move script_s
         witness,
     })
     let outputs = Vec.new<btc.wire.TxOut>()
-    outputs.push(btc.wire.TxOut { value: 50_000i64, script_pubkey: Vec.new<u8>() })
+    outputs.push(btc.wire.TxOut { value: 50_000i64, script_pubkey: btc.wire.ScriptBuf.empty() })
     btc.wire.Tx { version, inputs, outputs, lock_time }
 }
 
@@ -48,7 +48,7 @@ test "block subsidy, BIP34 height, and mainnet genesis context-free block check"
         value: 60_000i64,
         height: 100u32,
         is_coinbase: true,
-        script_pubkey: Vec.new<u8>(),
+        script_pubkey: btc.wire.ScriptBuf.empty(),
     })
     let immature = try check_tx_inputs(tx, 199u32, coins.view_of())
     assert immature is .Err(BlockRuleError.ImmatureCoinbaseSpend)
@@ -113,7 +113,7 @@ test "Script VM: P2SH, P2WSH, CLTV, CSV, disabled opcodes, and NULLDUMMY" {
 
     let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move sig_p2sh, Vec.new<Vec<u8>>())
     let coins1 = Vec.new<SpentCoin>()
-    coins1.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move spk_p2sh })
+    coins1.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk_p2sh) })
 
     provide { Sigs.Fake } {
         verify_script(tx1, 0u64, coins1.view_of(), flags)?
@@ -130,7 +130,7 @@ test "Script VM: P2SH, P2WSH, CLTV, CSV, disabled opcodes, and NULLDUMMY" {
     wit2.push(move ws)
     let tx2 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit2)
     let coins2 = Vec.new<SpentCoin>()
-    coins2.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move spk_p2wsh })
+    coins2.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk_p2wsh) })
 
     provide { Sigs.Fake } {
         verify_script(tx2, 0u64, coins2.view_of(), flags)?
@@ -140,7 +140,7 @@ test "Script VM: P2SH, P2WSH, CLTV, CSV, disabled opcodes, and NULLDUMMY" {
     let disabled_spk = std.enc.hex_decode_vec("00637e6851")?
     let tx3 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
     let coins3 = Vec.new<SpentCoin>()
-    coins3.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move disabled_spk })
+    coins3.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move disabled_spk) })
     provide { Sigs.Fake } {
         let r = try verify_script(tx3, 0u64, coins3.view_of(), flags)
         assert r is .Err(ScriptError.DisabledOpcode)
@@ -149,7 +149,7 @@ test "Script VM: P2SH, P2WSH, CLTV, CSV, disabled opcodes, and NULLDUMMY" {
     // 4. CLTV: locktime=500 requires tx.lock_time >= 500 and sequence != 0xffffffff.
     let cltv_spk = std.enc.hex_decode_vec("02f401b17551")? // <500> OP_CLTV OP_DROP OP_1
     let coins4 = Vec.new<SpentCoin>()
-    coins4.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move cltv_spk })
+    coins4.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move cltv_spk) })
     let tx4_bad = make_dummy_tx(2i32, 499u32, 0xffff_fffeu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
     let tx4_ok = make_dummy_tx(2i32, 500u32, 0xffff_fffeu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
     provide { Sigs.Fake } {
@@ -163,7 +163,7 @@ test "Script VM: P2SH, P2WSH, CLTV, CSV, disabled opcodes, and NULLDUMMY" {
     nd_flags.dersig = false
     let ms_spk = std.enc.hex_decode_vec("51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae")?
     let coins5 = Vec.new<SpentCoin>()
-    coins5.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move ms_spk })
+    coins5.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move ms_spk) })
     let sig_bad_dummy = std.enc.hex_decode_vec("510101")? // dummy=0x01 (non-empty), sig=0x01
     let sig_ok_dummy = std.enc.hex_decode_vec("000101")?  // dummy=empty, sig=0x01
     let tx5_bad = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move sig_bad_dummy, Vec.new<Vec<u8>>())
@@ -204,7 +204,7 @@ test "Taproot v1 script-path spend verifies real BIP341 tweak and Tapscript via 
     let tx0 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit0)
     let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit1)
     let coins = Vec.new<SpentCoin>()
-    coins.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move spk })
+    coins.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })
 
     provide { SecpNative } {
         let ctx = SecpContext.open()?
@@ -238,7 +238,7 @@ test "SigOp cost counting: legacy, P2SH, P2WPKH, P2WSH, P2SH-P2WPKH, Taproot" {
     let p2wpkh_spk = std.enc.hex_decode_vec("00140000000000000000000000000000000000000001")?
     let tx_wpkh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
     let coins_wpkh = Vec.new<SpentCoin>()
-    coins_wpkh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2wpkh_spk })
+    coins_wpkh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move p2wpkh_spk) })
     assert tx_sigop_cost(tx_wpkh, coins_wpkh.view_of(), flags) == 1u64
 
     // 3. Native P2WSH with OP_3 OP_CHECKMULTISIG witnessScript: witness sigops = 3 (scale 1).
@@ -247,7 +247,7 @@ test "SigOp cost counting: legacy, P2SH, P2WPKH, P2WSH, P2SH-P2WPKH, Taproot" {
     wit_wsh.push(s_ms.clone())
     let tx_wsh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit_wsh)
     let coins_wsh = Vec.new<SpentCoin>()
-    coins_wsh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2wsh_spk })
+    coins_wsh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move p2wsh_spk) })
     assert tx_sigop_cost(tx_wsh, coins_wsh.view_of(), flags) == 3u64
 
     // 4. P2SH spending redeemScript `OP_3 OP_CHECKMULTISIG`: 3 * 4 = 12.
@@ -255,21 +255,21 @@ test "SigOp cost counting: legacy, P2SH, P2WPKH, P2WSH, P2SH-P2WPKH, Taproot" {
     let ssig_p2sh = std.enc.hex_decode_vec("0253ae")? // push 2 bytes: OP_3 OP_CHECKMULTISIG
     let tx_p2sh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move ssig_p2sh, Vec.new<Vec<u8>>())
     let coins_p2sh = Vec.new<SpentCoin>()
-    coins_p2sh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: p2sh_spk.clone() })
+    coins_p2sh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2sh_spk.view_of()) })
     assert tx_sigop_cost(tx_p2sh, coins_p2sh.view_of(), flags) == 12u64
 
     // 5. P2SH-P2WPKH: redeemScript is `00 14 <20B>` -> 0 P2SH sigops + 1 witness sigop = 1.
     let ssig_p2sh_wpkh = std.enc.hex_decode_vec("1600140000000000000000000000000000000000000001")?
     let tx_p2sh_wpkh = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, move ssig_p2sh_wpkh, Vec.new<Vec<u8>>())
     let coins_p2sh_wpkh = Vec.new<SpentCoin>()
-    coins_p2sh_wpkh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2sh_spk })
+    coins_p2sh_wpkh.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move p2sh_spk) })
     assert tx_sigop_cost(tx_p2sh_wpkh, coins_p2sh_wpkh.view_of(), flags) == 1u64
 
     // 6. Taproot v1: 0 block sigop cost.
     let p2tr_spk = std.enc.hex_decode_vec("5120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3")?
     let tx_tr = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), Vec.new<Vec<u8>>())
     let coins_tr = Vec.new<SpentCoin>()
-    coins_tr.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: move p2tr_spk })
+    coins_tr.push(SpentCoin { value: 100_000i64, height: 1u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move p2tr_spk) })
     assert tx_sigop_cost(tx_tr, coins_tr.view_of(), flags) == 0u64
 }
 
@@ -280,7 +280,7 @@ test "BIP68 relative locktimes (height and 512s MTP)" {
         times.push(1_700_000_000u32 + h * 600u32)
     }
     let coins = Vec.new<SpentCoin>()
-    coins.push(SpentCoin { value: 50_000i64, height: 10u32, is_coinbase: false, script_pubkey: Vec.new<u8>() })
+    coins.push(SpentCoin { value: 50_000i64, height: 10u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.empty() })
 
     // 1. Height-based relative lock of 5 blocks (seq = 5): coin at height 10 -> valid at >= 15, invalid at 14.
     let tx_h = make_dummy_tx(2i32, 0u32, 5u32, Vec.new<u8>(), Vec.new<Vec<u8>>())
@@ -321,7 +321,7 @@ test "BIP342 Tapscript OP_SUCCESSx bypasses CleanStack and PushSize" {
     wit1.push(ctrl.clone())
     let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit1)
     let coins1 = Vec.new<SpentCoin>()
-    coins1.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: p2tr_spk.clone() })
+    coins1.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2tr_spk.view_of()) })
     provide { Sigs.Fake } {
         verify_script(tx1, 0u64, coins1.view_of(), flags)?
     }
@@ -339,7 +339,7 @@ test "BIP342 Tapscript OP_SUCCESSx bypasses CleanStack and PushSize" {
     wit2.push(ctrl.clone())
     let tx2 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit2)
     let coins2 = Vec.new<SpentCoin>()
-    coins2.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: p2tr_spk.clone() })
+    coins2.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2tr_spk.view_of()) })
     provide { Sigs.Fake } {
         verify_script(tx2, 0u64, coins2.view_of(), flags)?
     }
@@ -352,7 +352,7 @@ test "BIP342 Tapscript OP_SUCCESSx bypasses CleanStack and PushSize" {
     wit3.push(move ctrl)
     let tx3 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit3)
     let coins3 = Vec.new<SpentCoin>()
-    coins3.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: move p2tr_spk })
+    coins3.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move p2tr_spk) })
     provide { Sigs.Fake } {
         let r3 = try verify_script(tx3, 0u64, coins3.view_of(), flags)
         assert r3 is .Err(ScriptError.CleanStack)

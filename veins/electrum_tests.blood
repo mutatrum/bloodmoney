@@ -171,7 +171,7 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
             value: 60_000i64,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(seed_spk.view_of()),
         })
         let spend_tx = make_spend_tx(seed_op, 0x51u8, 55_000i64)
         let spend_txid = spend_tx.txid()

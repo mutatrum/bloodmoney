@@ -18,7 +18,7 @@ priv fn make_test_tx(
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1
     let outs = Vec.new<btc.wire.TxOut>()
-    outs.push(btc.wire.TxOut { value: out_value, script_pubkey: move spk })
+    outs.push(btc.wire.TxOut { value: out_value, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })
     btc.wire.Tx { version: 2i32, inputs: ins, outputs: outs, lock_time: 0u32 }
 }
 
@@ -32,7 +32,7 @@ priv fn seed_utxo(mut cs: btc.pulse.ChainState, txid_byte: u8, value: i64) -> bt
             value,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(spk.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(spk.view_of()),
         },
     )
     op

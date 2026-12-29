@@ -312,7 +312,7 @@ test "Bitcoin Core tx_valid.json (all valid tx and script vectors)" {
                                 value: amt,
                                 height: 1u32,
                                 is_coinbase: false,
-                                script_pubkey: parse_core_script(spk_asm)?,
+                                script_pubkey: btc.wire.ScriptBuf.from_vec(parse_core_script(spk_asm)?),
                             })
                             break
                         }
@@ -417,7 +417,7 @@ test "Bitcoin Core tx_invalid.json (all invalid tx and script vectors rejected)"
                                 value: amt,
                                 height: 1u32,
                                 is_coinbase: false,
-                                script_pubkey: parse_core_script(spk_asm)?,
+                                script_pubkey: btc.wire.ScriptBuf.from_vec(parse_core_script(spk_asm)?),
                             })
                             break
                         }
@@ -463,7 +463,7 @@ priv fn build_crediting_tx(spk: [u8], amount: i64) -> btc.wire.Tx {
         witness: Vec.new<Vec<u8>>(),
     })
     let outputs = Vec.new<btc.wire.TxOut>()
-    outputs.push(btc.wire.TxOut { value: amount, script_pubkey: spk.to_vec() })
+    outputs.push(btc.wire.TxOut { value: amount, script_pubkey: btc.wire.ScriptBuf.from_slice(spk) })
     btc.wire.Tx { version: 1i32, inputs, outputs, lock_time: 0u32 }
 }
 
@@ -476,7 +476,7 @@ priv fn build_spending_tx(credit: btc.wire.Tx, move sig: Vec<u8>, move wit: Vec<
         witness: move wit,
     })
     let outputs = Vec.new<btc.wire.TxOut>()
-    outputs.push(btc.wire.TxOut { value: amount, script_pubkey: Vec.new<u8>() })
+    outputs.push(btc.wire.TxOut { value: amount, script_pubkey: btc.wire.ScriptBuf.empty() })
     btc.wire.Tx { version: 1i32, inputs, outputs, lock_time: 0u32 }
 }
 
@@ -628,7 +628,7 @@ priv fn run_script_tests_file(path: str, min_expected: u64, ctx_raw: u64) -> str
                     if nv.as_u64() is .Some(n) {
                         spend.outputs.clear()
                         for _ in 0u64..n {
-                            spend.outputs.push(btc.wire.TxOut { value: amount, script_pubkey: Vec.new<u8>() })
+                            spend.outputs.push(btc.wire.TxOut { value: amount, script_pubkey: btc.wire.ScriptBuf.empty() })
                         }
                     }
                 }
@@ -639,7 +639,7 @@ priv fn run_script_tests_file(path: str, min_expected: u64, ctx_raw: u64) -> str
             value: amount,
             height: 1u32,
             is_coinbase: false,
-            script_pubkey: move spk_bytes,
+            script_pubkey: btc.wire.ScriptBuf.from_vec(move spk_bytes),
         })
 
         let res = try verify_script(spend, 0u64, coins.view_of(), flags)

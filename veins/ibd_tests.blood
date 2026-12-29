@@ -14,7 +14,7 @@ priv fn mine_ibd_block(prev_hash: [u8; 32], height: u32, time: u32) -> btc.wire.
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1
     let outputs = Vec.new<btc.wire.TxOut>()
-    outputs.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: move spk })
+    outputs.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })
     let cb = btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
     let txs = Vec.new<btc.wire.Tx>()
     txs.push(move cb)
@@ -377,7 +377,7 @@ priv fn mine_ibd_block_with_extra_tx(
     let spk = Vec.new<u8>()
     spk.push(0x51u8)
     let outputs = Vec.new<btc.wire.TxOut>()
-    outputs.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: move spk })
+    outputs.push(btc.wire.TxOut { value: 5_000_000_000i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })
     let cb = btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
     let txs = Vec.new<btc.wire.Tx>()
     txs.push(move cb)
@@ -422,7 +422,7 @@ priv fn make_spend_tx(prev_op: btc.wire.OutPoint, script_sig_byte: u8, value: i6
     let spk = Vec.new<u8>()
     spk.push(0x51u8) // OP_1
     let outputs = Vec.new<btc.wire.TxOut>()
-    outputs.push(btc.wire.TxOut { value, script_pubkey: move spk })
+    outputs.push(btc.wire.TxOut { value, script_pubkey: btc.wire.ScriptBuf.from_vec(move spk) })
     btc.wire.Tx { version: 2i32, inputs, outputs, lock_time: 0u32 }
 }
 
@@ -490,7 +490,7 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
             value: 1000i64,
             height: 0u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(seed_spk.view_of()),
         })
 
         let (c1, s1) = std.sim.SimNet.pair()?
@@ -542,7 +542,7 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
             value: 1000i64,
             height: 0u32,
             is_coinbase: false,
-            script_pubkey: btc.bloodbank.ScriptBuf.from_slice(seed_spk.view_of()),
+            script_pubkey: btc.wire.ScriptBuf.from_slice(seed_spk.view_of()),
         })
 
         let (c2, s2) = std.sim.SimNet.pair()?
