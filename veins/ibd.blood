@@ -163,6 +163,13 @@ pub fn ibd_sync_on_fd(
     // Phase 1: Headers-first sync.
     let headers_synced = 0u64
     let rounds = 0u64
+    let hdr_start_ns = std.sys.Clock.now()
+    let last_hdr_log_ns = hdr_start_ns
+    if cfg.progress_every > 0u64 && cfg.max_header_rounds > 0u64 {
+        std.sys.Stdio.write_out(
+            "[headers] syncing from height=${header_chain.tip_height()} (peer_height=${_peer_ver.start_height})\n"
+        )?
+    }
     while rounds < cfg.max_header_rounds {
         let locators = header_chain.block_locator()
         send_msg(
@@ -198,10 +205,30 @@ pub fn ibd_sync_on_fd(
         if headers_synced > 0u64 && cfg.headers_path != "" && (rounds % 50u64) == 0u64 {
             header_chain.save_to_file(cfg.headers_path)?
         }
+        if cfg.progress_every > 0u64 && headers_synced > 0u64 {
+            let now_log = std.sys.Clock.now()
+            if now_log >= last_hdr_log_ns + 2_000_000_000u64 {
+                let elapsed_ms = (now_log - hdr_start_ns) / 1_000_000u64
+                let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+                let hdr_per_s = (headers_synced * 1000u64) / eff_ms
+                std.sys.Stdio.write_out(
+                    "[headers] height=${header_chain.tip_height()} (+${headers_synced} headers, ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
+                )?
+                last_hdr_log_ns = now_log
+            }
+        }
         if batch_len < MAX_HEADERS_PER_MSG { break }
     }
     if headers_synced > 0u64 && cfg.headers_path != "" {
         header_chain.save_to_file(cfg.headers_path)?
+    }
+    if headers_synced > 0u64 && cfg.progress_every > 0u64 {
+        let elapsed_ms = (std.sys.Clock.now() - hdr_start_ns) / 1_000_000u64
+        let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+        let hdr_per_s = (headers_synced * 1000u64) / eff_ms
+        std.sys.Stdio.write_out(
+            "[headers] synced to height=${header_chain.tip_height()} (+${headers_synced} headers, ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
+        )?
     }
 
     // Phase 2: Height-window block download with out-of-order reorder buffer.
