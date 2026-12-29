@@ -12,43 +12,15 @@ pub const MSG_WTX: u32 = 5u32
 pub const MSG_WITNESS_TX: u32 = 0x4000_0001u32
 pub const MSG_WITNESS_BLOCK: u32 = 0x4000_0002u32
 
-/// Formats Unix epoch nanoseconds as `HH:MM:SS.mmm` UTC (compact millisecond log prefix).
-pub fn format_utc_hms_ms(wall_ns: i64) -> str {
-    let total_ms = if wall_ns > 0i64 { (wall_ns / 1_000_000i64).to_u64() } else { 0u64 }
-    let ms = total_ms % 1000u64
-    let total_s = total_ms / 1000u64
-    let sec = total_s % 60u64
-    let min = (total_s / 60u64) % 60u64
-    let hr = (total_s / 3600u64) % 24u64
-    let buf = Vec.with_capacity<u8>(12u64)
-    buf.push(0x30u8 + (hr / 10u64).to_u8())
-    buf.push(0x30u8 + (hr % 10u64).to_u8())
-    buf.push(0x3au8) // ':'
-    buf.push(0x30u8 + (min / 10u64).to_u8())
-    buf.push(0x30u8 + (min % 10u64).to_u8())
-    buf.push(0x3au8) // ':'
-    buf.push(0x30u8 + (sec / 10u64).to_u8())
-    buf.push(0x30u8 + (sec % 10u64).to_u8())
-    buf.push(0x2eu8) // '.'
-    buf.push(0x30u8 + (ms / 100u64).to_u8())
-    buf.push(0x30u8 + ((ms / 10u64) % 10u64).to_u8())
-    buf.push(0x30u8 + (ms % 10u64).to_u8())
-    match try std.text.from_utf8(buf) {
-        .Ok(s) => s,
-        .Err(_) => "00:00:00.000",
-    }
+/// Writes `<msg>\n` to stdout (systemd-journald already records microsecond timestamps).
+pub fn log_ts_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
 }
 
-/// Writes `HH:MM:SS.mmm <msg>\n` to stdout.
-pub fn log_ts_line(msg: str) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let ts = format_utc_hms_ms(std.sys.Clock.wall().ns)
-    std.sys.Stdio.write_out("$ts $msg\n")?
-}
-
-/// Best-effort `HH:MM:SS.mmm <msg>\n` write to stdout (ignoring `IoError`).
-pub fn log_ts_quiet(msg: str) needs { std.sys.Clock, std.sys.Stdio } {
+/// Best-effort `<msg>\n` write to stdout (ignoring `IoError`).
+pub fn log_ts_quiet(msg: str) needs { std.sys.Stdio } {
     let _ = try {
-        log_ts_line(msg)?
+        std.sys.Stdio.write_out("$msg\n")?
         true
     } catch {
         std.sys.IoError { .. } => false,
