@@ -870,8 +870,8 @@ priv fn write_cold_segment(
 ) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let count = items.len()
     // Group outputs by txid in O(N) using index lists.
-    let tx_to_group = Map.with_capacity<uint.U256, u64>(count / 2u64)
-    let groups = Vec.with_capacity<Vec<u64>>(count / 2u64)
+    let tx_to_group = Map.with_capacity<uint.U256, u64>(count)
+    let groups = Vec.with_capacity<Vec<u64>>(count)
     for i in 0u64..count {
         let tx = items[i].key.txid
         match tx_to_group.get_view(tx) {
@@ -1986,7 +1986,7 @@ pub fn GenUtxoStore.flush_defer_compact(
     let has_bg = !store.compacting_ids.is_empty()
     let new_puts = Vec.new<KeyedEntry>()
     let prev_hot_len = store.hot.len()
-    let next_hot_cap = if prev_hot_len > 1024u64 { prev_hot_len } else { 0u64 }
+    let next_hot_cap = if prev_hot_len > 1024u64 { (prev_hot_len * 5u64) / 4u64 } else { 0u64 }
     let old_hot = std.mem.replace(mut store.hot, Map.with_capacity<OutPointKey, HotDelta>(next_hot_cap))
     store.hot_bytes = 0u64
     for (key, delta) in move old_hot.into_entries() {
