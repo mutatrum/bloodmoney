@@ -54,7 +54,7 @@ priv fn read_mem_available_mb() -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
-/// Auto-sizes memory budget to 25% of Linux `MemAvailable` (clamped to 128..4096 MiB),
+/// Auto-sizes memory budget to 25% of Linux `MemAvailable` (clamped to 128..32768 MiB),
 /// balancing hot-tier absorption against leaving 75% of RAM for OS `mmap` page cache.
 priv fn auto_mem_mb() -> u64 needs { std.sys.Fs } {
     match read_mem_available_mb() {
@@ -62,8 +62,8 @@ priv fn auto_mem_mb() -> u64 needs { std.sys.Fs } {
             let target = avail_mb / 4u64
             if target < 128u64 {
                 128u64
-            } else if target > 4096u64 {
-                4096u64
+            } else if target > 32_768u64 {
+                32_768u64
             } else {
                 target
             }
@@ -238,7 +238,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
 
-            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 25% of Linux MemAvailable, 128..4096 MiB):
+            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 25% of Linux MemAvailable, 128..32768 MiB):
             //   Without Electrum: 80% `utxo.hot`, 20% `raw_reorder`
             //   With Electrum:    60% `utxo.hot`, 20% `raw_reorder`, 20% `shindex.hot`
             let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
