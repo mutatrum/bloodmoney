@@ -945,9 +945,14 @@ priv fn ibd_sync_multi_core(
         let alive_count = 0u64
         for i in 0u64..peers.len() {
             if !peers[i].alive { continue }
+            let stall_limit = if peers[i].blocks_delivered == 0u64 {
+                10_000_000_000u64 // 10s fast eviction for unproven probe peers
+            } else {
+                PEER_STALL_TIMEOUT_NS
+            }
             if !peers[i].in_flight.is_empty()
                 && now_ns > peers[i].last_recv_ns
-                && (now_ns - peers[i].last_recv_ns) > PEER_STALL_TIMEOUT_NS
+                && (now_ns - peers[i].last_recv_ns) > stall_limit
             {
                 peers[i].alive = false
                 if use_poller { deregister_quiet(mut poller, peers[i].fd) }
@@ -1149,12 +1154,18 @@ priv fn ibd_sync_multi_core(
         let refill_at = per_peer_win / 2u64
         for i in 0u64..peers.len() {
             if !peers[i].alive { continue }
-            if peers[i].in_flight.len() > refill_at { continue }
+            // Cap unproven newly connected peers (`blocks_delivered == 0`) to 1 probe block
+            // in adaptive multi-peer mode so a deadbeat/maxuploadtarget/spy peer can stall
+            // at most 1 block (hedged in 3s).
+            let probe_mode = cfg.batch_window == 0u64 && peers.len() >= 4u64 && peers[i].blocks_delivered == 0u64
+            let peer_win = if probe_mode { 1u64 } else { per_peer_win }
+            let peer_refill = if probe_mode { 0u64 } else { refill_at }
+            if peers[i].in_flight.len() > peer_refill { continue }
             if raw_reorder.len() >= max_reorder { break }
             if cfg.reorder_budget_bytes > 0u64 && reorder_bytes >= cfg.reorder_budget_bytes { break }
 
-            let want_n = if per_peer_win > peers[i].in_flight.len() {
-                per_peer_win - peers[i].in_flight.len()
+            let want_n = if peer_win > peers[i].in_flight.len() {
+                peer_win - peers[i].in_flight.len()
             } else {
                 0u64
             }
