@@ -396,11 +396,15 @@ priv fn log_multi_ibd_progress(
     chainstate: btc.pulse.ChainState,
     blocks_connected: u64,
     total_txs: u64,
+    total_ins: u64,
+    total_raw_bytes: u64,
     alive_peers: u64,
     start_ns: u64,
     mut last_log_ns: u64,
     mut last_log_blocks: u64,
     mut last_log_txs: u64,
+    mut last_log_ins: u64,
+    mut last_log_bytes: u64,
 ) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let now_ns = std.sys.Clock.now()
     let elapsed_ms = if now_ns > start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 1u64 }
@@ -411,18 +415,26 @@ priv fn log_multi_ibd_progress(
     let eff_win_ms = if win_ms == 0u64 { 1u64 } else { win_ms }
     let win_blks = blocks_connected - last_log_blocks
     let win_txs = total_txs - last_log_txs
+    let win_ins = total_ins - last_log_ins
+    let win_bytes = total_raw_bytes - last_log_bytes
     let blk_per_s = (win_blks * 1000u64) / eff_win_ms
     let tx_per_s = (win_txs * 1000u64) / eff_win_ms
+    let in_per_s = (win_ins * 1000u64) / eff_win_ms
+    let mb_tenths = (win_bytes * 10u64) / (eff_win_ms * 1000u64)
+    let mb_whole = mb_tenths / 10u64
+    let mb_frac = mb_tenths % 10u64
     last_log_ns = now_ns
     last_log_blocks = blocks_connected
     last_log_txs = total_txs
+    last_log_ins = total_ins
+    last_log_bytes = total_raw_bytes
 
     let cold_live = 0u64
     for s in 0u64..chainstate.utxo.segments.len() {
         cold_live = cold_live + (chainstate.utxo.segments[s].count - chainstate.utxo.segments[s].spent_count)
     }
     std.sys.Stdio.write_out(
-        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s, avg ${avg_tx_s}) peers=$alive_peers hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms\n"
+        "[ibd] height=${chainstate.tip_height} blocks=$blocks_connected txs=$total_txs (${blk_per_s} blk/s, ${tx_per_s} tx/s, ${in_per_s} in/s, ${mb_whole}.${mb_frac} MB/s, avg ${avg_tx_s}) peers=$alive_peers hot=${chainstate.utxo.hot.len()} cold_segs=${chainstate.utxo.segments.len()} cold_live=$cold_live elapsed=${elapsed_ms}ms\n"
     )?
 }
 
@@ -890,10 +902,14 @@ priv fn ibd_sync_multi_core(
     let next_assign = next_height
     let blocks_connected = 0u64
     let total_txs = 0u64
+    let total_ins = 0u64
+    let total_raw_bytes = 0u64
     let start_ns = std.sys.Clock.now()
     let last_log_ns = start_ns
     let last_log_blocks = 0u64
     let last_log_txs = 0u64
+    let last_log_ins = 0u64
+    let last_log_bytes = 0u64
     let base_hot_bytes_limit = chainstate.utxo.hot_bytes_limit
     let mem_throttled = false
     let head_wait_since_ns = start_ns
@@ -1326,7 +1342,7 @@ priv fn ibd_sync_multi_core(
             // Prefetch all cold-segment inputs across the entire 8-block batch in ONE parallel pass!
             let batch_prefetched = chainstate.prefetch_cold_batch(prechecked_blocks.view_of())?
             let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
-            let batch_tx_counts = Vec.with_capacity<u64>(prechecked_blocks.len())
+            let batch_stats = Vec.with_capacity<(u64, u64, u64)>(prechecked_blocks.len())
             let saved_max_undo = chainstate.max_undo
             for bi in 0u64..prechecked_blocks.len() {
                 let h_u64 = target_connect + bi
@@ -1339,7 +1355,13 @@ priv fn ibd_sync_multi_core(
                 } else {
                     saved_max_undo
                 }
-                batch_tx_counts.push(prechecked_blocks[bi].block.txs.len())
+                let blk_txs = prechecked_blocks[bi].block.txs.len()
+                let blk_ins = 0u64
+                for ti in 1u64..blk_txs {
+                    blk_ins = blk_ins + prechecked_blocks[bi].block.txs[ti].inputs.len()
+                }
+                let blk_raw_b = raw_batch[bi].frame.payload.len()
+                batch_stats.push((blk_txs, blk_ins, blk_raw_b))
                 chainstate.connect_block_prechecked_with_prefetch(
                     prechecked_blocks[bi],
                     bi,
@@ -1452,9 +1474,12 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
-            for bi in 0u64..batch_tx_counts.len() {
+            for bi in 0u64..batch_stats.len() {
+                let (b_txs, b_ins, b_raw) = batch_stats[bi]
                 blocks_connected = blocks_connected + 1u64
-                total_txs = total_txs + batch_tx_counts[bi]
+                total_txs = total_txs + b_txs
+                total_ins = total_ins + b_ins
+                total_raw_bytes = total_raw_bytes + b_raw
                 target_connect = target_connect + 1u64
                 head_wait_since_ns = after_batch_ns
                 connected_any = true
@@ -1467,11 +1492,15 @@ priv fn ibd_sync_multi_core(
                         chainstate,
                         blocks_connected,
                         total_txs,
+                        total_ins,
+                        total_raw_bytes,
                         alive_count,
                         start_ns,
                         mut last_log_ns,
                         mut last_log_blocks,
                         mut last_log_txs,
+                        mut last_log_ins,
+                        mut last_log_bytes,
                     )?
                     maybe_throttle_hot_limit(mut chainstate, base_hot_bytes_limit, mut mem_throttled)?
                 }

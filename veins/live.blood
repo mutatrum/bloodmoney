@@ -567,7 +567,7 @@ pub fn follow_tip_on_fds_full(
             )?
             send_msg(fd, magic, P2pMessage.SendHeaders)?
             send_msg(fd, magic, P2pMessage.SendCmpct(SendCmpctPayload {
-                announce: seq < 3u64,
+                announce: peers.len() < 3u64,
                 version: CMPCT_VERSION_2,
             }))?
             if init_feefilter > 0u64 {
