@@ -17,6 +17,8 @@ pub struct LiveConfig {
 
 priv const ON_DEMAND_TIMEOUT_NS: u64 = 8_000_000_000u64
 priv const ON_DEMAND_MAX_ATTEMPTS: u32 = 3u32
+priv const LIVE_PING_IDLE_NS: u64 = 120_000_000_000u64
+priv const LIVE_PING_TIMEOUT_NS: u64 = 180_000_000_000u64
 
 priv struct OnDemandEntry {
     hash: [u8; 32],
@@ -527,6 +529,7 @@ pub fn follow_tip_on_fds_full(
     defer close_all_peers(move peers)
     let peer_tx_bufs = Vec.new<std.bytes.Bytes>()
     let peer_tx_offs = Vec.new<u64>()
+    let peer_ping_sent = Vec.new<bool>()
 
     let nonce_base = 0x6c69_7665_6274_6300u64
     let seq = 0u64
@@ -547,6 +550,13 @@ pub fn follow_tip_on_fds_full(
                 announce: seq < 3u64,
                 version: CMPCT_VERSION_2,
             }))?
+            if v.start_height > header_chain.tip_height().to_i32() {
+                send_msg(fd, magic, P2pMessage.GetHeaders(GetHeadersPayload {
+                    version: PROTOCOL_VERSION.to_u32(),
+                    locators: header_chain.block_locator(),
+                    stop_hash: [0u8; 32],
+                }))?
+            }
             .Some(v)
         } catch {
             std.sys.IoError { .. } => .None,
@@ -573,6 +583,7 @@ pub fn follow_tip_on_fds_full(
                 })
                 peer_tx_bufs.push(std.bytes.Bytes.new())
                 peer_tx_offs.push(0u64)
+                peer_ping_sent.push(false)
             },
             .None => {
                 std.sys.Net.close_quiet(move fd)
@@ -674,6 +685,35 @@ pub fn follow_tip_on_fds_full(
         if cfg.max_tip_updates > 0u64 && tip_updates >= cfg.max_tip_updates {
             break
         }
+        // Periodic Ping keepalive (120s idle) + dead half-open peer eviction (180s silence).
+        let live_now_ns = std.sys.Clock.now()
+        for pi in 0u64..peers.len() {
+            if !peers[pi].alive { continue }
+            if live_now_ns > peers[pi].last_recv_ns {
+                let idle_ns = live_now_ns - peers[pi].last_recv_ns
+                if idle_ns >= LIVE_PING_TIMEOUT_NS {
+                    peers[pi].alive = false
+                    if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
+                    let _ = try {
+                        std.sys.Stdio.write_out("[live] peer #$pi timed out after 180s silence; disconnecting\n")?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    continue
+                } else if !peer_ping_sent[pi] && idle_ns >= LIVE_PING_IDLE_NS {
+                    peer_ping_sent[pi] = true
+                    if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.Ping(live_now_ns ^ pi))
+                        || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
+                    {
+                        peers[pi].alive = false
+                        if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
+                        continue
+                    }
+                }
+            }
+        }
+
         let alive_count = 0u64
         for i in 0u64..peers.len() {
             if peers[i].alive { alive_count = alive_count + 1u64 }
@@ -1305,6 +1345,8 @@ pub fn follow_tip_on_fds_full(
                     },
                 }
                 let .Some(frame) = frame_opt else { break }
+                peers[pi].last_recv_ns = std.sys.Clock.now()
+                peer_ping_sent[pi] = false
                 if frame.command == "block" {
                     if frame.payload.len() < 80u64 {
                         parse_failed = true
