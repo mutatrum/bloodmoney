@@ -1205,6 +1205,13 @@ pub fn GenUtxoStore.open(
     hot_limit: u64,
 ) -> GenUtxoStore needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     create_dir_if_missing(dir)
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            if e.name.ends_with(".tmp") {
+                remove_file_quiet("$dir/${e.name}")
+            }
+        }
+    }
     let raw = std.bytes.Bytes.new()
     let read_res = try std.sys.Fs.read_into(manifest_path(dir), mut raw)
     match read_res {

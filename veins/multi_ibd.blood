@@ -910,6 +910,7 @@ priv fn ibd_sync_multi_core(
     let sh_compact_work_ch = std.sync.Channel.new<btc.bloodbank.ShCompactionJob>(1u64)
     defer std.sync.Channel.release<btc.bloodbank.ShCompactionJob>(move sh_compact_work_ch)
     let sh_compact_done = std.sync.Atomic.new<u64>(0u64)
+    let sh_compact_cancel = std.sync.Atomic.new<u64>(0u64)
 
     scope {
         let pending_scripts = Vec.new<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>()
@@ -922,6 +923,7 @@ priv fn ibd_sync_multi_core(
         while target_connect < target_end {
             // Check cooperative shutdown signal (SIGINT / SIGTERM).
             if ShutdownSignal.requested() is .Some(sig) {
+                sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
                 std.sys.Stdio.write_out("[ibd] received $sig; awaiting in-flight work and flushing UTXO state...\n")?
                 await_pending_scripts(mut pending_scripts)?
                 await_and_apply_compact(mut pending_compact, mut chainstate)?
@@ -1345,7 +1347,10 @@ priv fn ibd_sync_multi_core(
                             let _ = sh_compact_work_ch.send(move sjob)
                             let shtask = fork {
                                 let r: Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>> = match try sh_compact_work_ch.recv() {
-                                    .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job(sj)),
+                                    .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job_cancellable(
+                                        sj,
+                                        sh_compact_cancel,
+                                    )),
                                     .Err(_) => .None,
                                 }
                                 sh_compact_done.store(1u64, std.sync.Ordering.Release)

@@ -261,6 +261,13 @@ pub fn ShIndex.open_with_hot_limit(
     hot_limit: u64,
 ) -> ShIndex needs { std.sys.Fs } fails { std.sys.IoError, ShIndexError } {
     create_dir_if_missing(dir)
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            if e.name.ends_with(".tmp") {
+                let _ = try { std.sys.Fs.remove("$dir/${e.name}")?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
     let eff_hot = if hot_limit == 0u64 { SH_DEFAULT_HOT_LIMIT } else { hot_limit }
     let meta_raw = std.bytes.Bytes.new()
     match try std.sys.Fs.read_into(sh_meta_path(dir), mut meta_raw) {
@@ -712,6 +719,16 @@ pub fn ShIndex.prepare_compaction_job(
 pub fn run_sh_compaction_job(
     job: ShCompactionJob,
 ) -> ShCompactionResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let never = std.sync.Atomic.new<u64>(0u64)
+    run_sh_compaction_job_cancellable(job, never)?
+}
+
+/// Cancellable variant of `run_sh_compaction_job`: checks `cancel_flag.load(Acquire) != 0`
+/// between partitions so `SIGTERM` exits in < 2s cleanly with no orphaned `.tmp` file.
+pub fn run_sh_compaction_job_cancellable(
+    job: ShCompactionJob,
+    cancel_flag: std.sync.Atomic<u64>,
+) -> ShCompactionResult needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = job.merge_segs.len()
     let min_tn = job.merge_segs[0u64].min_tx_num
     let max_tn = job.merge_segs[n - 1u64].max_tx_num_excl
@@ -719,6 +736,7 @@ pub fn run_sh_compaction_job(
     let final_p = sh_seg_path(job.dir, job.new_id)
     let tx_dir = Vec.with_capacity<(u64, u64)>(SH_NUM_PARTS)
     let sh_dir = Vec.with_capacity<(u64, u64)>(SH_NUM_PARTS)
+    let cancelled = false
 
     {
         let out_fd = std.sys.Fs.open(tmp_p, std.sys.OpenHow.Truncate)?
@@ -734,6 +752,10 @@ pub fn run_sh_compaction_job(
 
         // Pass 1: Stream-merge tx_by_id one 1/64th partition at a time.
         for p in 0u64..SH_NUM_PARTS {
+            if cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
+                cancelled = true
+                break
+            }
             let part_tx = Map.with_capacity<u64, Vec<u32>>(est_tx_part)
             for si in 0u64..n {
                 let seg = job.merge_segs[si]
@@ -772,7 +794,12 @@ pub fn run_sh_compaction_job(
         }
 
         // Pass 2: Stream-merge sh_to_txs one 1/64th partition at a time.
+        if !cancelled {
         for p in 0u64..SH_NUM_PARTS {
+            if cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
+                cancelled = true
+                break
+            }
             let part_sh = Map.with_capacity<uint.U256, Vec<u32>>(est_sh_part)
             for si in 0u64..n {
                 let seg = job.merge_segs[si]
@@ -816,9 +843,19 @@ pub fn run_sh_compaction_job(
             sh_dir.push((off, slots))
             cursor = next_c
         }
+        }
 
-        let hdr = build_seg_header(min_tn, max_tn, tx_dir.view_of(), sh_dir.view_of())
-        let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+        if !cancelled {
+            let hdr = build_seg_header(min_tn, max_tn, tx_dir.view_of(), sh_dir.view_of())
+            let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+        }
+    }
+    if cancelled {
+        let _ = try { std.sys.Fs.remove(tmp_p)?; true } catch { std.sys.IoError { .. } => false }
+        return ShCompactionResult {
+            old_ids: Vec.new<u32>(),
+            new_seg: ShColdSeg { id: 0u32, min_tx_num: 0u32, max_tx_num_excl: 0u32 },
+        }
     }
     std.sys.Fs.rename(tmp_p, final_p)?
 
