@@ -54,16 +54,16 @@ priv fn read_mem_available_mb() -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
-/// Auto-sizes memory budget to 10% of Linux `MemAvailable` (clamped to 128..2048 MiB),
-/// leaving 90% of available RAM for OS `mmap` page cache and desktop apps to avoid swap thrashing.
+/// Auto-sizes memory budget to 25% of Linux `MemAvailable` (clamped to 128..4096 MiB),
+/// balancing hot-tier absorption against leaving 75% of RAM for OS `mmap` page cache.
 priv fn auto_mem_mb() -> u64 needs { std.sys.Fs } {
     match read_mem_available_mb() {
         .Some(avail_mb) => {
-            let target = avail_mb / 10u64
+            let target = avail_mb / 4u64
             if target < 128u64 {
                 128u64
-            } else if target > 2048u64 {
-                2048u64
+            } else if target > 4096u64 {
+                4096u64
             } else {
                 target
             }
@@ -229,7 +229,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
 
-            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 10% of Linux MemAvailable, 128..2048 MiB):
+            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 25% of Linux MemAvailable, 128..4096 MiB):
             //   Without Electrum: 80% `utxo.hot`, 20% `raw_reorder`
             //   With Electrum:    60% `utxo.hot`, 20% `raw_reorder`, 20% `shindex.hot`
             let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
@@ -251,12 +251,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 ((eff_mem_mb * utxo_pct) / 100u64) * 1_048_576u64
             }
             let shindex_mb = (eff_mem_mb * 20u64) / 100u64
-            // ~512 bytes/tx in ShIndex hot maps -> clamp to [10_000, 500_000] txs.
+            // ~512 bytes/tx in ShIndex hot maps -> clamp to [10_000, 1_000_000] txs.
             let shindex_hot_raw = (shindex_mb * 1_048_576u64) / 512u64
             let shindex_hot_limit = if shindex_hot_raw < 10_000u64 {
                 10_000u64
-            } else if shindex_hot_raw > 500_000u64 {
-                500_000u64
+            } else if shindex_hot_raw > 1_000_000u64 {
+                1_000_000u64
             } else {
                 shindex_hot_raw
             }
