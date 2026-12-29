@@ -902,8 +902,21 @@ priv fn ibd_sync_multi_core(
     }
     let topup_dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
 
-    let script_work_ch = std.sync.Channel.new<ScriptBatchPayload>(1u64)
+    // Allow up to 4 overlapping script-verification batches in the work-stealing pool so
+    // workers steal from Batch N+1 while Batch N's straggler finishes (eliminating 8-block
+    // sync barriers). Scale down on small-RAM hosts (< 512 MiB).
+    let max_inflight_scripts = if cfg.reorder_budget_bytes >= 128u64 * 1_048_576u64 {
+        4u64
+    } else if cfg.reorder_budget_bytes >= 64u64 * 1_048_576u64 {
+        2u64
+    } else {
+        1u64
+    }
+    let script_work_ch = std.sync.Channel.new<ScriptBatchPayload>(max_inflight_scripts)
     defer std.sync.Channel.release<ScriptBatchPayload>(move script_work_ch)
+    let script_res_ch = std.sync.Channel.new<Option<btc.pulse.ConnectError>>(max_inflight_scripts + 1u64)
+    defer std.sync.Channel.release<Option<btc.pulse.ConnectError>>(move script_res_ch)
+    let inflight_scripts = 0u64
     let compact_work_ch = std.sync.Channel.new<btc.bloodbank.CompactionJob>(1u64)
     defer std.sync.Channel.release<btc.bloodbank.CompactionJob>(move compact_work_ch)
     let compact_done = std.sync.Atomic.new<u64>(0u64)
@@ -913,8 +926,8 @@ priv fn ibd_sync_multi_core(
     let sh_compact_cancel = std.sync.Atomic.new<u64>(0u64)
 
     scope {
-        let pending_scripts = Vec.new<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>()
-        defer drain_pending_scripts(move pending_scripts)
+        let script_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        defer drain_script_tasks(move script_tasks)
         let pending_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>>, std.tasks.NoError>>()
         defer drain_pending_compact(move pending_compact)
         let pending_sh_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>>, std.tasks.NoError>>()
@@ -925,7 +938,7 @@ priv fn ibd_sync_multi_core(
             if ShutdownSignal.requested() is .Some(sig) {
                 sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
                 std.sys.Stdio.write_out("[ibd] received $sig; awaiting in-flight work and flushing UTXO state...\n")?
-                await_pending_scripts(mut pending_scripts)?
+                await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
                 await_and_apply_compact(mut pending_compact, mut chainstate)?
                 compact_done.store(0u64, std.sync.Ordering.Release)
                 await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
@@ -1159,7 +1172,7 @@ priv fn ibd_sync_multi_core(
         }
 
         if alive_count == 0u64 {
-            await_pending_scripts(mut pending_scripts)?
+            await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
             await_and_apply_compact(mut pending_compact, mut chainstate)?
             compact_done.store(0u64, std.sync.Ordering.Release)
             if blocks_connected > 0u64 {
@@ -1376,28 +1389,33 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
-            // Join previous batch's background script verification before launching the next
-            // (caps in-flight script batches to 1 while overlapping Batch N decode/UTXO with
-            // Batch N-1 script verification across all worker threads).
-            await_pending_scripts(mut pending_scripts)?
-
+            // Keep up to `max_inflight_scripts` batches overlapping continuously in the
+            // work-stealing pool; `script_res_ch.recv()` unblocks as soon as ANY batch finishes
+            // (out-of-order completion, zero 8-block sync barrier).
             if !batch_jobs.is_empty() {
+                if inflight_scripts >= max_inflight_scripts {
+                    inflight_scripts = inflight_scripts - 1u64
+                    if (try script_res_ch.recv()) is .Ok(.Some(e)) {
+                        fail e
+                    }
+                }
                 let _ = script_work_ch.send(ScriptBatchPayload {
                     blocks: move prechecked_blocks,
                     jobs: move batch_jobs,
                 })
-                let script_task = fork {
+                let st = fork {
                     let r: Option<btc.pulse.ConnectError> = match try script_work_ch.recv() {
                         .Ok(payload) => btc.pulse.verify_script_batch_owned(move payload.blocks, move payload.jobs),
                         .Err(_) => .None,
                     }
-                    r
+                    let _ = script_res_ch.send(r)
                 }
-                pending_scripts.push_linear(move script_task)
+                script_tasks.push_linear(move st)
+                inflight_scripts = inflight_scripts + 1u64
             }
 
             if chainstate.utxo.should_flush() {
-                await_pending_scripts(mut pending_scripts)?
+                await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
                 if !pending_compact.is_empty() && compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
                     await_and_apply_compact(mut pending_compact, mut chainstate)?
                     compact_done.store(0u64, std.sync.Ordering.Release)
@@ -1629,7 +1647,7 @@ priv fn ibd_sync_multi_core(
         }
         }
 
-        await_pending_scripts(mut pending_scripts)?
+        await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
         await_and_apply_compact(mut pending_compact, mut chainstate)?
         compact_done.store(0u64, std.sync.Ordering.Release)
         await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
@@ -1659,26 +1677,31 @@ priv struct ScriptBatchPayload {
     jobs: Vec<btc.pulse.BatchScriptJob>,
 }
 
-priv fn drain_pending_scripts(
-    move pending: Vec<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>,
+priv fn drain_script_tasks(
+    move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
 ) needs { std.tasks.Tasks } {
-    for t in move pending {
+    for t in move tasks {
         let _ = std.tasks.Task.join_ok(move t)
     }
 }
 
-priv fn await_pending_scripts(
-    mut pending: Vec<std.tasks.Task<Option<btc.pulse.ConnectError>, std.tasks.NoError>>,
+priv fn await_inflight_scripts(
+    script_res_ch: std.sync.Channel<Option<btc.pulse.ConnectError>>,
+    mut inflight: u64,
+    mut script_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
 ) needs { std.tasks.Tasks } fails { btc.pulse.ConnectError } {
     let first_err: Option<btc.pulse.ConnectError> = .None
-    while !pending.is_empty() {
-        match try pending.pop_linear() {
-            .Ok(t) => {
-                let res = std.tasks.Task.join_ok(move t)
-                if first_err is .None {
-                    first_err = res
-                }
-            },
+    while inflight > 0u64 {
+        inflight = inflight - 1u64
+        if (try script_res_ch.recv()) is .Ok(.Some(e)) {
+            if first_err is .None {
+                first_err = .Some(e)
+            }
+        }
+    }
+    while !script_tasks.is_empty() {
+        match try script_tasks.pop_linear() {
+            .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
             .Err(_) => break,
         }
     }
