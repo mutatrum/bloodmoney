@@ -809,8 +809,9 @@ priv fn handle_electrum_line(
         arr.push_byte(0x5bu8) // '['
         for i in 0u64..hist.len() {
             if i > 0u64 { arr.push_byte(0x2cu8) }
-            let (sat_vb, vsize) = hist[i]
-            let item = "[$sat_vb,$vsize]"
+            let (sat_kvb, vsize) = hist[i]
+            let rate_s = btc.newblood.format_sat_per_vb(sat_kvb)
+            let item = "[$rate_s,$vsize]"
             arr.push_bytes(std.bytes.of_str(item).view_of())
         }
         arr.push_byte(0x5du8) // ']'

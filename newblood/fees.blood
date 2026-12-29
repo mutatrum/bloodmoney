@@ -2,15 +2,16 @@
 /// and Electrum 1.4 `mempool.get_fee_histogram` builder (`btc.newblood`).
 namespace btc.newblood;
 
-priv const FEE_NUM_BUCKETS: u64 = 24u64
+priv const FEE_NUM_BUCKETS: u64 = 28u64
 priv const FEE_NUM_HORIZONS: u64 = 6u64
 priv const FEE_SCALE: u64 = 1000u64 // fixed-point 1.000 tx weight
 priv const FEE_DECAY_NUM: u64 = 95u64
 priv const FEE_DECAY_DEN: u64 = 100u64
 priv const BLOCK_TARGET_VBYTES: u64 = 1_000_000u64 // 1 vMB per block
 
-/// Logarithmic fee-rate bucket lower bounds in `sat/kvB` (1 sat/vB .. 10,000 sat/vB).
-priv const FEE_BUCKET_BOUNDS: [u64; 24] = [
+/// Logarithmic fee-rate bucket lower bounds in `sat/kvB` (0.1 sat/vB .. 10,000 sat/vB).
+priv const FEE_BUCKET_BOUNDS: [u64; 28] = [
+    100u64, 200u64, 500u64, 750u64,
     1_000u64, 2_000u64, 3_000u64, 4_000u64, 5_000u64, 6_000u64,
     8_000u64, 10_000u64, 12_000u64, 15_000u64, 20_000u64, 25_000u64,
     30_000u64, 40_000u64, 50_000u64, 75_000u64, 100_000u64, 150_000u64,
@@ -123,8 +124,8 @@ pub fn FeeEstimator.estimate_from_history(fe: FeeEstimator, target_blocks: u32) 
     }
 }
 
-/// Computes the Electrum 1.4 `mempool.get_fee_histogram` buckets `[(fee_sat_per_vb, vsize)]`,
-/// sorted from highest fee rate to lowest.
+/// Computes the Electrum 1.4 `mempool.get_fee_histogram` buckets `[(fee_sat_per_kvb, vsize)]`,
+/// sorted from highest fee rate to lowest (supporting sub-1 sat/vB down to 0.1 sat/vB).
 pub fn Mempool.fee_histogram(mp: Mempool) -> Vec<(u64, u64)> {
     let vsizes = Vec.with_capacity<u64>(FEE_NUM_BUCKETS)
     for _ in 0u64..FEE_NUM_BUCKETS { vsizes.push(0u64) }
@@ -142,8 +143,7 @@ pub fn Mempool.fee_histogram(mp: Mempool) -> Vec<(u64, u64)> {
     while b > 0u64 {
         b = b - 1u64
         if vsizes[b] > 0u64 {
-            let sat_vb = FEE_BUCKET_BOUNDS[b] / 1000u64
-            out.push((sat_vb, vsizes[b]))
+            out.push((FEE_BUCKET_BOUNDS[b], vsizes[b]))
         }
     }
     out
@@ -171,15 +171,36 @@ pub fn Mempool.estimate_fee_sat_kvb(mp: Mempool, target_blocks: u32) -> u64 {
     let budget_vb = eff_target.to_u64() * BLOCK_TARGET_VBYTES
     let hist = mp.fee_histogram()
     let cum_vb = 0u64
-    for (sat_vb, vb) in hist {
+    for (sat_kvb, vb) in hist {
         cum_vb = cum_vb + vb
         if cum_vb >= budget_vb {
-            let mp_kvb = sat_vb * 1000u64
-            if mp_kvb > best { best = mp_kvb }
+            if sat_kvb > best { best = sat_kvb }
             break
         }
     }
     best
+}
+
+/// Formats a fee rate in `sat/kvB` as a decimal `sat/vB` JSON number string
+/// (e.g. `100 -> "0.1"`, `750 -> "0.75"`, `1000 -> "1"`, `25000 -> "25"`).
+pub fn format_sat_per_vb(sat_kvb: u64) -> str {
+    let whole = sat_kvb / 1000u64
+    let frac = sat_kvb % 1000u64
+    if frac == 0u64 {
+        return "$whole"
+    }
+    let d0 = (frac / 100u64).to_u8()
+    let d1 = ((frac / 10u64) % 10u64).to_u8()
+    let d2 = (frac % 10u64).to_u8()
+    let digits = Vec.with_capacity<u8>(3u64)
+    digits.push(0x30u8 + d0)
+    if d1 != 0u8 || d2 != 0u8 { digits.push(0x30u8 + d1) }
+    if d2 != 0u8 { digits.push(0x30u8 + d2) }
+    let frac_s = match try std.text.from_utf8(digits) {
+        .Ok(s) => s,
+        .Err(_) => "1",
+    }
+    "${whole}.${frac_s}"
 }
 
 /// Formats a fee rate in `sat/kvB` as a decimal `BTC/kvB` JSON number string (e.g. `1000 -> "0.00001"`).

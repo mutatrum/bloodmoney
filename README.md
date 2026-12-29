@@ -70,6 +70,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_MAX_PEERS` | auto (`8 -> 16` IBD, `8` live) | Target concurrent peers (unset auto-scales up to 16 during IBD based on `raw_reorder` fill, then re-tunes to 8 at tip) |
 | `BLOODMONEY_MEM_MB` | auto (25% `MemAvailable`, 128-32768 MiB) | Unified RAM budget (80% `utxo.hot` / 20% `raw_reorder`, or 60%/20%/20% with Electrum `shindex.hot`) |
 | `BLOODMONEY_MEMPOOL_MB` | `min(300, BLOODMONEY_MEM_MB)` | Max RAM budget (MiB) for the in-RAM mempool in live follow mode |
+| `BLOODMONEY_MIN_RELAY_FEERATE` | `100` (`0.1 sat/vB`) | Minimum mempool/relay fee rate in `sat/kvB` (matches Bitcoin Core v30 default) |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
 | `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/` and `shindex/`) |
 | `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist 128 MiB `blocks/blkNNNNN.dat` (Zstd-compressed by default) + `block_index.bin` and serve `getdata` |

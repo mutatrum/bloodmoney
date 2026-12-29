@@ -144,11 +144,16 @@ test "Mempool CPFP ancestor/descendant fees, BIP125 RBF, eviction, block confirm
 }
 
 test "FeeEstimator confirmed horizons, Mempool fee_histogram, estimate_fee_sat_kvb, and format_btc_per_kvb" {
-    // 1. BTC/kvB decimal formatting.
+    // 1. BTC/kvB and sat/vB decimal formatting (including sub-1 sat/vB Core v30 floor).
+    assert format_btc_per_kvb(100u64) == "0.000001"
     assert format_btc_per_kvb(1_000u64) == "0.00001"
     assert format_btc_per_kvb(25_500u64) == "0.000255"
     assert format_btc_per_kvb(100_000_000u64) == "1.0"
     assert format_btc_per_kvb(123_456_789u64) == "1.23456789"
+    assert format_sat_per_vb(100u64) == "0.1"
+    assert format_sat_per_vb(750u64) == "0.75"
+    assert format_sat_per_vb(1_000u64) == "1"
+    assert format_sat_per_vb(50_000u64) == "50"
 
     // 2. Confirmed-block FeeEstimator buckets and horizons.
     let fe = FeeEstimator.new()
@@ -201,11 +206,11 @@ test "FeeEstimator confirmed horizons, Mempool fee_histogram, estimate_fee_sat_k
 
         let hist = mp.fee_histogram()
         assert hist.len() == 2u64
-        // Sorted descending by fee rate: 75 sat/vB bucket first (~80 sat/vB), then 8 sat/vB bucket (~8 sat/vB).
+        // Sorted descending by fee rate (sat/kvB): 75,000 sat/kvB bucket first (~80 sat/vB), then 8,000 sat/kvB (~8 sat/vB).
         let (r0, v0) = hist[0u64]
         let (r1, v1) = hist[1u64]
-        assert r0 == 75u64
-        assert r1 == 8u64
+        assert r0 == 75_000u64
+        assert r1 == 8_000u64
         assert v0 == 2u64 * v1
 
         // Confirm tx2 and tx3 in block 51, then an empty block 52 -> estimator observes 2 blocks.

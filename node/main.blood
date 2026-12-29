@@ -563,7 +563,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 .Some(s) => std.num.parse_u64(s) ?? default_mp_mb,
                                 .None => default_mp_mb,
                             }
-                            let mp = btc.newblood.Mempool.new(mp_mb * 1_048_576u64, 0u64)
+                            let min_relay_kvb = match std.sys.Env.var("BLOODMONEY_MIN_RELAY_FEERATE") {
+                                .Some(s) => std.num.parse_u64(s) ?? btc.newblood.DEFAULT_MIN_RELAY_FEERATE,
+                                .None => btc.newblood.DEFAULT_MIN_RELAY_FEERATE,
+                            }
+                            let mp = btc.newblood.Mempool.new(mp_mb * 1_048_576u64, min_relay_kvb)
                             let mp_flags = btc.veins.block_flags_for_height(chain_id, cs.tip_height + 1u32).script
                             let loaded_txs = try {
                                 mp.load_from_file(mempool_path, cs, mp_flags)?

@@ -3,7 +3,7 @@
 namespace btc.newblood;
 
 pub const DEFAULT_MAX_MEMPOOL_BYTES: u64 = 300_000_000u64 // 300 MiB
-pub const DEFAULT_MIN_RELAY_FEERATE: u64 = 1_000u64       // 1,000 sat/kvB (1 sat/vB)
+pub const DEFAULT_MIN_RELAY_FEERATE: u64 = 100u64        // 100 sat/kvB (0.1 sat/vB, matching Core v30)
 pub const MAX_ANCESTOR_COUNT: u64 = 25u64
 pub const MAX_DESCENDANT_COUNT: u64 = 25u64
 priv const MEMPOOL_MAGIC: [u8; 8] = [0x42u8, 0x4du8, 0x4du8, 0x50u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "BMMP0001"
