@@ -10,6 +10,16 @@ priv const ELECTRUM_MAX_LINE_BYTES: u64 = 1_048_576u64 // 1 MiB max JSON-RPC lin
 priv const ELECTRUM_MAX_TX_BUF_BYTES: u64 = 4_194_304u64 // 4 MiB outbound cap per client
 priv const ELECTRUM_MAX_LINES_PER_TICK: u64 = 32u64
 pub const ELECTRUM_DEFAULT_LOOKUP_LIMIT: u64 = 5000u64
+priv const ELECTRUM_BLOCK_CACHE_MAX: u64 = 64u64
+priv const ELECTRUM_DEFERRED_TIMEOUT_SECS: u64 = 20u64
+
+/// Electrum request deferred while missing historical blocks are fetched over P2P.
+pub struct DeferredElectrumReq {
+    pub client_id: u64,
+    pub line: str,
+    pub needed_blocks: Vec<([u8; 32], u32)>,
+    pub queued_unix: u64,
+}
 
 @derive(Copy, std.Eq, std.Show)
 pub enum ElectrumDiskJobKind {
@@ -219,7 +229,12 @@ pub linear struct ElectrumServer {
     pub lookup_limit: u64,
     pub next_client_id: u64,
     pub async_disk_io: bool,
+    pub p2p_fetch_enabled: bool,
     pub pending_disk_jobs: Vec<ElectrumDiskJob>,
+    pub block_cache: Map<uint.U256, Vec<u8>>,
+    pub block_cache_order: Vec<uint.U256>,
+    pub deferred_reqs: Vec<DeferredElectrumReq>,
+    pub needed_p2p_blocks: Vec<([u8; 32], u32)>,
 }
 
 pub fn ElectrumServer.new() -> ElectrumServer {
@@ -229,15 +244,24 @@ pub fn ElectrumServer.new() -> ElectrumServer {
         lookup_limit: ELECTRUM_DEFAULT_LOOKUP_LIMIT,
         next_client_id: 1u64,
         async_disk_io: false,
+        p2p_fetch_enabled: false,
         pending_disk_jobs: Vec.new<ElectrumDiskJob>(),
+        block_cache: Map.new<uint.U256, Vec<u8>>(),
+        block_cache_order: Vec.new<uint.U256>(),
+        deferred_reqs: Vec.new<DeferredElectrumReq>(),
+        needed_p2p_blocks: Vec.new<([u8; 32], u32)>(),
     }
 }
 
 pub fn ElectrumServer.close(move srv: ElectrumServer) needs { std.sys.Net } {
     let ElectrumServer {
-        tcp_listener, clients, lookup_limit, next_client_id, async_disk_io, pending_disk_jobs,
+        tcp_listener, clients, lookup_limit, next_client_id, async_disk_io,
+        p2p_fetch_enabled, pending_disk_jobs, block_cache, block_cache_order,
+        deferred_reqs, needed_p2p_blocks,
     } = srv
-    let _ = lookup_limit; let _ = next_client_id; let _ = async_disk_io; let _ = pending_disk_jobs
+    let _ = lookup_limit; let _ = next_client_id; let _ = async_disk_io
+    let _ = p2p_fetch_enabled; let _ = pending_disk_jobs; let _ = block_cache
+    let _ = block_cache_order; let _ = deferred_reqs; let _ = needed_p2p_blocks
     if move tcp_listener is .Some(l) {
         std.sys.Net.close_quiet(move l)
     }
@@ -246,6 +270,32 @@ pub fn ElectrumServer.close(move srv: ElectrumServer) needs { std.sys.Net } {
 
 pub fn ElectrumServer.take_pending_disk_jobs(mut srv: ElectrumServer) -> Vec<ElectrumDiskJob> {
     std.mem.replace(mut srv.pending_disk_jobs, Vec.new<ElectrumDiskJob>())
+}
+
+pub fn ElectrumServer.take_needed_p2p_blocks(mut srv: ElectrumServer) -> Vec<([u8; 32], u32)> {
+    std.mem.replace(mut srv.needed_p2p_blocks, Vec.new<([u8; 32], u32)>())
+}
+
+pub fn ElectrumServer.has_cached_block(srv: ElectrumServer, bh: [u8; 32]) -> bool {
+    srv.block_cache.get_view(uint.U256.from_le_bytes(bh)) is .Some(_)
+}
+
+pub fn ElectrumServer.put_cached_block(mut srv: ElectrumServer, bh: [u8; 32], raw: Vec<u8>) {
+    let key = uint.U256.from_le_bytes(bh)
+    if srv.block_cache.get_view(key) is .Some(_) {
+        return
+    }
+    while srv.block_cache.len() >= ELECTRUM_BLOCK_CACHE_MAX && !srv.block_cache_order.is_empty() {
+        let oldest = srv.block_cache_order[0u64]
+        let next_order = Vec.with_capacity<uint.U256>(srv.block_cache_order.len() - 1u64)
+        for i in 1u64..srv.block_cache_order.len() {
+            next_order.push(srv.block_cache_order[i])
+        }
+        srv.block_cache_order = move next_order
+        let _ = srv.block_cache.remove(oldest)
+    }
+    let _ = srv.block_cache.insert(key, raw.clone())
+    srv.block_cache_order.push(key)
 }
 
 pub fn ElectrumServer.apply_disk_result(mut srv: ElectrumServer, res: ElectrumDiskResult) needs { std.sys.Net } {
@@ -340,12 +390,61 @@ priv fn json_err(id_json: str, code: i32, msg: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":\"$msg\"}}"
 }
 
+priv fn has_block_locally(
+    bh: [u8; 32],
+    block_cache: Map<uint.U256, Vec<u8>>,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
+) -> bool {
+    if block_cache.get_view(uint.U256.from_le_bytes(bh)) is .Some(_) {
+        return true
+    }
+    if archive_opt is .Some(arch) {
+        return arch.contains(bh)
+    }
+    false
+}
+
+priv fn lookup_block_raw(
+    bh: [u8; 32],
+    block_cache: Map<uint.U256, Vec<u8>>,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if block_cache.get_view(uint.U256.from_le_bytes(bh)) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if archive_opt is .Some(arch) {
+        return try { arch.get_raw_block(bh)? } catch { _ => .None }
+    }
+    .None
+}
+
+priv fn missing_blocks_for_positions(
+    positions: [btc.bloodbank.TxPos],
+    header_chain: btc.bloodline.HeaderChain,
+    block_cache: Map<uint.U256, Vec<u8>>,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
+) -> Vec<([u8; 32], u32)> {
+    let missing = Vec.new<([u8; 32], u32)>()
+    let seen_h = Map.new<u32, bool>()
+    for tp in positions {
+        if seen_h.get_view(tp.height) is .Some(_) { continue }
+        let _ = seen_h.insert(tp.height, true)
+        if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
+            if !has_block_locally(bh, block_cache, archive_opt) {
+                missing.push((bh, tp.height))
+            }
+        }
+    }
+    missing
+}
+
 /// Computes the Electrum 1.4 scripthash history entries `(txid_hex, height)` across both
 /// confirmed `ShIndex` transactions and unconfirmed `Mempool` transactions (`height = 0`).
 priv fn collect_scripthash_history(
     sh: [u8; 32],
     shindex: btc.bloodbank.ShIndex,
     header_chain: btc.bloodline.HeaderChain,
+    block_cache: Map<uint.U256, Vec<u8>>,
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     mempool: btc.newblood.Mempool,
     chainstate: btc.pulse.ChainState,
@@ -355,36 +454,31 @@ priv fn collect_scripthash_history(
 
     // 1. Confirmed transactions from ShIndex (grouped by block height so each block is
     //    decompressed at most once even if an address has multiple txs in the same block).
-    if archive_opt is .Some(arch) {
-        let positions = shindex.get_scripthash_tx_positions(sh)
-        let cur_h = 0u32
-        let cur_blk_opt: Option<btc.wire.Block> = .None
-        for tp in positions {
-            if (cur_blk_opt is .None) || tp.height != cur_h {
-                cur_h = tp.height
-                cur_blk_opt = match block_hash_at_height(header_chain, tp.height) {
-                    .Some(bh) => {
-                        let raw_opt: Option<Vec<u8>> = try { arch.get_raw_block(bh)? } catch { _ => .None }
-                        match raw_opt {
-                            .Some(rb) => match try btc.wire.Block.decode_exact(rb.view_of()) {
-                                .Ok(b) => .Some(b),
-                                .Err(_) => .None,
-                            },
-                            .None => .None,
-                        }
+    let positions = shindex.get_scripthash_tx_positions(sh)
+    let cur_h = 0u32
+    let cur_blk_opt: Option<btc.wire.Block> = .None
+    for tp in positions {
+        if (cur_blk_opt is .None) || tp.height != cur_h {
+            cur_h = tp.height
+            cur_blk_opt = match block_hash_at_height(header_chain, tp.height) {
+                .Some(bh) => match lookup_block_raw(bh, block_cache, archive_opt) {
+                    .Some(rb) => match try btc.wire.Block.decode_exact(rb.view_of()) {
+                        .Ok(b) => .Some(b),
+                        .Err(_) => .None,
                     },
                     .None => .None,
-                }
+                },
+                .None => .None,
             }
-            if cur_blk_opt is .Some(blk) {
-                let ti = tp.tx_pos.to_u64()
-                if ti < blk.txs.len() {
-                    let txid = blk.txs[ti].txid()
-                    let tk = uint.U256.from_le_bytes(txid)
-                    if seen.get_view(tk) is .None {
-                        let _ = seen.insert(tk, true)
-                        hist.push((btc.wire.hash_to_display_hex(txid), tp.height.to_i64()))
-                    }
+        }
+        if cur_blk_opt is .Some(blk) {
+            let ti = tp.tx_pos.to_u64()
+            if ti < blk.txs.len() {
+                let txid = blk.txs[ti].txid()
+                let tk = uint.U256.from_le_bytes(txid)
+                if seen.get_view(tk) is .None {
+                    let _ = seen.insert(tk, true)
+                    hist.push((btc.wire.hash_to_display_hex(txid), tp.height.to_i64()))
                 }
             }
         }
@@ -448,6 +542,7 @@ priv fn collect_scripthash_unspent(
     sh: [u8; 32],
     shindex: btc.bloodbank.ShIndex,
     header_chain: btc.bloodline.HeaderChain,
+    block_cache: Map<uint.U256, Vec<u8>>,
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     chainstate: btc.pulse.ChainState,
     mempool: btc.newblood.Mempool,
@@ -455,47 +550,42 @@ priv fn collect_scripthash_unspent(
     let out = Vec.new<(str, u32, i64, i64)>()
 
     // 1. Confirmed UTXOs: inspect outputs of confirmed txs touching `sh` and probe `chainstate.utxo.get`.
-    if archive_opt is .Some(arch) {
-        let positions = shindex.get_scripthash_tx_positions(sh)
-        let cur_h = 0u32
-        let cur_blk_opt: Option<btc.wire.Block> = .None
-        for tp in positions {
-            if (cur_blk_opt is .None) || tp.height != cur_h {
-                cur_h = tp.height
-                cur_blk_opt = match block_hash_at_height(header_chain, tp.height) {
-                    .Some(bh) => {
-                        let raw_opt: Option<Vec<u8>> = try { arch.get_raw_block(bh)? } catch { _ => .None }
-                        match raw_opt {
-                            .Some(rb) => match try btc.wire.Block.decode_exact(rb.view_of()) {
-                                .Ok(b) => .Some(b),
-                                .Err(_) => .None,
-                            },
-                            .None => .None,
-                        }
+    let positions = shindex.get_scripthash_tx_positions(sh)
+    let cur_h = 0u32
+    let cur_blk_opt: Option<btc.wire.Block> = .None
+    for tp in positions {
+        if (cur_blk_opt is .None) || tp.height != cur_h {
+            cur_h = tp.height
+            cur_blk_opt = match block_hash_at_height(header_chain, tp.height) {
+                .Some(bh) => match lookup_block_raw(bh, block_cache, archive_opt) {
+                    .Some(rb) => match try btc.wire.Block.decode_exact(rb.view_of()) {
+                        .Ok(b) => .Some(b),
+                        .Err(_) => .None,
                     },
                     .None => .None,
-                }
+                },
+                .None => .None,
             }
-            if cur_blk_opt is .Some(blk) {
-                let ti = tp.tx_pos.to_u64()
-                if ti < blk.txs.len() {
-                    let tx = blk.txs[ti]
-                    let txid = tx.txid()
-                    let tx_hex = btc.wire.hash_to_display_hex(txid)
-                    for vi in 0u64..tx.outputs.len() {
-                        let outp = tx.outputs[vi]
-                        if outp.script_pubkey.is_empty() { continue }
-                        if btc.bloodbank.electrum_scripthash(outp.script_pubkey.view_of()) != sh { continue }
-                        let op = btc.wire.OutPoint { txid, vout: vi.to_u32() }
-                        let op_key = btc.bloodbank.OutPointKey.from_outpoint(op)
-                        if mempool.spent_outpoints.get_view(op_key) is .Some(_) { continue }
-                        let still_live = match try chainstate.utxo.get(op) {
-                            .Ok(.Some(_)) => true,
-                            _ => false,
-                        }
-                        if still_live {
-                            out.push((tx_hex.clone(), vi.to_u32(), tp.height.to_i64(), outp.value))
-                        }
+        }
+        if cur_blk_opt is .Some(blk) {
+            let ti = tp.tx_pos.to_u64()
+            if ti < blk.txs.len() {
+                let tx = blk.txs[ti]
+                let txid = tx.txid()
+                let tx_hex = btc.wire.hash_to_display_hex(txid)
+                for vi in 0u64..tx.outputs.len() {
+                    let outp = tx.outputs[vi]
+                    if outp.script_pubkey.is_empty() { continue }
+                    if btc.bloodbank.electrum_scripthash(outp.script_pubkey.view_of()) != sh { continue }
+                    let op = btc.wire.OutPoint { txid, vout: vi.to_u32() }
+                    let op_key = btc.bloodbank.OutPointKey.from_outpoint(op)
+                    if mempool.spent_outpoints.get_view(op_key) is .Some(_) { continue }
+                    let still_live = match try chainstate.utxo.get(op) {
+                        .Ok(.Some(_)) => true,
+                        _ => false,
+                    }
+                    if still_live {
+                        out.push((tx_hex.clone(), vi.to_u32(), tp.height.to_i64(), outp.value))
                     }
                 }
             }
@@ -561,13 +651,17 @@ priv fn handle_electrum_line(
     header_chain: btc.bloodline.HeaderChain,
     chainstate: btc.pulse.ChainState,
     mut mempool: btc.newblood.Mempool,
+    block_cache: Map<uint.U256, Vec<u8>>,
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     shindex_opt: Option<btc.bloodbank.ShIndex>,
     script_flags: btc.bloodtest.ScriptFlags,
     now_unix: u64,
     lookup_limit: u64,
     async_disk_io: bool,
+    allow_defer: bool,
     mut disk_jobs: Vec<ElectrumDiskJob>,
+    mut deferred_reqs: Vec<DeferredElectrumReq>,
+    mut needed_p2p_blocks: Vec<([u8; 32], u32)>,
 ) -> Option<[u8; 32]> needs { std.sys.Fs, btc.bloodtest.Sigs } {
     let req = match try std.json.Value.parse(line) {
         .Ok(v) => v,
@@ -715,8 +809,24 @@ priv fn handle_electrum_line(
                 }
             }
         }
+        if allow_defer {
+            if shindex_opt is .Some(si) {
+                let positions = si.get_scripthash_tx_positions(sh)
+                let missing = missing_blocks_for_positions(positions.view_of(), header_chain, block_cache, archive_opt)
+                if !missing.is_empty() {
+                    for mb in missing { needed_p2p_blocks.push(mb) }
+                    deferred_reqs.push(DeferredElectrumReq {
+                        client_id: client.id,
+                        line: line.clone(),
+                        needed_blocks: move missing,
+                        queued_unix: now_unix,
+                    })
+                    return .None
+                }
+            }
+        }
         let hist = match shindex_opt {
-            .Some(si) => collect_scripthash_history(sh, si, header_chain, archive_opt, mempool, chainstate),
+            .Some(si) => collect_scripthash_history(sh, si, header_chain, block_cache, archive_opt, mempool, chainstate),
             .None => Vec.new<(str, i64)>(),
         }
         if method == "blockchain.scripthash.subscribe" {
@@ -762,8 +872,24 @@ priv fn handle_electrum_line(
                 }
             }
         }
+        if allow_defer {
+            if shindex_opt is .Some(si) {
+                let positions = si.get_scripthash_tx_positions(sh)
+                let missing = missing_blocks_for_positions(positions.view_of(), header_chain, block_cache, archive_opt)
+                if !missing.is_empty() {
+                    for mb in missing { needed_p2p_blocks.push(mb) }
+                    deferred_reqs.push(DeferredElectrumReq {
+                        client_id: client.id,
+                        line: line.clone(),
+                        needed_blocks: move missing,
+                        queued_unix: now_unix,
+                    })
+                    return .None
+                }
+            }
+        }
         let utxos = match shindex_opt {
-            .Some(si) => collect_scripthash_unspent(sh, si, header_chain, archive_opt, chainstate, mempool),
+            .Some(si) => collect_scripthash_unspent(sh, si, header_chain, block_cache, archive_opt, chainstate, mempool),
             .None => Vec.new<(str, u32, i64, i64)>(),
         }
         if method == "blockchain.scripthash.get_balance" {
@@ -812,9 +938,40 @@ priv fn handle_electrum_line(
             return .None
         }
         if shindex_opt is .Some(si) {
+            let tps = si.find_tx_candidates(txid)
+            if allow_defer {
+                let missing = missing_blocks_for_positions(tps.view_of(), header_chain, block_cache, archive_opt)
+                if !missing.is_empty() {
+                    for mb in missing { needed_p2p_blocks.push(mb) }
+                    deferred_reqs.push(DeferredElectrumReq {
+                        client_id: client.id,
+                        line: line.clone(),
+                        needed_blocks: move missing,
+                        queued_unix: now_unix,
+                    })
+                    return .None
+                }
+            }
+            // Fast path: check in-RAM block_cache before offloading to disk worker.
+            for tp in tps {
+                if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
+                    if block_cache.get_view(uint.U256.from_le_bytes(bh)) is .Some(rb_v) {
+                        if (try btc.wire.Block.decode_exact(rb_v.view_of())) is .Ok(blk) {
+                            let ti = tp.tx_pos.to_u64()
+                            if ti < blk.txs.len() && blk.txs[ti].txid() == txid {
+                                let raw_tx = std.bytes.Bytes.new()
+                                blk.txs[ti].encode(mut raw_tx)
+                                let hex_out = std.enc.hex_str(raw_tx.view_of())
+                                client.queue_line(json_ok(id_json, "\"$hex_out\""))
+                                return .None
+                            }
+                        }
+                    }
+                }
+            }
             if archive_opt is .Some(arch) {
                 let cands = Vec.new<([u8; 32], u32, u16)>()
-                for tp in si.find_tx_candidates(txid) {
+                for tp in tps {
                     if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
                         cands.push((bh, tp.height, tp.tx_pos))
                     }
@@ -854,9 +1011,51 @@ priv fn handle_electrum_line(
             return .None
         }
         if shindex_opt is .Some(si) {
+            let tps = si.find_tx_candidates(txid)
+            if allow_defer {
+                let missing = missing_blocks_for_positions(tps.view_of(), header_chain, block_cache, archive_opt)
+                if !missing.is_empty() {
+                    for mb in missing { needed_p2p_blocks.push(mb) }
+                    deferred_reqs.push(DeferredElectrumReq {
+                        client_id: client.id,
+                        line: line.clone(),
+                        needed_blocks: move missing,
+                        queued_unix: now_unix,
+                    })
+                    return .None
+                }
+            }
+            for tp in tps {
+                if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
+                    if block_cache.get_view(uint.U256.from_le_bytes(bh)) is .Some(rb_v) {
+                        if (try btc.wire.Block.decode_exact(rb_v.view_of())) is .Ok(blk) {
+                            let ti = tp.tx_pos.to_u64()
+                            if ti < blk.txs.len() && blk.txs[ti].txid() == txid {
+                                let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
+                                for t in blk.txs { txids.push(t.txid()) }
+                                let branch = compute_tx_merkle_branch(txids.view_of(), ti)
+                                let marr = std.bytes.Bytes.new()
+                                marr.push_byte(0x5bu8)
+                                for i in 0u64..branch.len() {
+                                    if i > 0u64 { marr.push_byte(0x2cu8) }
+                                    let item = "\"${branch[i]}\""
+                                    marr.push_bytes(std.bytes.of_str(item).view_of())
+                                }
+                                marr.push_byte(0x5du8)
+                                let marr_s = match try std.text.from_utf8(marr.into_vec()) {
+                                    .Ok(s) => s,
+                                    .Err(_) => "[]",
+                                }
+                                client.queue_line(json_ok(id_json, "{\"block_height\":${tp.height},\"merkle\":$marr_s,\"pos\":${tp.tx_pos}}"))
+                                return .None
+                            }
+                        }
+                    }
+                }
+            }
             if archive_opt is .Some(arch) {
                 let cands = Vec.new<([u8; 32], u32, u16)>()
-                for tp in si.find_tx_candidates(txid) {
+                for tp in tps {
                     if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
                         cands.push((bh, tp.height, tp.tx_pos))
                     }
@@ -951,7 +1150,7 @@ pub fn ElectrumServer.notify_tip_and_scripthashes(
                         if srv.lookup_limit > 0u64 && si.get_scripthash_tx_count(sh) > srv.lookup_limit {
                             continue
                         }
-                        let hist = collect_scripthash_history(sh, si, header_chain, archive_opt, mempool, chainstate)
+                        let hist = collect_scripthash_history(sh, si, header_chain, srv.block_cache, archive_opt, mempool, chainstate)
                         let new_st = compute_scripthash_status_json(hist.view_of())
                         if new_st != last_st {
                             let _ = srv.clients[ci].scripthash_subs.insert(sh_key, (sh_hex.clone(), sub_sh, new_st.clone()))
@@ -1016,13 +1215,17 @@ pub fn ElectrumServer.poll_once(
                 header_chain,
                 chainstate,
                 mut mempool,
+                srv.block_cache,
                 archive_opt,
                 shindex_opt,
                 script_flags,
                 now_unix,
                 srv.lookup_limit,
                 srv.async_disk_io,
+                srv.p2p_fetch_enabled,
                 mut srv.pending_disk_jobs,
+                mut srv.deferred_reqs,
+                mut srv.needed_p2p_blocks,
             ) is .Some(btx) {
                 broadcast_txids.push(btx)
             }
@@ -1040,6 +1243,55 @@ pub fn ElectrumServer.poll_once(
         if !srv.clients[ci].dead {
             srv.clients[ci].flush_tx()
         }
+    }
+
+    // Re-dispatch any deferred requests whose missing P2P blocks have arrived (or timed out).
+    if !srv.deferred_reqs.is_empty() {
+        let old_def = std.mem.replace(mut srv.deferred_reqs, Vec.new<DeferredElectrumReq>())
+        let still_waiting = Vec.new<DeferredElectrumReq>()
+        for dreq in move old_def {
+            let timed_out = now_unix >= dreq.queued_unix + ELECTRUM_DEFERRED_TIMEOUT_SECS
+            let all_ready = true
+            if !timed_out {
+                for (bh, _) in dreq.needed_blocks {
+                    if !has_block_locally(bh, srv.block_cache, archive_opt) {
+                        all_ready = false
+                        break
+                    }
+                }
+            }
+            if !all_ready {
+                still_waiting.push(move dreq)
+                continue
+            }
+            for ci in 0u64..srv.clients.len() {
+                if !srv.clients[ci].dead && srv.clients[ci].id == dreq.client_id {
+                    let _ = handle_electrum_line(
+                        mut srv.clients[ci],
+                        dreq.line,
+                        header_chain,
+                        chainstate,
+                        mut mempool,
+                        srv.block_cache,
+                        archive_opt,
+                        shindex_opt,
+                        script_flags,
+                        now_unix,
+                        srv.lookup_limit,
+                        srv.async_disk_io,
+                        false, // allow_defer = false on replay so timed-out requests complete
+                        mut srv.pending_disk_jobs,
+                        mut still_waiting,
+                        mut srv.needed_p2p_blocks,
+                    )
+                    if !srv.clients[ci].dead {
+                        srv.clients[ci].flush_tx()
+                    }
+                    break
+                }
+            }
+        }
+        srv.deferred_reqs = move still_waiting
     }
 
     // Prune closed/dead clients.

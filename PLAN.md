@@ -84,11 +84,18 @@ Build an MVP Bitcoin full node in Blood capable of Initial Block Download (IBD) 
 - **Gate:** Verified byte-for-byte against all 9 official `bip-stratum-local` test vectors plus deterministic `SimNet` end-to-end Stratum Local handshake/template/submit tests (`59/59` workspace tests passing). (Passing)
 
 ### Phase 4: Optional Extras
-- **Electrum 1.4 JSON-RPC server + `SHSEG003` `ShIndex` + Zstd `BlockArchive` (`bloodbank/archive.blood`, `bloodbank/shindex.blood`, `veins/electrum.blood`) (Done):** built-in non-blocking newline-delimited JSON-RPC TCP server (`BLOODMONEY_ELECTRUM_TCP`, auto-enabling `BLOODMONEY_ARCHIVE=1` with default per-block `std.compress.zstd` compression and `$datadir/shindex`), disk-backed `SHSEG003` (`block_spans.bin` binary search with zero `tx_locs.bin`, 12B `tx_by_id` with full 32B `txid` verification, 24B 96-bit `sh_to_txs` + delta-varint postings, O(reorg-tail) `orphaned_ranges`), inline IBD indexing, off-thread disk query worker, `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` (default `5000`), live `headers`/`scripthash` push notifications, and P2P `Inv(MSG_WITNESS_TX)` relay on broadcast (`62/62` workspace tests passing; verified live with Sparrow Wallet on `testnet5`).
-- Pruned + indexed Electrum mode: on-demand P2P `get_block` with in-RAM LRU + optional sparse Zstd `BlockArchive` disk cache (~65 GB total mainnet SSD).
+- **Electrum 1.4 JSON-RPC server + `SHSEG003` `ShIndex` + Zstd `BlockArchive` (`bloodbank/archive.blood`, `bloodbank/shindex.blood`, `veins/electrum.blood`) (Done):** built-in non-blocking newline-delimited JSON-RPC TCP server (`BLOODMONEY_ELECTRUM_TCP`), disk-backed `SHSEG003` (`block_spans.bin` binary search with zero `tx_locs.bin`, 12B `tx_by_id` with full 32B `txid` verification, 24B 96-bit `sh_to_txs` + delta-varint postings, O(reorg-tail) `orphaned_ranges`, 64-partition background streaming compaction), inline IBD indexing, off-thread disk query worker, `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` (default `5000`), live `headers`/`scripthash` push notifications, and P2P `Inv(MSG_WITNESS_TX)` relay on broadcast (verified live with Sparrow Wallet on `testnet5`).
+- **Pruned + indexed Electrum mode (`veins/electrum.blood`, `veins/live.blood`, `node/main.blood`) (Done):** decouples `BLOODMONEY_ARCHIVE` from `BLOODMONEY_ELECTRUM_TCP` (~65 GB total mainnet SSD); defers Electrum queries missing local blocks, fetches them on-demand over P2P from `NODE_NETWORK` peers with Neutrino-style era-matched decoy blocks (`BLOODMONEY_ELECTRUM_DECOYS`), shuffled request order, timeout/`notfound` peer failover, header-hash + Merkle-root verification, 64-block in-RAM LRU + sparse Zstd `BlockArchive` disk cache (decoys discarded without caching), and broadcast peer isolation (`63/63` workspace tests passing).
 - Inbound P2P listener (`BLOODMONEY_LISTEN`) + `addr`/`addrv2` peer gossip.
 - Fee estimator (confirmed block fee-rate buckets).
 - BIP324 v2 encrypted transport (opportunistic wire privacy).
+- BIP152 Compact Blocks (`sendcmpct` / `cmpctblock` / `getblocktxn` / `blocktxn`) in live tip-following mode for sub-second block reconstruction from `newblood` and lower Stratum Local stale-share latency.
+- Cluster mempool in `newblood` + deferred exact-weight template sealing in `stone` (snapshot >4,000,000 WU of linearized feerate chunks once per tip/refresh and pack the exact tail once coinbase weight and sigops are finalized, eliminating upfront reserve-weight underfill; cf. `bitcoin/bitcoin#35596` / `#36834`).
+- Native Electrum TLS (`50002`, via `std.tls.Tls` once upgraded to Blood `0.0.26+`).
+- SOCKS5 / Tor proxy support (`BLOODMONEY_PROXY`) + `.onion` peer dialing via `addrv2` (BIP155).
+- Lightweight HTTP `/metrics` & `/status` endpoint (Prometheus/JSON) and optional minimal `bitcoin-cli` JSON-RPC subset.
+- Modern P2P tx-relay polish: BIP133 `feefilter` + BIP339 `wtxidrelay`.
+- `WSEG0004` UTXO snapshot export/import (AssumeUTXO-style hash-verified fast bootstrap).
 
 ### Upstream Blood Tracking (`anomalyco/blood`)
 

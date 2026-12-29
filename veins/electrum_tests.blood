@@ -49,6 +49,7 @@ test "ShIndex persists, reloads, reads raw tx in O(1), and rewinds cleanly on re
 
     provide {
         std.sys.MemFs,
+        std.sys.SystemStdio,
     } {
         let arch = btc.bloodbank.BlockArchive.open_with_zstd("sh_blocks", magic, 0u64, true)?
         let b1_raw = std.bytes.Bytes.new()
@@ -146,6 +147,7 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
         std.sim.SimNetStore,
         std.sim.NetEnv,
         std.sys.MemFs,
+        std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
     } {
@@ -297,5 +299,210 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
             .None => 0i64,
         }
         assert err12_code == -32000i64
+    }
+}
+
+test "Pruned + indexed Electrum defers missing blocks, fetches over P2P with decoys, and populates sparse Zstd cache" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let blk3 = mine_ibd_block(blk2.header.block_hash(), 3u32, base_t + 20u32)
+    let blk4 = mine_ibd_block(blk3.header.block_hash(), 4u32, base_t + 30u32)
+    let blk5 = mine_ibd_block(blk4.header.block_hash(), 5u32, base_t + 40u32)
+
+    let b1_hash = blk1.header.block_hash()
+    let b2_hash = blk2.header.block_hash()
+    let b3_hash = blk3.header.block_hash()
+    let b4_hash = blk4.header.block_hash()
+    let b5_hash = blk5.header.block_hash()
+
+    let cb1_txid = blk1.txs[0u64].txid()
+    let cb1_hex = btc.wire.hash_to_display_hex(cb1_txid)
+
+    let b1_raw = std.bytes.Bytes.new(); blk1.encode(mut b1_raw)
+    let b2_raw = std.bytes.Bytes.new(); blk2.encode(mut b2_raw)
+    let b3_raw = std.bytes.Bytes.new(); blk3.encode(mut b3_raw)
+    let b4_raw = std.bytes.Bytes.new(); blk4.encode(mut b4_raw)
+    let b5_raw = std.bytes.Bytes.new(); blk5.encode(mut b5_raw)
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
+    } {
+        let hc = btc.bloodline.HeaderChain.new(params.clone())
+        let _ = hc.add_header(blk1.header.clone(), 0u32)?
+        let _ = hc.add_header(blk2.header.clone(), 0u32)?
+        let _ = hc.add_header(blk3.header.clone(), 0u32)?
+        let _ = hc.add_header(blk4.header.clone(), 0u32)?
+        hc.ensure_index()
+
+        let cs = btc.pulse.ChainState.open("pruned_el_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_hash = params.genesis.block_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+        let bflags = block_flags_for_height(btc.bloodline.ChainId.Regtest, 1u32)
+        cs.connect_block(blk1.clone(), 1u32, 150u32, bflags, true)?
+        cs.connect_block(blk2.clone(), 2u32, 150u32, bflags, true)?
+        cs.connect_block(blk3.clone(), 3u32, 150u32, bflags, true)?
+        cs.connect_block(blk4.clone(), 4u32, 150u32, bflags, true)?
+
+        // Index blocks 1..4 in ShIndex while leaving sparse BlockArchive completely empty!
+        let si = btc.bloodbank.ShIndex.open("pruned_el_shindex")?
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+        empty_spent.push(Vec.new<Vec<u8>>())
+        let _ = si.index_block(blk1.clone(), 1u32, empty_spent.view_of())?
+        let _ = si.index_block(blk2.clone(), 2u32, empty_spent.view_of())?
+        let _ = si.index_block(blk3.clone(), 3u32, empty_spent.view_of())?
+        let _ = si.index_block(blk4.clone(), 4u32, empty_spent.view_of())?
+
+        let sparse_arch = btc.bloodbank.BlockArchive.open_with_zstd("pruned_el_blocks", magic, 0u64, true)?
+        assert sparse_arch.len() == 0u64
+
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        let arch_opt: Option<btc.bloodbank.BlockArchive> = .Some(move sparse_arch)
+        let si_opt: Option<btc.bloodbank.ShIndex> = .Some(move si)
+        let no_stratum: Option<btc.stone.StratumServer> = .None
+        defer {
+            if move no_stratum is .Some(s) { s.close() }
+        }
+
+        let (el_client_fd, el_server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move el_client_fd)
+        let srv = ElectrumServer.new()
+        srv.add_client_fd(move el_server_fd)
+        let electrum_opt: Option<ElectrumServer> = .Some(move srv)
+        defer {
+            if move electrum_opt is .Some(e) { e.close() }
+        }
+        std.sys.Net.set_nonblocking(el_client_fd, true)?
+        if electrum_opt is .Some(e_ref) {
+            std.sys.Net.set_nonblocking(e_ref.clients[0u64].fd, true)?
+        }
+
+        // Queue Electrum tx + merkle queries for block 1 (missing from sparse archive).
+        send_json_line(el_client_fd, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"blockchain.transaction.get\",\"params\":[\"$cb1_hex\"]}")?
+        send_json_line(el_client_fd, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"blockchain.transaction.get_merkle\",\"params\":[\"$cb1_hex\",1]}")?
+
+        let (node_fd, peer_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer_fd)
+        let fds = Vec.new_linear<std.os.Fd>()
+        fds.push_linear(move node_fd)
+
+        // Pre-populate the deterministic SimNet peer socket with handshake + archival blocks
+        // (for real blk1 + any 2 era-matched decoys from blk2..blk4) + new tip blk5.
+        let setup_res = try {
+            send_msg(peer_fd, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: NODE_NETWORK_BIT,
+                timestamp: 1_700_000_000i64,
+                nonce: 0x11223344u64,
+                user_agent: "/archival-peer/",
+                start_height: 5i32,
+                relay: true,
+            }))?
+            send_msg(peer_fd, magic, P2pMessage.Verack)?
+            let f1 = encode_raw_frame(magic, "block", b1_raw.view_of())
+            let f2 = encode_raw_frame(magic, "block", b2_raw.view_of())
+            let f3 = encode_raw_frame(magic, "block", b3_raw.view_of())
+            let f4 = encode_raw_frame(magic, "block", b4_raw.view_of())
+            let f5 = encode_raw_frame(magic, "block", b5_raw.view_of())
+            std.sys.Net.send(peer_fd, f1.view_of())?
+            std.sys.Net.send(peer_fd, f2.view_of())?
+            std.sys.Net.send(peer_fd, f3.view_of())?
+            std.sys.Net.send(peer_fd, f4.view_of())?
+            let hdrs5 = Vec.with_capacity<btc.wire.Header>(1u64)
+            hdrs5.push(blk5.header.clone())
+            send_msg(peer_fd, magic, P2pMessage.Headers(move hdrs5))?
+            std.sys.Net.send(peer_fd, f5.view_of())?
+        }
+        if setup_res is .Err(e) {
+            close_fd_vec(move fds)
+            fail e
+        }
+
+        let live_cfg = LiveConfig {
+            halving_interval: 150u32,
+            verify_scripts: true,
+            now_unix: 1_700_000_000u32,
+            headers_path: "",
+            max_tip_updates: 1u64,
+            archive_new_blocks: false,
+            electrum_decoys: 2u64,
+        }
+        let stats = follow_tip_on_fds_full(
+            move fds,
+            mut hc,
+            mut cs,
+            mut mp,
+            mut arch_opt,
+            mut no_stratum,
+            mut si_opt,
+            mut electrum_opt,
+            live_cfg,
+        )?
+        assert stats.tip_height == 5u32
+
+        // Drain all P2P messages the node sent to peer_fd and count real + decoy GetData requests.
+        std.sys.Net.set_nonblocking(peer_fd, true)?
+        let pbuf = PeerBuf.new()
+        let _ = fill_buf_nonblocking(peer_fd, mut pbuf)
+        let got_b1_req = false
+        let decoy_reqs = 0u64
+        loop {
+            let msg_opt = try {
+                try_pop_msg(magic, mut pbuf)?
+            } catch {
+                _ => .None,
+            }
+            let .Some(m) = msg_opt else { break }
+            if m is P2pMessage.GetData(invs) {
+                for inv in invs {
+                    if inv.hash == b1_hash {
+                        got_b1_req = true
+                    } else if inv.hash == b2_hash || inv.hash == b3_hash || inv.hash == b4_hash {
+                        decoy_reqs = decoy_reqs + 1u64
+                    }
+                }
+            }
+        }
+        assert got_b1_req
+        assert decoy_reqs == 2u64
+
+        // Verify Electrum received both deferred responses once blk1 arrived over P2P!
+        let replies = read_json_lines(el_client_fd)
+        assert replies.len() == 2u64
+        let r1 = std.json.Value.parse(replies[0u64])?
+        assert r1.get_view("error") is .None
+        let r2 = std.json.Value.parse(replies[1u64])?
+        assert r2.get_view("error") is .None
+        let m2_h = match r2.get_view("result") {
+            .Some(res2) => match res2.get_view("block_height") {
+                .Some(hv) => hv.as_u64() ?? 0u64,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        assert m2_h == 1u64
+
+        // Verify sparse Zstd archive cached ONLY blk1 (NOT decoys blk2..blk4 and NOT live blk5)!
+        let .Some(final_arch) = arch_opt else { assert false; return }
+        assert final_arch.contains(b1_hash)
+        assert !final_arch.contains(b2_hash)
+        assert !final_arch.contains(b3_hash)
+        assert !final_arch.contains(b4_hash)
+        assert !final_arch.contains(b5_hash)
+        assert final_arch.len() == 1u64
     }
 }

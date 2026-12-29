@@ -339,15 +339,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(s) => std.num.parse_u64(s) ?? 1000u64,
                 .None => 1000u64,
             }
-            let enable_archive = enable_electrum || match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
+            let enable_archive = match std.sys.Env.var("BLOODMONEY_ARCHIVE") {
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
-            let enable_archive_zstd = enable_archive && match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
+            let enable_sparse_cache = enable_electrum && !enable_archive
+            let enable_archive_zstd = (enable_archive || enable_sparse_cache) && match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
                 .Some(v) => v != "0" && v != "false",
                 .None => true,
             }
+            let electrum_decoys = match std.sys.Env.var("BLOODMONEY_ELECTRUM_DECOYS") {
+                .Some(s) => std.num.parse_u64(s) ?? 0u64,
+                .None => if enable_sparse_cache { 2u64 } else { 0u64 },
+            }
             let archive_dir = if enable_archive { "$datadir/blocks" } else { "" }
+            let live_blocks_dir = if enable_archive || enable_sparse_cache { "$datadir/blocks" } else { "" }
             let shindex_dir = if enable_electrum { "$datadir/shindex" } else { "" }
             let follow_tip = match std.sys.Env.var("BLOODMONEY_FOLLOW") {
                 .Some(v) => v == "1" || v == "true",
@@ -654,10 +660,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } else {
                                 .None
                             }
-                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum)...\n")?
-                            let live_arch: Option<btc.bloodbank.BlockArchive> = if enable_archive {
+                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum)...\n")?
+                            let live_arch: Option<btc.bloodbank.BlockArchive> = if live_blocks_dir != "" {
                                 try {
-                                    .Some(btc.bloodbank.BlockArchive.open_with_zstd(archive_dir, params.magic, 0u64, enable_archive_zstd)?)
+                                    .Some(btc.bloodbank.BlockArchive.open_with_zstd(live_blocks_dir, params.magic, 0u64, enable_archive_zstd)?)
                                 } catch {
                                     std.sys.IoError { .. } => .None,
                                     btc.bloodbank.ArchiveError.CorruptIndex => .None,
@@ -666,22 +672,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } else {
                                 .None
                             }
-                            if live_arch is .Some(arch_ref) {
-                                if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-                                    let active_h = header_chain.active_path_hashes()
-                                    let t_sh0 = std.sys.Clock.now()
-                                    let cu_res = try si.catch_up_from_archive(arch_ref, active_h.view_of(), cs.tip_height)
-                                    let cu_tip = si.tip_height
-                                    let cu_txs = si.next_tx_num
-                                    shindex_opt = .Some(move si)
-                                    match cu_res {
-                                        .Ok(n_idx) => {
-                                            if n_idx > 0u64 {
-                                                let cu_ms = (std.sys.Clock.now() - t_sh0) / 1_000_000u64
-                                                std.sys.Stdio.write_out("ShIndex caught up $n_idx archived block(s) to height=$cu_tip ($cu_txs txs) in ${cu_ms}ms.\n")?
-                                            }
-                                        },
-                                        .Err(e) => fail e,
+                            if enable_archive {
+                                if live_arch is .Some(arch_ref) {
+                                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                                        let active_h = header_chain.active_path_hashes()
+                                        let t_sh0 = std.sys.Clock.now()
+                                        let cu_res = try si.catch_up_from_archive(arch_ref, active_h.view_of(), cs.tip_height)
+                                        let cu_tip = si.tip_height
+                                        let cu_txs = si.next_tx_num
+                                        shindex_opt = .Some(move si)
+                                        match cu_res {
+                                            .Ok(n_idx) => {
+                                                if n_idx > 0u64 {
+                                                    let cu_ms = (std.sys.Clock.now() - t_sh0) / 1_000_000u64
+                                                    std.sys.Stdio.write_out("ShIndex caught up $n_idx archived block(s) to height=$cu_tip ($cu_txs txs) in ${cu_ms}ms.\n")?
+                                                }
+                                            },
+                                            .Err(e) => fail e,
+                                        }
                                     }
                                 }
                             }
@@ -694,6 +702,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 peers_path: peers_path.clone(),
                                 mempool_path: mempool_path.clone(),
                                 max_tip_updates: 0u64,
+                                archive_new_blocks: enable_archive,
+                                electrum_decoys,
                             }
                             let _ = btc.veins.follow_tip_multi_addrs_full(
                                 addrs.view_of(),

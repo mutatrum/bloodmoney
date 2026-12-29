@@ -68,7 +68,8 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_STRATUM_TCP` | unset | Bind Stratum Local Direct Framed TCP listener (e.g. `127.0.0.1:3332`) in follow mode |
 | `BLOODMONEY_STRATUM_UNIX` | unset | Bind Stratum Local Unix domain socket IPC path (e.g. `/tmp/bloodmoney-stratum.sock`) in follow mode |
 | `BLOODMONEY_STRATUM_PAYOUT` | unset | Hex-encoded coinbase payout `scriptPubKey` for Stratum Local templates |
-| `BLOODMONEY_ELECTRUM_TCP` | unset | Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. `0.0.0.0:50001`) in follow mode; auto-enables `BLOODMONEY_ARCHIVE=1` and `$datadir/shindex` |
+| `BLOODMONEY_ELECTRUM_TCP` | unset | Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. `0.0.0.0:50001`) in follow mode; enables `$datadir/shindex`. With `BLOODMONEY_ARCHIVE=0` (default), runs in **pruned + indexed** mode (~65 GB mainnet SSD) using on-demand P2P `getdata` + sparse Zstd `blocks/` cache; with `BLOODMONEY_ARCHIVE=1`, serves 100% locally from full Zstd `blocks/` (~615 GB) |
+| `BLOODMONEY_ELECTRUM_DECOYS` | `2` (pruned) / `0` (archival) | Neutrino-style era-matched decoy block fetches per on-demand P2P historical block lookup in pruned + indexed Electrum mode |
 | `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` | `5000` | Max confirmed txs per scripthash query (`0` = unlimited), protecting HDD reads and live latency on high-reuse addresses |
 | `BLOODMONEY_ASSUMEVALID` | `0` | `0` = verify all scripts (default); `64-char block hash` = skip scripts up to that active-chain ancestor (Core style); `height` = skip scripts `<= height`; `1` = skip IBD scripts (live tip blocks always verify) |
 | `BLOODMONEY_HEADERS_ONLY` | `0` | Set `1` to sync headers only |

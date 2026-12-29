@@ -11,6 +11,101 @@ pub struct LiveConfig {
     pub peers_path: str = "",
     pub mempool_path: str = "",
     pub max_tip_updates: u64 = 0u64, // 0 = run indefinitely; > 0 = stop after N tip updates (tests)
+    pub archive_new_blocks: bool = true, // false in pruned+indexed mode (only sparse on-demand blocks cached)
+    pub electrum_decoys: u64 = 0u64, // Neutrino-style era-matched decoy blocks per on-demand P2P fetch
+}
+
+priv const ON_DEMAND_TIMEOUT_NS: u64 = 8_000_000_000u64
+priv const ON_DEMAND_MAX_ATTEMPTS: u32 = 3u32
+
+priv struct OnDemandEntry {
+    hash: [u8; 32],
+    height: u32,
+    peer_idx: u64,
+    sent_ns: u64,
+    attempts: u32,
+    is_decoy: bool,
+}
+
+priv fn xorshift64(x: u64) -> u64 {
+    let v = if x == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { x }
+    v = v ^ (v << 13u64)
+    v = v ^ (v >> 7u64)
+    v = v ^ (v << 17u64)
+    v
+}
+
+/// Picks an alive peer for on-demand historical block fetches, preferring `NODE_NETWORK`
+/// archival peers for blocks older than 288 blocks and rotating across peers.
+priv fn pick_archival_peer(
+    peers: [PeerSlot],
+    height: u32,
+    tip_height: u32,
+    exclude_peer: Option<u64>,
+    rr_offset: u64,
+) -> Option<u64> {
+    let n = peers.len
+    if n == 0u64 { return .None }
+    let need_full = height.saturating_add(288u32) < tip_height
+    // Pass 1: alive NODE_NETWORK peer != exclude_peer (when need_full).
+    if need_full {
+        for step in 0u64..n {
+            let pi = (rr_offset + step) % n
+            if !peers[pi].alive { continue }
+            if (peers[pi].services & NODE_NETWORK_BIT) == 0u64 { continue }
+            if exclude_peer is .Some(ex) {
+                if pi == ex { continue }
+            }
+            return .Some(pi)
+        }
+    }
+    // Pass 2: any alive peer != exclude_peer.
+    for step in 0u64..n {
+        let pi = (rr_offset + step) % n
+        if !peers[pi].alive { continue }
+        if exclude_peer is .Some(ex) {
+            if pi == ex { continue }
+        }
+        return .Some(pi)
+    }
+    // Pass 3: allow exclude_peer if it is the only alive peer.
+    if exclude_peer is .Some(ex) {
+        if ex < n && peers[ex].alive { return .Some(ex) }
+    }
+    .None
+}
+
+/// Verifies a P2P-fetched on-demand block's header hash and transaction Merkle root
+/// before inserting it into the RAM LRU or sparse Zstd `BlockArchive`.
+priv fn verify_on_demand_block(expected_hash: [u8; 32], raw: [u8]) -> bool {
+    if raw.len < 80u64 { return false }
+    if btc.wire.sha256d(raw[0u64..80u64]) != expected_hash { return false }
+    let blk = match try btc.wire.Block.decode_exact(raw) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    if blk.txs.is_empty() { return false }
+    let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
+    for tx in blk.txs { txids.push(tx.txid()) }
+    let mr = btc.wire.compute_merkle_root(txids.view_of())
+    !mr.mutated && mr.root == blk.header.merkle_root
+}
+
+priv fn peer_in_list(list: [u64], pi: u64) -> bool {
+    for x in list {
+        if x == pi { return true }
+    }
+    false
+}
+
+priv fn record_fetch_peer(mut recent: Vec<u64>, pi: u64) {
+    if peer_in_list(recent.view_of(), pi) { return }
+    if recent.len() >= 16u64 {
+        let next = Vec.with_capacity<u64>(16u64)
+        for i in 1u64..recent.len() { next.push(recent[i]) }
+        recent = move next
+    }
+    recent.push(pi)
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -504,6 +599,10 @@ pub fn follow_tip_on_fds_full(
 
     let pending_blocks = Map.new<uint.U256, PendingBlockEntry>()
     let requested = Map.new<uint.U256, bool>()
+    let on_demand_pending = Map.new<uint.U256, OnDemandEntry>()
+    let recent_fetch_peers = Vec.new<u64>()
+    let od_rng = std.sys.Clock.now() ^ 0x9e37_79b9_7f4a_7c15u64
+    let od_rr = 0u64
     let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
 
     let blocks_connected = 0u64
@@ -586,15 +685,34 @@ pub fn follow_tip_on_fds_full(
                                 cfg.verify_scripts,
                             )?
                             mempool.on_block_connected(entry.block)
-                            let touched = archive_and_index_block(
-                                mut archive_opt,
-                                mut shindex_opt,
-                                chainstate,
-                                entry.block,
-                                bh,
-                                entry.raw.view_of(),
-                                h_u32,
-                            )?
+                            let touched = if cfg.archive_new_blocks {
+                                archive_and_index_block(
+                                    mut archive_opt,
+                                    mut shindex_opt,
+                                    chainstate,
+                                    entry.block,
+                                    bh,
+                                    entry.raw.view_of(),
+                                    h_u32,
+                                )?
+                            } else {
+                                let no_arch: Option<btc.bloodbank.BlockArchive> = .None
+                                let t = archive_and_index_block(
+                                    mut no_arch,
+                                    mut shindex_opt,
+                                    chainstate,
+                                    entry.block,
+                                    bh,
+                                    entry.raw.view_of(),
+                                    h_u32,
+                                )?
+                                if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
+                                    esrv.put_cached_block(bh, entry.raw.clone())
+                                    let prev_e = std.mem.replace(mut electrum_opt, .Some(move esrv))
+                                    if move prev_e is .Some(pe) { pe.close() }
+                                }
+                                t
+                            }
                             chainstate.flush()?
                             notify_electrum_if_some(
                                 mut electrum_opt,
@@ -665,15 +783,34 @@ pub fn follow_tip_on_fds_full(
                         for bi in 0u64..branch.len() {
                             let (bh, raw_b) = raws[bi]
                             let bh_u32 = (need_start + bi).to_u32()
-                            let t = archive_and_index_block(
-                                mut archive_opt,
-                                mut shindex_opt,
-                                chainstate,
-                                branch[bi],
-                                bh,
-                                raw_b.view_of(),
-                                bh_u32,
-                            )?
+                            let t = if cfg.archive_new_blocks {
+                                archive_and_index_block(
+                                    mut archive_opt,
+                                    mut shindex_opt,
+                                    chainstate,
+                                    branch[bi],
+                                    bh,
+                                    raw_b.view_of(),
+                                    bh_u32,
+                                )?
+                            } else {
+                                let no_arch: Option<btc.bloodbank.BlockArchive> = .None
+                                let rt = archive_and_index_block(
+                                    mut no_arch,
+                                    mut shindex_opt,
+                                    chainstate,
+                                    branch[bi],
+                                    bh,
+                                    raw_b.view_of(),
+                                    bh_u32,
+                                )?
+                                if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
+                                    esrv.put_cached_block(bh, raw_b.clone())
+                                    let prev_e = std.mem.replace(mut electrum_opt, .Some(move esrv))
+                                    if move prev_e is .Some(pe) { pe.close() }
+                                }
+                                rt
+                            }
                             for sh in t { all_touched.push(sh) }
                         }
                         chainstate.flush()?
@@ -802,15 +939,34 @@ pub fn follow_tip_on_fds_full(
                     continue
                 }
                 let mined_touched = try {
-                    archive_and_index_block(
-                        mut archive_opt,
-                        mut shindex_opt,
-                        chainstate,
-                        sb,
-                        sbh,
-                        raw_b.view_of(),
-                        chainstate.tip_height,
-                    )?
+                    if cfg.archive_new_blocks {
+                        archive_and_index_block(
+                            mut archive_opt,
+                            mut shindex_opt,
+                            chainstate,
+                            sb,
+                            sbh,
+                            raw_b.view_of(),
+                            chainstate.tip_height,
+                        )?
+                    } else {
+                        let no_arch: Option<btc.bloodbank.BlockArchive> = .None
+                        let mt = archive_and_index_block(
+                            mut no_arch,
+                            mut shindex_opt,
+                            chainstate,
+                            sb,
+                            sbh,
+                            raw_b.view_of(),
+                            chainstate.tip_height,
+                        )?
+                        if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
+                            esrv.put_cached_block(sbh, raw_b.view_of().to_vec())
+                            let prev_e = std.mem.replace(mut electrum_opt, .Some(move esrv))
+                            if move prev_e is .Some(pe) { pe.close() }
+                        }
+                        mt
+                    }
                 } catch {
                     std.sys.IoError { .. } => Vec.new<[u8; 32]>(),
                 }
@@ -881,13 +1037,15 @@ pub fn follow_tip_on_fds_full(
             if move prev_srv is .Some(ps) { ps.close() }
         }
 
-        // Service native Electrum 1.4 JSON-RPC TCP clients (Sparrow, Electrum, BlueWallet)
-        // and announce any broadcast mempool transactions to all alive P2P peers.
+        // Service native Electrum 1.4 JSON-RPC TCP clients (Sparrow, Electrum, BlueWallet),
+        // dispatch on-demand P2P historical block fetches (with optional Neutrino-style decoys),
+        // and announce any broadcast mempool transactions with broadcast isolation.
         let electrum_active = false
         let esrv_cur = std.mem.replace(mut electrum_opt, .None)
         if move esrv_cur is .Some(esrv) {
             electrum_active = true
             esrv.async_disk_io = true
+            esrv.p2p_fetch_enabled = true
             loop {
                 match el_res_ch.try_recv() {
                     .Ok(eres) => esrv.apply_disk_result(eres),
@@ -909,6 +1067,128 @@ pub fn follow_tip_on_fds_full(
                 el_sflags,
                 el_now,
             )
+            // Schedule on-demand P2P block fetches for any missing historical blocks (+ era-matched decoys).
+            let needed_p2p = esrv.take_needed_p2p_blocks()
+            if !needed_p2p.is_empty() {
+                let batch = Vec.new<([u8; 32], u32, bool)>()
+                let seen_batch = Map.new<uint.U256, bool>()
+                let tip_h = header_chain.tip_height()
+                for (nbh, nh) in needed_p2p {
+                    let nbk = uint.U256.from_le_bytes(nbh)
+                    if (on_demand_pending.get_view(nbk) is .Some(_))
+                        || esrv.has_cached_block(nbh)
+                        || (seen_batch.get_view(nbk) is .Some(_))
+                    {
+                        continue
+                    }
+                    let _ = seen_batch.insert(nbk, true)
+                    batch.push((nbh, nh, false))
+                    if cfg.electrum_decoys > 0u64 && tip_h >= 2u32 {
+                        let win_lo = if nh > 20_000u32 { nh - 20_000u32 } else { 1u32 }
+                        let win_hi = if nh.saturating_add(20_000u32) < tip_h { nh + 20_000u32 } else { tip_h }
+                        let span = if win_hi >= win_lo { (win_hi - win_lo).to_u64() + 1u64 } else { 1u64 }
+                        let added_d = 0u64
+                        let tries = 0u64
+                        while added_d < cfg.electrum_decoys && tries < cfg.electrum_decoys * 4u64 {
+                            tries = tries + 1u64
+                            od_rng = xorshift64(od_rng)
+                            let dh = win_lo + (od_rng % span).to_u32()
+                            if dh == nh || dh == 0u32 || dh > tip_h { continue }
+                            let didx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - dh)
+                            let dbh = header_chain.nodes[didx].hash
+                            let dbk = uint.U256.from_le_bytes(dbh)
+                            if (on_demand_pending.get_view(dbk) is .Some(_))
+                                || esrv.has_cached_block(dbh)
+                                || (seen_batch.get_view(dbk) is .Some(_))
+                            {
+                                continue
+                            }
+                            let _ = seen_batch.insert(dbk, true)
+                            batch.push((dbh, dh, true))
+                            added_d = added_d + 1u64
+                        }
+                    }
+                }
+                // Shuffle combined real + decoy batch so peers never see chronological wallet scans.
+                if batch.len() > 1u64 {
+                    let si = batch.len() - 1u64
+                    while si > 0u64 {
+                        od_rng = xorshift64(od_rng)
+                        let sj = od_rng % (si + 1u64)
+                        let tmp = batch[si]
+                        batch[si] = batch[sj]
+                        batch[sj] = tmp
+                        si = si - 1u64
+                    }
+                }
+                let now_od = std.sys.Clock.now()
+                for (fbh, fh, is_decoy) in batch {
+                    if pick_archival_peer(peers.view_of(), fh, tip_h, .None, od_rr) is .Some(fpi) {
+                        od_rr = od_rr + 1u64
+                        let invs = Vec.with_capacity<InvVector>(1u64)
+                        invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: fbh })
+                        if queue_peer_msg(mut peer_tx_bufs[fpi], peer_tx_offs[fpi], magic, P2pMessage.GetData(move invs))
+                            && flush_peer_tx(peers[fpi].fd, mut peer_tx_bufs[fpi], mut peer_tx_offs[fpi])
+                        {
+                            let _ = on_demand_pending.insert(
+                                uint.U256.from_le_bytes(fbh),
+                                OnDemandEntry {
+                                    hash: fbh,
+                                    height: fh,
+                                    peer_idx: fpi,
+                                    sent_ns: now_od,
+                                    attempts: 1u32,
+                                    is_decoy,
+                                },
+                            )
+                            if !is_decoy {
+                                record_fetch_peer(mut recent_fetch_peers, fpi)
+                            }
+                        } else {
+                            peers[fpi].alive = false
+                            if use_poller { deregister_quiet(mut poller, peers[fpi].fd) }
+                        }
+                    }
+                }
+            }
+            // Retry timed-out on-demand fetches on a different archival peer (drop expired decoys).
+            if !on_demand_pending.is_empty() {
+                let now_od = std.sys.Clock.now()
+                let expired = Vec.new<uint.U256>()
+                for (ok, ov) in on_demand_pending.entries() {
+                    if now_od >= ov.sent_ns + ON_DEMAND_TIMEOUT_NS {
+                        expired.push(ok)
+                    }
+                }
+                let tip_h = header_chain.tip_height()
+                for ek in expired {
+                    if on_demand_pending.remove(ek) is .Some(od) {
+                        if !od.is_decoy && od.attempts < ON_DEMAND_MAX_ATTEMPTS {
+                            if pick_archival_peer(peers.view_of(), od.height, tip_h, .Some(od.peer_idx), od_rr) is .Some(npi) {
+                                od_rr = od_rr + 1u64
+                                let invs = Vec.with_capacity<InvVector>(1u64)
+                                invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: od.hash })
+                                if queue_peer_msg(mut peer_tx_bufs[npi], peer_tx_offs[npi], magic, P2pMessage.GetData(move invs))
+                                    && flush_peer_tx(peers[npi].fd, mut peer_tx_bufs[npi], mut peer_tx_offs[npi])
+                                {
+                                    let _ = on_demand_pending.insert(
+                                        ek,
+                                        OnDemandEntry {
+                                            hash: od.hash,
+                                            height: od.height,
+                                            peer_idx: npi,
+                                            sent_ns: now_od,
+                                            attempts: od.attempts + 1u32,
+                                            is_decoy: false,
+                                        },
+                                    )
+                                    record_fetch_peer(mut recent_fetch_peers, npi)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for ejob in move esrv.take_pending_disk_jobs() {
                 if el_req_ch.try_send(move ejob) is .Ok(_) {
                     let et = fork {
@@ -922,8 +1202,17 @@ pub fn follow_tip_on_fds_full(
             }
             for btxid in bcast_txids {
                 txs_accepted = txs_accepted + 1u64
+                // Broadcast isolation: prefer peers not used for recent historical block fetches.
+                let has_isolated = false
+                for pi in 0u64..peers.len() {
+                    if peers[pi].alive && !peer_in_list(recent_fetch_peers.view_of(), pi) {
+                        has_isolated = true
+                        break
+                    }
+                }
                 for pi in 0u64..peers.len() {
                     if !peers[pi].alive { continue }
+                    if has_isolated && peer_in_list(recent_fetch_peers.view_of(), pi) { continue }
                     let ann = Vec.with_capacity<InvVector>(1u64)
                     ann.push(InvVector { kind: MSG_WITNESS_TX, hash: btxid })
                     if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.Inv(move ann))
@@ -1006,6 +1295,29 @@ pub fn follow_tip_on_fds_full(
                     }
                     let hdr_hash = btc.wire.sha256d(frame.payload.view_of()[0u64..80u64])
                     let bkey = uint.U256.from_le_bytes(hdr_hash)
+                    // Handle on-demand historical Electrum fetches (and discard Neutrino decoys).
+                    if on_demand_pending.remove(bkey) is .Some(od) {
+                        if !od.is_decoy {
+                            if verify_on_demand_block(od.hash, frame.payload.view_of()) {
+                                let raw_od = frame.payload.clone()
+                                if std.mem.replace(mut electrum_opt, .None) is .Some(esrv) {
+                                    esrv.put_cached_block(od.hash, raw_od)
+                                    let prev_e = std.mem.replace(mut electrum_opt, .Some(move esrv))
+                                    if move prev_e is .Some(pe) { pe.close() }
+                                }
+                                let _ = try {
+                                    let _ = archive_put_if_some(mut archive_opt, od.hash, frame.payload.view_of())?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                            } else {
+                                parse_failed = true
+                                break
+                            }
+                        }
+                        continue
+                    }
                     // Only accept blocks we requested or whose PoW-validated header is in header_chain,
                     // capped at 64 pending blocks to prevent OOM DoS in live mode.
                     let known_blk = (requested.get_view(bkey) is .Some(_))
@@ -1136,6 +1448,38 @@ pub fn follow_tip_on_fds_full(
                     P2pMessage.GetHeaders(req) => {
                         let n = serve_getheaders(peers[pi].fd, magic, mut header_chain, req)
                         headers_served = headers_served + n
+                    },
+                    P2pMessage.NotFound(invs) => {
+                        let tip_h = header_chain.tip_height()
+                        let now_od = std.sys.Clock.now()
+                        for inv in invs {
+                            let nk = uint.U256.from_le_bytes(inv.hash)
+                            if on_demand_pending.remove(nk) is .Some(od) {
+                                if !od.is_decoy && od.attempts < ON_DEMAND_MAX_ATTEMPTS {
+                                    if pick_archival_peer(peers.view_of(), od.height, tip_h, .Some(pi), od_rr) is .Some(npi) {
+                                        od_rr = od_rr + 1u64
+                                        let retry_invs = Vec.with_capacity<InvVector>(1u64)
+                                        retry_invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: od.hash })
+                                        if queue_peer_msg(mut peer_tx_bufs[npi], peer_tx_offs[npi], magic, P2pMessage.GetData(move retry_invs))
+                                            && flush_peer_tx(peers[npi].fd, mut peer_tx_bufs[npi], mut peer_tx_offs[npi])
+                                        {
+                                            let _ = on_demand_pending.insert(
+                                                nk,
+                                                OnDemandEntry {
+                                                    hash: od.hash,
+                                                    height: od.height,
+                                                    peer_idx: npi,
+                                                    sent_ns: now_od,
+                                                    attempts: od.attempts + 1u32,
+                                                    is_decoy: false,
+                                                },
+                                            )
+                                            record_fetch_peer(mut recent_fetch_peers, npi)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
                     _ => {},
                 }
