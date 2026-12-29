@@ -741,7 +741,7 @@ pub fn follow_tip_on_fds_full(
                                 block_flags_for_height(chain_id, h_u32),
                                 cfg.verify_scripts,
                             )?
-                            mempool.on_block_connected(entry.block)
+                            mempool.on_block_connected_at_height(entry.block, h_u32)
                             let touched = if cfg.archive_new_blocks {
                                 archive_and_index_block(
                                     mut archive_opt,
@@ -824,8 +824,8 @@ pub fn follow_tip_on_fds_full(
                             cfg.verify_scripts,
                         )?
                         let _ = disc
-                        for rb in branch {
-                            mempool.on_block_connected(rb)
+                        for bi in 0u64..branch.len() {
+                            mempool.on_block_connected_at_height(branch[bi], (need_start + bi).to_u32())
                         }
                         mempool.evict_invalid_after_reorg(chainstate)
                         if std.mem.replace(mut shindex_opt, .None) is .Some(si) {

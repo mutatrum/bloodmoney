@@ -52,6 +52,7 @@ pub struct Mempool {
     pub max_bytes: u64,
     pub min_relay_feerate: u64,
     pub mempool_min_feerate: u64,
+    pub fee_estimator: FeeEstimator,
 }
 
 pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
@@ -64,6 +65,7 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         max_bytes: cap,
         min_relay_feerate: min_r,
         mempool_min_feerate: min_r,
+        fee_estimator: FeeEstimator.new(),
     }
 }
 
@@ -675,6 +677,32 @@ pub fn Mempool.on_block_connected(mut mp: Mempool, block: btc.wire.Block) {
             recompute_entry_stats(mut mp, dk)
         }
     }
+}
+
+/// Records confirmation latencies for mempool transactions included in `block` at `block_height`
+/// into `mp.fee_estimator`, then evicts confirmed and conflicting transactions from the mempool.
+pub fn Mempool.on_block_connected_at_height(
+    mut mp: Mempool,
+    block: btc.wire.Block,
+    block_height: u32,
+) {
+    let confirmed = Vec.new<(u64, u32)>()
+    let ti = 1u64
+    while ti < block.txs.len() {
+        let txid = block.txs[ti].txid()
+        let key = uint.U256.from_le_bytes(txid)
+        if mp.entries.get_view(key) is .Some(me) {
+            let rate_kvb = if me.vsize > 0u64 && me.fee > 0i64 {
+                (me.fee.to_u64() * 1000u64) / me.vsize
+            } else {
+                0u64
+            }
+            confirmed.push((rate_kvb, me.added_height))
+        }
+        ti = ti + 1u64
+    }
+    mp.fee_estimator.record_confirmed_txs(block_height, confirmed.view_of())
+    mp.on_block_connected(block)
 }
 
 /// Re-inserts non-coinbase transactions from a disconnected block back into the mempool on reorg.

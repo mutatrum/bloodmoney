@@ -1,0 +1,211 @@
+/// Confirmed-block fee-rate estimator (exponentially decayed logarithmic buckets)
+/// and Electrum 1.4 `mempool.get_fee_histogram` builder (`btc.newblood`).
+namespace btc.newblood;
+
+priv const FEE_NUM_BUCKETS: u64 = 24u64
+priv const FEE_NUM_HORIZONS: u64 = 6u64
+priv const FEE_SCALE: u64 = 1000u64 // fixed-point 1.000 tx weight
+priv const FEE_DECAY_NUM: u64 = 95u64
+priv const FEE_DECAY_DEN: u64 = 100u64
+priv const BLOCK_TARGET_VBYTES: u64 = 1_000_000u64 // 1 vMB per block
+
+/// Logarithmic fee-rate bucket lower bounds in `sat/kvB` (1 sat/vB .. 10,000 sat/vB).
+priv const FEE_BUCKET_BOUNDS: [u64; 24] = [
+    1_000u64, 2_000u64, 3_000u64, 4_000u64, 5_000u64, 6_000u64,
+    8_000u64, 10_000u64, 12_000u64, 15_000u64, 20_000u64, 25_000u64,
+    30_000u64, 40_000u64, 50_000u64, 75_000u64, 100_000u64, 150_000u64,
+    200_000u64, 300_000u64, 500_000u64, 1_000_000u64, 2_000_000u64, 10_000_000u64,
+]
+
+/// Confirmation target horizons in blocks.
+priv const FEE_HORIZONS: [u32; 6] = [1u32, 2u32, 4u32, 6u32, 12u32, 24u32]
+
+/// Exponentially decayed bucketed fee-rate estimator.
+pub struct FeeEstimator {
+    pub blocks_observed: u64,
+    pub total_in_bucket: Vec<u64>,       // len = 24 (scaled by FEE_SCALE)
+    pub confirmed_within: Vec<Vec<u64>>, // [horizon 0..6][bucket 0..24] (scaled by FEE_SCALE)
+}
+
+pub fn FeeEstimator.new() -> FeeEstimator {
+    let total = Vec.with_capacity<u64>(FEE_NUM_BUCKETS)
+    for _ in 0u64..FEE_NUM_BUCKETS { total.push(0u64) }
+    let conf = Vec.with_capacity<Vec<u64>>(FEE_NUM_HORIZONS)
+    for _ in 0u64..FEE_NUM_HORIZONS {
+        let row = Vec.with_capacity<u64>(FEE_NUM_BUCKETS)
+        for _ in 0u64..FEE_NUM_BUCKETS { row.push(0u64) }
+        conf.push(move row)
+    }
+    FeeEstimator {
+        blocks_observed: 0u64,
+        total_in_bucket: total,
+        confirmed_within: conf,
+    }
+}
+
+priv fn bucket_for_feerate(sat_kvb: u64) -> u64 {
+    let b = 0u64
+    for i in 0u64..FEE_NUM_BUCKETS {
+        if sat_kvb >= FEE_BUCKET_BOUNDS[i] {
+            b = i
+        } else {
+            break
+        }
+    }
+    b
+}
+
+priv fn horizon_idx_for_target(target_blocks: u32) -> u64 {
+    for h in 0u64..FEE_NUM_HORIZONS {
+        if target_blocks <= FEE_HORIZONS[h] {
+            return h
+        }
+    }
+    FEE_NUM_HORIZONS - 1u64
+}
+
+/// Decays historical bucket weights and records confirmation latencies for all mempool
+/// transactions confirmed in `block` at `block_height`.
+pub fn FeeEstimator.record_confirmed_txs(
+    mut fe: FeeEstimator,
+    block_height: u32,
+    confirmed: [(u64, u32)], // (feerate_sat_kvb, added_height)
+) {
+    // Exponentially decay all existing buckets so recent fee regimes dominate.
+    for b in 0u64..FEE_NUM_BUCKETS {
+        fe.total_in_bucket[b] = (fe.total_in_bucket[b] * FEE_DECAY_NUM) / FEE_DECAY_DEN
+    }
+    for h in 0u64..FEE_NUM_HORIZONS {
+        for b in 0u64..FEE_NUM_BUCKETS {
+            fe.confirmed_within[h][b] = (fe.confirmed_within[h][b] * FEE_DECAY_NUM) / FEE_DECAY_DEN
+        }
+    }
+
+    for (sat_kvb, added_h) in confirmed {
+        let wait_blks = if block_height > added_h { block_height - added_h } else { 1u32 }
+        let b = bucket_for_feerate(sat_kvb)
+        fe.total_in_bucket[b] = fe.total_in_bucket[b] + FEE_SCALE
+        for h in 0u64..FEE_NUM_HORIZONS {
+            if wait_blks <= FEE_HORIZONS[h] {
+                fe.confirmed_within[h][b] = fe.confirmed_within[h][b] + FEE_SCALE
+            }
+        }
+    }
+    fe.blocks_observed = fe.blocks_observed + 1u64
+}
+
+/// Estimates the lowest fee rate (in `sat/kvB`) with >= 85% historical confirmation success
+/// within `target_blocks`, or `.None` if insufficient confirmed samples exist yet.
+pub fn FeeEstimator.estimate_from_history(fe: FeeEstimator, target_blocks: u32) -> Option<u64> {
+    if fe.blocks_observed < 2u64 { return .None }
+    let h = horizon_idx_for_target(target_blocks)
+    let cum_total = 0u64
+    let cum_conf = 0u64
+    let best_bucket: Option<u64> = .None
+    let b = FEE_NUM_BUCKETS
+    while b > 0u64 {
+        b = b - 1u64
+        let bt = fe.total_in_bucket[b]
+        cum_total = cum_total + bt
+        cum_conf = cum_conf + fe.confirmed_within[h][b]
+        // Require >= 2.0 weighted samples and >= 85% confirmation rate from bucket `b` upward.
+        if cum_total >= 2u64 * FEE_SCALE && cum_conf * 100u64 >= cum_total * 85u64 {
+            if bt > 0u64 {
+                best_bucket = .Some(b)
+            }
+        } else if cum_total >= 2u64 * FEE_SCALE {
+            break
+        }
+    }
+    match best_bucket {
+        .Some(bi) => .Some(FEE_BUCKET_BOUNDS[bi]),
+        .None => .None,
+    }
+}
+
+/// Computes the Electrum 1.4 `mempool.get_fee_histogram` buckets `[(fee_sat_per_vb, vsize)]`,
+/// sorted from highest fee rate to lowest.
+pub fn Mempool.fee_histogram(mp: Mempool) -> Vec<(u64, u64)> {
+    let vsizes = Vec.with_capacity<u64>(FEE_NUM_BUCKETS)
+    for _ in 0u64..FEE_NUM_BUCKETS { vsizes.push(0u64) }
+    for (_, me) in mp.entries.entries() {
+        let rate_kvb = if me.vsize > 0u64 && me.fee > 0i64 {
+            (me.fee.to_u64() * 1000u64) / me.vsize
+        } else {
+            0u64
+        }
+        let b = bucket_for_feerate(rate_kvb)
+        vsizes[b] = vsizes[b] + me.vsize
+    }
+    let out = Vec.new<(u64, u64)>()
+    let b = FEE_NUM_BUCKETS
+    while b > 0u64 {
+        b = b - 1u64
+        if vsizes[b] > 0u64 {
+            let sat_vb = FEE_BUCKET_BOUNDS[b] / 1000u64
+            out.push((sat_vb, vsizes[b]))
+        }
+    }
+    out
+}
+
+/// Estimates the fee rate (in `sat/kvB`) required to confirm within `target_blocks`, combining:
+/// 1. Exponentially decayed confirmed-block history (`FeeEstimator`),
+/// 2. Live mempool backlog depth (`target_blocks * 1 vMB`), and
+/// 3. Active mempool/relay floor (`max(mempool_min_feerate, min_relay_feerate)`).
+pub fn Mempool.estimate_fee_sat_kvb(mp: Mempool, target_blocks: u32) -> u64 {
+    let eff_target = if target_blocks == 0u32 { 1u32 } else { target_blocks }
+    let floor = if mp.mempool_min_feerate > mp.min_relay_feerate {
+        mp.mempool_min_feerate
+    } else {
+        mp.min_relay_feerate
+    }
+    let best = floor
+
+    // 1. Confirmed-block historical estimate.
+    if mp.fee_estimator.estimate_from_history(eff_target) is .Some(hist_kvb) {
+        if hist_kvb > best { best = hist_kvb }
+    }
+
+    // 2. Live mempool backlog lower bound (responds immediately to sudden fee spikes).
+    let budget_vb = eff_target.to_u64() * BLOCK_TARGET_VBYTES
+    let hist = mp.fee_histogram()
+    let cum_vb = 0u64
+    for (sat_vb, vb) in hist {
+        cum_vb = cum_vb + vb
+        if cum_vb >= budget_vb {
+            let mp_kvb = sat_vb * 1000u64
+            if mp_kvb > best { best = mp_kvb }
+            break
+        }
+    }
+    best
+}
+
+/// Formats a fee rate in `sat/kvB` as a decimal `BTC/kvB` JSON number string (e.g. `1000 -> "0.00001"`).
+pub fn format_btc_per_kvb(sat_kvb: u64) -> str {
+    let whole = sat_kvb / 100_000_000u64
+    let frac = sat_kvb % 100_000_000u64
+    if frac == 0u64 {
+        return "${whole}.0"
+    }
+    // Build 8-digit zero-padded fractional part, then trim trailing zeros.
+    let digits = Vec.with_capacity<u8>(8u64)
+    let div = 10_000_000u64
+    let rem = frac
+    for _ in 0u64..8u64 {
+        let d = (rem / div).to_u8()
+        digits.push(0x30u8 + d)
+        rem = rem % div
+        div = div / 10u64
+    }
+    let end = 8u64
+    while end > 1u64 && digits[end - 1u64] == 0x30u8 {
+        end = end - 1u64
+    }
+    let frac_s = match try std.text.from_utf8(digits.view_of()[0u64..end].to_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "00001",
+    }
+    "${whole}.${frac_s}"
+}

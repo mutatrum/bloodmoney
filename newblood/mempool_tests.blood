@@ -142,3 +142,111 @@ test "Mempool CPFP ancestor/descendant fees, BIP125 RBF, eviction, block confirm
         assert mp_small.mempool_min_feerate > 1_000u64
     }
 }
+
+test "FeeEstimator confirmed horizons, Mempool fee_histogram, estimate_fee_sat_kvb, and format_btc_per_kvb" {
+    // 1. BTC/kvB decimal formatting.
+    assert format_btc_per_kvb(1_000u64) == "0.00001"
+    assert format_btc_per_kvb(25_500u64) == "0.000255"
+    assert format_btc_per_kvb(100_000_000u64) == "1.0"
+    assert format_btc_per_kvb(123_456_789u64) == "1.23456789"
+
+    // 2. Confirmed-block FeeEstimator buckets and horizons.
+    let fe = FeeEstimator.new()
+    assert fe.estimate_from_history(1u32) is .None
+
+    // High-fee txs (25 sat/vB) confirm in 1 block; low-fee txs (5 sat/vB) take 4 blocks.
+    let blk1_conf = Vec.new<(u64, u32)>()
+    blk1_conf.push((25_000u64, 100u32))
+    blk1_conf.push((25_000u64, 100u32))
+    blk1_conf.push((5_000u64, 97u32))
+    blk1_conf.push((5_000u64, 97u32))
+    fe.record_confirmed_txs(101u32, blk1_conf.view_of())
+
+    let blk2_conf = Vec.new<(u64, u32)>()
+    blk2_conf.push((25_000u64, 101u32))
+    blk2_conf.push((25_000u64, 101u32))
+    blk2_conf.push((5_000u64, 98u32))
+    blk2_conf.push((5_000u64, 98u32))
+    fe.record_confirmed_txs(102u32, blk2_conf.view_of())
+
+    assert fe.blocks_observed == 2u64
+    let est1 = fe.estimate_from_history(1u32)
+    let est6 = fe.estimate_from_history(6u32)
+    assert est1 == .Some(25_000u64)
+    assert est6 == .Some(5_000u64)
+
+    // 3. Mempool fee_histogram + on_block_connected_at_height integration.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = btc.pulse.ChainState.open("fee_mp_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_height = 50u32
+        cs.has_genesis = true
+        let flags = btc.bloodtest.ScriptFlags.genesis()
+
+        let op1 = seed_utxo(mut cs, 0x61u8, 100_000i64)
+        let op2 = seed_utxo(mut cs, 0x62u8, 100_000i64)
+        let op3 = seed_utxo(mut cs, 0x63u8, 100_000i64)
+
+        let mp = Mempool.new(10_000_000u64, 1_000u64)
+        // Each test tx is ~86 vB:
+        // tx1: fee=500 sat (~5.8 sat/vB -> bucket 5)
+        // tx2: fee=5,000 sat (~58 sat/vB -> bucket 50)
+        // tx3: fee=5,000 sat (~58 sat/vB -> bucket 50)
+        let tx1 = make_test_tx(op1.txid, 0u32, 99_500i64, 0xffff_ffffu32)
+        let tx2 = make_test_tx(op2.txid, 0u32, 95_000i64, 0xffff_ffffu32)
+        let tx3 = make_test_tx(op3.txid, 0u32, 95_000i64, 0xffff_ffffu32)
+        let _ = mp.accept_tx(tx1.clone(), cs, flags, 1u64)?
+        let _ = mp.accept_tx(tx2.clone(), cs, flags, 2u64)?
+        let _ = mp.accept_tx(tx3.clone(), cs, flags, 3u64)?
+
+        let hist = mp.fee_histogram()
+        assert hist.len() == 2u64
+        // Sorted descending by fee rate: 75 sat/vB bucket first (~80 sat/vB), then 8 sat/vB bucket (~8 sat/vB).
+        let (r0, v0) = hist[0u64]
+        let (r1, v1) = hist[1u64]
+        assert r0 == 75u64
+        assert r1 == 8u64
+        assert v0 == 2u64 * v1
+
+        // Confirm tx2 and tx3 in block 51, then an empty block 52 -> estimator observes 2 blocks.
+        let cb_in = Vec.new<btc.wire.TxIn>()
+        cb_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        let cb = btc.wire.Tx { version: 2i32, inputs: cb_in, outputs: Vec.new<btc.wire.TxOut>(), lock_time: 0u32 }
+        let hdr = btc.wire.Header {
+            version: 1i32, prev_block: [0u8; 32], merkle_root: [0u8; 32], time: 0u32, bits: 0u32, nonce: 0u32,
+        }
+        let b1_txs = Vec.new<btc.wire.Tx>()
+        b1_txs.push(cb.clone())
+        b1_txs.push(tx2)
+        b1_txs.push(tx3)
+        mp.on_block_connected_at_height(btc.wire.Block { header: hdr.clone(), txs: b1_txs }, 51u32)
+
+        let b2_txs = Vec.new<btc.wire.Tx>()
+        b2_txs.push(cb)
+        mp.on_block_connected_at_height(btc.wire.Block { header: hdr.clone(), txs: b2_txs }, 52u32)
+
+        assert mp.fee_estimator.blocks_observed == 2u64
+        // 2 txs at 50 sat/vB confirmed in 1 block (decayed once to 1.900 -> below 2.0 threshold; add 1 more tx in blk 53).
+        let op4 = seed_utxo(mut cs, 0x64u8, 100_000i64)
+        let tx4 = make_test_tx(op4.txid, 0u32, 95_000i64, 0xffff_ffffu32)
+        cs.tip_height = 52u32
+        let _ = mp.accept_tx(tx4.clone(), cs, flags, 4u64)?
+        let b3_txs = Vec.new<btc.wire.Tx>()
+        let cb_in3 = Vec.new<btc.wire.TxIn>()
+        cb_in3.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: Vec.new<Vec<u8>>(),
+        })
+        b3_txs.push(btc.wire.Tx { version: 2i32, inputs: cb_in3, outputs: Vec.new<btc.wire.TxOut>(), lock_time: 0u32 })
+        b3_txs.push(tx4)
+        mp.on_block_connected_at_height(btc.wire.Block { header: hdr, txs: b3_txs }, 53u32)
+        assert mp.estimate_fee_sat_kvb(1u32) == 75_000u64
+    }
+}

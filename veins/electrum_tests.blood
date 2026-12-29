@@ -290,15 +290,38 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
         // Verify `lookup_limit` rejects high-reuse scripthashes cleanly with JSON-RPC error -32000.
         srv.lookup_limit = 1u64 // cb1_sh now has 2 confirmed txs (blk1 + blk2)
         send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"blockchain.scripthash.listunspent\",\"params\":[\"$cb1_sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"blockchain.relayfee\",\"params\":[]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"blockchain.estimatefee\",\"params\":[1]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"mempool.get_fee_histogram\",\"params\":[]}")?
         let _ = srv.poll_once(hc, cs, mut mp, arch_opt, si_opt, sflags, 1_700_000_000u64)
         let lim_replies = read_json_lines(client_fd)
-        assert lim_replies.len() == 1u64
+        assert lim_replies.len() == 4u64
         let r12 = std.json.Value.parse(lim_replies[0u64])?
         let err12_code = match r12.get_view("error") {
             .Some(ev) => match ev.get_view("code") { .Some(cv) => cv.as_i64() ?? 0i64, .None => 0i64 },
             .None => 0i64,
         }
         assert err12_code == -32000i64
+
+        // Verify relayfee, estimatefee, and live non-empty mempool.get_fee_histogram.
+        let r13 = std.json.Value.parse(lim_replies[1u64])?
+        assert r13.get_view("error") is .None
+        let r14 = std.json.Value.parse(lim_replies[2u64])?
+        assert r14.get_view("error") is .None
+        let r15 = std.json.Value.parse(lim_replies[3u64])?
+        assert r15.get_view("error") is .None
+        let hist_ok = match r15.get_view("result") {
+            .Some(res15) => match res15.at_view(0u64) {
+                .Some(b0) => {
+                    let fee_v = match b0.at_view(0u64) { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                    let vs_v  = match b0.at_view(1u64) { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                    fee_v >= 1u64 && vs_v > 0u64
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+        assert hist_ok
     }
 }
 

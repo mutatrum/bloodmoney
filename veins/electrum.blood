@@ -775,18 +775,50 @@ priv fn handle_electrum_line(
         client.queue_line(json_ok(id_json, "{\"count\":$count,\"hex\":\"$hex_str\",\"max\":2016}"))
         return .None
     }
-    if method == "blockchain.estimatefee" || method == "blockchain.relayfee" {
+    if method == "blockchain.estimatefee" {
+        let target_u64 = match params_opt {
+            .Some(pv) => match pv.at_view(0u64) {
+                .Some(tv) => tv.as_u64() ?? 6u64,
+                .None => 6u64,
+            },
+            .None => 6u64,
+        }
+        let target_u32 = if target_u64 == 0u64 {
+            1u32
+        } else if target_u64 > 1008u64 {
+            1008u32
+        } else {
+            target_u64.to_u32()
+        }
+        let rate_sat_kvb = mempool.estimate_fee_sat_kvb(target_u32)
+        client.queue_line(json_ok(id_json, btc.newblood.format_btc_per_kvb(rate_sat_kvb)))
+        return .None
+    }
+    if method == "blockchain.relayfee" {
         let rate_sat_kvb = if mempool.mempool_min_feerate > mempool.min_relay_feerate {
             mempool.mempool_min_feerate
         } else {
             mempool.min_relay_feerate
         }
-        let _ = rate_sat_kvb
-        client.queue_line(json_ok(id_json, "0.00001"))
+        client.queue_line(json_ok(id_json, btc.newblood.format_btc_per_kvb(rate_sat_kvb)))
         return .None
     }
     if method == "mempool.get_fee_histogram" {
-        client.queue_line(json_ok(id_json, "[]"))
+        let hist = mempool.fee_histogram()
+        let arr = std.bytes.Bytes.new()
+        arr.push_byte(0x5bu8) // '['
+        for i in 0u64..hist.len() {
+            if i > 0u64 { arr.push_byte(0x2cu8) }
+            let (sat_vb, vsize) = hist[i]
+            let item = "[$sat_vb,$vsize]"
+            arr.push_bytes(std.bytes.of_str(item).view_of())
+        }
+        arr.push_byte(0x5du8) // ']'
+        let arr_str = match try std.text.from_utf8(arr.into_vec()) {
+            .Ok(s) => s,
+            .Err(_) => "[]",
+        }
+        client.queue_line(json_ok(id_json, arr_str))
         return .None
     }
     if method == "blockchain.scripthash.subscribe" || method == "blockchain.scripthash.get_history" {

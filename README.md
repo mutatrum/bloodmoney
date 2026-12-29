@@ -4,7 +4,7 @@ A Bitcoin full node focused on Initial Block Download (IBD), written in [Blood](
 
 ## Status
 
-Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`65/65` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
+Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`66/66` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
 
 ## Architecture
 
@@ -28,7 +28,7 @@ Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`65/65
 | `bloodbank/` | Pruned generational UTXO store: byte-tracked hot RAM map + `WSEG0004` per-txid grouped O(1) partitioned hash-indexed `mmap_ro_fd` cold segments (`base_slot` + Bitcoin Core `CompressAmount` + compressed scripts + exact `written_txs` hash sizing + in-RAM non-base Bloom filters + `ReadMap.advise`) + background streaming compaction with delta replay + `compact_all` + per-block Zstd `BlockArchive` + disk-backed `SHSEG003` `ShIndex` (`block_spans.bin` binary search, zero `tx_locs.bin`) | Done |
 | `pulse/` | Transactional `ChainState.connect_block`, `disconnect_tip`, `reorg_to_branch`, rolling `BlockUndo` log, 8-core `verify_script_batch`, typed `ChainEvent`s | Done |
 | `veins/` | P2P v1 framing, Linux `epoll` multi-peer IBD, IPv4 DNS seed discovery, `$datadir/peers.txt` good-peer caching, 3s head-of-line hedging, 8-block parallel decode/precheck, cross-block script verification pipeline, dynamic Linux `MemAvailable` pressure throttling, live tip-following + tx relay + built-in Electrum 1.4 JSON-RPC TCP server | Done |
-| `newblood/` | In-RAM mempool (CPFP ancestor/descendant fee-rates, BIP125 RBF, bounded-RAM eviction, atomic `mempool.dat` persistence) | Done |
+| `newblood/` | In-RAM mempool (CPFP ancestor/descendant fee-rates, BIP125 RBF, bounded-RAM eviction, atomic `mempool.dat` persistence, confirmed-block fee estimator + `mempool.get_fee_histogram`) | Done |
 | `stone/` | Block template builder (CPFP ancestor-package packing, BIP34, BIP113, BIP141 witness commitment) + native Stratum Local (`bip-stratum-local`, Cap'n Proto + High-Bit `PrefixSlicer`) server over TCP (`stratum-local://`) and Unix IPC (`stratum-local+unix://`) | Done |
 | `node/` | CLI entry point (`btc.node.main`) with unified `BLOODMONEY_MEM_MB` budget, `cores - 2` worker capping, graceful `SIGINT`/`SIGTERM` flush, automatic tip compaction, and offline `BLOODMONEY_COMPACT=1` | Done |
 
