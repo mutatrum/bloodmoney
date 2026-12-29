@@ -1327,6 +1327,44 @@ pub fn GenUtxoStore.get_cold_batch(
     )
 }
 
+/// Primes cold-segment `mmap` page cache from newest to oldest within `budget_bytes`:
+/// - Whole segments that fit in `budget_bytes` use non-blocking `MADV_WILLNEED`.
+/// - Oversized `WSEG0002+` segments (e.g. an 11 GB base segment on an 8 GB host) prime only
+///   their hash-bucket index tail (`buckets_offset..file_len`, ~2.7 GB) if it fits in `budget_bytes`.
+/// Returns total bytes primed.
+pub fn GenUtxoStore.prime_page_cache(store: GenUtxoStore, budget_bytes: u64) -> u64 {
+    if budget_bytes == 0u64 || store.segments.is_empty() { return 0u64 }
+    let remaining = budget_bytes
+    let primed = 0u64
+    let acc = 0u64
+    let si = store.segments.len()
+    while si > 0u64 && remaining > 0u64 {
+        si = si - 1u64
+        let seg = store.segments[si]
+        let file_len = seg.map.len()
+        if file_len == 0u64 { continue }
+        if file_len <= remaining {
+            advise_map_quiet(seg.map, std.MmapAdvice.WillNeed)
+            remaining = remaining - file_len
+            primed = primed + file_len
+        } else if seg.version >= 2u8 && seg.buckets_offset > 0u64 && seg.buckets_offset < file_len {
+            let idx_len = file_len - seg.buckets_offset
+            if idx_len <= remaining {
+                let buf = seg.map.view_of()
+                let off = seg.buckets_offset
+                while off < file_len {
+                    acc = acc + buf[off].to_u64()
+                    off = off + 4096u64
+                }
+                remaining = remaining - idx_len
+                primed = primed + idx_len
+            }
+        }
+    }
+    if acc == 0xffff_ffff_ffff_ffffu64 { return 0u64 }
+    primed
+}
+
 /// Looks up an unspent output: hot tier first, then cold segments newest-to-oldest.
 pub fn GenUtxoStore.get(
     store: GenUtxoStore,

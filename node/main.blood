@@ -294,6 +294,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 let b_kb = cs.utxo.bloom_bytes() / 1024u64
                 let n_segs = cs.utxo.segments.len()
                 std.sys.Stdio.write_out("Opened UTXO store ($n_segs cold segs, bloom=${b_kb} KiB) in ${open_ms}ms.\n")?
+                let prime_budget = match read_mem_available_mb() {
+                    .Some(avail_mb) => if avail_mb > 2048u64 { (avail_mb - 2048u64) * 1_048_576u64 } else { 0u64 },
+                    .None => 0u64,
+                }
+                if prime_budget > 0u64 {
+                    let pt0 = std.sys.Clock.now()
+                    let primed_b = cs.utxo.prime_page_cache(prime_budget)
+                    if primed_b > 0u64 {
+                        let pms = (std.sys.Clock.now() - pt0) / 1_000_000u64
+                        let pmb = primed_b / 1_048_576u64
+                        std.sys.Stdio.write_out("Primed ${pmb} MiB of UTXO mmap cache in ${pms}ms.\n")?
+                    }
+                }
             }
             cs.utxo.hot_bytes_limit = hot_bytes_limit
 
