@@ -16,7 +16,18 @@ Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`66/66
   - **UTXOs (`WSEG0004`)**: byte-tracked hot RAM map + immutable `mmap_ro_fd` partitioned open-addressed hash-indexed cold segments (per-txid grouped records, Core `CompressAmount` + compressed scripts, in-RAM spent bitsets + Bloom filters, constant-RAM background streaming compaction; **12.0 GB** for `160.9M` live mainnet UTXOs).
   - **Blocks & Electrum (`SHSEG003`)**: Core-compatible `blkNNNNN.dat` with transparent per-block pure-Blood Zstd framing (`BLOODMONEY_ARCHIVE_ZSTD`, toggleable live), paired with a 64-partition constant-RAM streaming scripthash index (`block_spans.bin` binary search, zero `tx_locs` table), or **pruned + indexed** mode with Neutrino-style on-demand P2P fetches, era-matched decoy blocks, and a sparse Zstd disk cache.
 - **In-process services on one `epoll` loop**: mempool (`newblood`), native `bip-stratum-local` mining (`stone`), and Electrum 1.4 JSON-RPC (`veins`) read `ChainState` directly in-process with zero RPC polling or external indexer daemon.
-- **Opinionated IBD auto-tuning with steady-state tip down-tuning**: auto-sizes RAM to `25%` of Linux `MemAvailable` (`128..32768` MiB) with dynamic pressure throttling, auto-scales IBD peers (`8 -> 16`) from `raw_reorder` fill with 1-block unproven-peer probing and 60s slow-peer rotation, then re-tunes down to lean steady-state limits (`8` peers, `32` MiB `utxo.hot`, `25k` `shindex.hot`) upon reaching tip.
+- **Opinionated IBD auto-tuning with steady-state tip down-tuning**: auto-sizes RAM to `25%` of Linux `MemAvailable` (`128..32768` MiB) with dynamic pressure throttling, auto-scales IBD peers (`8 -> 16`) from `raw_reorder` fill with 1-block unproven-peer probing and 60s slow-peer rotation, then re-tunes down to lean steady-state limits (`8` peers, `32` MiB `utxo.hot`, `100k` `shindex.hot`) upon reaching tip.
+
+## Node modes & storage
+
+Two independent toggles (`BLOODMONEY_ARCHIVE` and `BLOODMONEY_ELECTRUM_TCP`) define four node roles. `BLOODMONEY_LOAD_UTXO` (AssumeUTXO) is an orthogonal fast-start accelerator that streams a Bitcoin Core `utxo.dat` snapshot (file or stdin pipe `-`) directly into `WSEG0004` on top of any mode.
+
+| Mode | Role | Flags | Mainnet Disk | On Disk | Mining / Live / BIP152 | Electrum (Sparrow) |
+|---|---|---|---|---|---|---|
+| **1. Pruned** *(default)* | Minimal mining / validating node | `ARCHIVE=0`, no Electrum | **~12 GiB** | `headers.bin`, `utxo/` (`WSEG0004`), `undo.bin` (32 blks) | Yes | Off |
+| **2. Pruned + Electrum** | Personal wallet + mining node | `ARCHIVE=0`, `ELECTRUM_TCP` | **~65 GiB** | Mode 1 + `shindex/` (`SHSEG003`) + sparse Zstd `blocks/` cache | Yes | Full history (on-demand P2P + decoys) |
+| **3. Archival** | Pure block seeder / archival relay | `ARCHIVE=1`, no Electrum | **~600 GiB** | Mode 1 + full Zstd `blocks/` | Yes + serves `getdata` | Off |
+| **4. Archival + Electrum** | Full sovereign node | `ARCHIVE=1`, `ELECTRUM_TCP` | **~660 GiB** | Mode 1 + full Zstd `blocks/` + `shindex/` | Yes + serves `getdata` | Full history (100% local, zero P2P) |
 
 ## Workspace layout
 
