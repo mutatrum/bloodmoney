@@ -56,28 +56,50 @@ test "core varint and script compression" {
     write_core_varint(mut b, 16512u64)
     assert b.view_of() == [0x80u8, 0x80u8, 0x00u8]
 
-    // Uncompressed secp256k1 generator point G is valid -> compressed to type 0x04 (even y? G.y ends in 0xb8 -> even -> 0x04)
-    let g_uncomp_hex = "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8ac"
-    let g_spk = match try std.enc.hex_decode_vec(g_uncomp_hex) {
-        .Ok(v) => v,
-        .Err(_) => Vec.new<u8>(),
-    }
-    b.clear()
-    write_core_compressed_script(mut b, g_spk.view_of())
-    assert b.len() == 33u64
-    assert b.view_of()[0u64] == 0x04u8
+    // Uncompressed secp256k1 generator point G is valid -> compressed to type 0x04 (G.y ends in 0xb8 -> even -> 0x04)
+    provide { btc.bloodtest.SecpNative } {
+        let ctx = match try btc.bloodtest.SecpContext.open() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer ctx.close()
+        let g_uncomp_hex = "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8ac"
+        let g_spk = match try std.enc.hex_decode_vec(g_uncomp_hex) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        b.clear()
+        write_core_compressed_script(mut b, g_spk.view_of(), ctx.handle())
+        assert b.len() == 33u64
+        assert b.view_of()[0u64] == 0x04u8
 
-    // Flip last byte of G.y -> off-curve -> must NOT compress (encoded as VARINT(67 + 6 = 73) || raw 67 bytes)
-    let bad_spk = g_spk.clone()
-    bad_spk[65u64] = bad_spk[65u64] ^ 0x01u8
-    b.clear()
-    write_core_compressed_script(mut b, bad_spk.view_of())
-    assert b.len() == 68u64
-    assert b.view_of()[0u64] == 73u8
+        // Round-trip decompress via libsecp256k1 back to the exact 65-byte uncompressed pubkey
+        let comp33: [u8; 33] = [0u8; 33]
+        comp33[0u64] = 0x02u8
+        for i in 0u64..32u64 { comp33[1u64 + i] = b.view_of()[1u64 + i] }
+        let dec = btc.bloodtest.secp_decompress_pubkey_uncompressed(ctx.handle(), comp33)
+        assert dec is .Some(_)
+        if dec is .Some(uncomp) {
+            assert uncomp == g_spk.view_of()[1u64..66u64]
+        }
+
+        // Flip last byte of G.y -> off-curve -> must NOT compress (encoded as VARINT(67 + 6 = 73) || raw 67 bytes)
+        let bad_spk = g_spk.clone()
+        bad_spk[65u64] = bad_spk[65u64] ^ 0x01u8
+        b.clear()
+        write_core_compressed_script(mut b, bad_spk.view_of(), ctx.handle())
+        assert b.len() == 68u64
+        assert b.view_of()[0u64] == 73u8
+    }
 }
 
 test "export txoutset v2 memfs sorted" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, btc.bloodtest.SecpNative } {
+        let ctx = match try btc.bloodtest.SecpContext.open() {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        defer ctx.close()
         let store: Option<GenUtxoStore> = try {
             .Some(GenUtxoStore.open("/utxo", 100u64)?)
         } catch {
@@ -103,7 +125,7 @@ test "export txoutset v2 memfs sorted" {
 
         let magic: [u8; 4] = [0xfau8, 0xbfu8, 0xb5u8, 0xdau8]
         let res: Option<SnapshotExportStats> = try {
-            .Some(export_txoutset_v2(mut st, magic, "/utxo.dat")?)
+            .Some(export_txoutset_v2(mut st, magic, "/utxo.dat", ctx.handle())?)
         } catch {
             _ => .None,
         }

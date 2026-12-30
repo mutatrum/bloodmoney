@@ -24,6 +24,14 @@ pub shareable extern service SecpNative {
         input: [u8],
     ) -> i32 = "secp256k1_ec_pubkey_parse";
 
+    priv fn ec_pubkey_serialize(
+        ctx: u64,
+        @ptr mut output: [u8],
+        @ptr mut outputlen: [u64],
+        @ptr pubkey: [u8],
+        flags: u32,
+    ) -> i32 = "secp256k1_ec_pubkey_serialize";
+
     priv fn ecdsa_signature_parse_compact(
         ctx: u64,
         @ptr mut sig: [u8],
@@ -113,6 +121,32 @@ pub fn SecpContext.close(move ctx: SecpContext) needs { SecpNative } {
 /// Caller must keep `ctx` alive (via `defer ctx.close()`) for the duration of the `provide` block.
 pub fn SecpContext.handle(ctx: SecpContext) -> u64 {
     ctx.raw
+}
+
+priv const SECP256K1_EC_UNCOMPRESSED: u32 = 0x0002u32
+
+/// Validates a 33-byte compressed or 65-byte uncompressed secp256k1 public key via `libsecp256k1`.
+pub fn secp_is_valid_pubkey(ctx_raw: u64, pk: [u8]) -> bool needs { SecpNative } {
+    if pk.len != 33u64 && pk.len != 65u64 { return false }
+    let parsed: [u8; 64] = [0u8; 64]
+    SecpNative.ec_pubkey_parse(ctx_raw, mut parsed, pk) == 1i32
+}
+
+/// Decompresses a 33-byte compressed secp256k1 public key into its 65-byte uncompressed form
+/// (`0x04 || X || Y`) via `libsecp256k1` (used for Bitcoin Core `ScriptCompression` types 4 & 5).
+pub fn secp_decompress_pubkey_uncompressed(ctx_raw: u64, compressed33: [u8]) -> Option<[u8; 65]> needs { SecpNative } {
+    if compressed33.len != 33u64 { return .None }
+    let parsed: [u8; 64] = [0u8; 64]
+    if SecpNative.ec_pubkey_parse(ctx_raw, mut parsed, compressed33) != 1i32 {
+        return .None
+    }
+    let out: [u8; 65] = [0u8; 65]
+    let outlen: [u64; 1] = [65u64]
+    if SecpNative.ec_pubkey_serialize(ctx_raw, mut out, mut outlen, parsed, SECP256K1_EC_UNCOMPRESSED) != 1i32 {
+        return .None
+    }
+    if outlen[0u64] != 65u64 { return .None }
+    .Some(out)
 }
 
 /// Pure-Blood port of Bitcoin Core's `ecdsa_signature_parse_der_lax` (`contrib/lax_der_parsing.c`).

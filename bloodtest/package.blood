@@ -12,6 +12,7 @@ Package {
             "secp256k1_context_create",
             "secp256k1_context_destroy",
             "secp256k1_ec_pubkey_parse",
+            "secp256k1_ec_pubkey_serialize",
             "secp256k1_ecdsa_signature_parse_compact",
             "secp256k1_ecdsa_signature_parse_der",
             "secp256k1_ecdsa_signature_normalize",

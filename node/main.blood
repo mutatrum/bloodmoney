@@ -179,10 +179,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             defer cs.close()
             std.sys.Stdio.write_out("Exporting Bitcoin Core v2 UTXO snapshot at height=${cs.tip_height} to $dump_path...\n")?
-            let res: Option<btc.bloodbank.SnapshotExportStats> = try {
-                .Some(btc.bloodbank.export_txoutset_v2(mut cs.utxo, params.magic, dump_path)?)
-            } catch {
-                _ => .None,
+            let res: Option<btc.bloodbank.SnapshotExportStats> = provide { btc.bloodtest.SecpNative } {
+                let ctx = match try btc.bloodtest.SecpContext.open() {
+                    .Ok(c) => c,
+                    .Err(_) => {
+                        std.sys.Stdio.write_out("Failed to initialize libsecp256k1 context.\n")?
+                        return 1u8
+                    },
+                }
+                defer ctx.close()
+                try {
+                    .Some(btc.bloodbank.export_txoutset_v2(mut cs.utxo, params.magic, dump_path, ctx.handle())?)
+                } catch {
+                    _ => .None,
+                }
             }
             match res {
                 .Some(st) => {
