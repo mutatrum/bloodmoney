@@ -684,3 +684,138 @@ test "rbitcoin script_corpus script_tests.json (consensus-flagged vectors)" {
         }
     }
 }
+
+priv fn decode_serialized_txout(raw: [u8]) -> SpentCoin fails { std.Malformed } {
+    if raw.len < 9u64 { fail std.Malformed { at: 0u64 } }
+    let v_u64 = raw[0u64].to_u64()
+        | (raw[1u64].to_u64() << 8u64)
+        | (raw[2u64].to_u64() << 16u64)
+        | (raw[3u64].to_u64() << 24u64)
+        | (raw[4u64].to_u64() << 32u64)
+        | (raw[5u64].to_u64() << 40u64)
+        | (raw[6u64].to_u64() << 48u64)
+        | (raw[7u64].to_u64() << 56u64)
+    let first = raw[8u64]
+    let (slen, off) = if first < 0xfdu8 {
+        (first.to_u64(), 9u64)
+    } else if first == 0xfdu8 {
+        if raw.len < 11u64 { fail std.Malformed { at: 8u64 } }
+        let n = raw[9u64].to_u64() | (raw[10u64].to_u64() << 8u64)
+        (n, 11u64)
+    } else if first == 0xfeu8 {
+        if raw.len < 13u64 { fail std.Malformed { at: 8u64 } }
+        let n = raw[9u64].to_u64()
+            | (raw[10u64].to_u64() << 8u64)
+            | (raw[11u64].to_u64() << 16u64)
+            | (raw[12u64].to_u64() << 24u64)
+        (n, 13u64)
+    } else {
+        fail std.Malformed { at: 8u64 }
+    }
+    if off + slen != raw.len { fail std.Malformed { at: off } }
+    SpentCoin {
+        value: v_u64.to_i64(),
+        height: 1u32,
+        is_coinbase: false,
+        script_pubkey: btc.wire.ScriptBuf.from_slice(raw[off..off + slen]),
+    }
+}
+
+priv fn apply_asset_witness(
+    mut tx: btc.wire.Tx,
+    idx: u64,
+    obj: std.json.Value,
+) fails { std.Malformed } {
+    let .Some(ss_val) = obj.get_view("scriptSig") else { fail std.Malformed { at: idx } }
+    let .Some(ss_hex) = ss_val.as_str() else { fail std.Malformed { at: idx } }
+    let ss_bytes = std.enc.hex_decode_vec(ss_hex)?
+    tx.inputs[idx].script_sig = move ss_bytes
+
+    let .Some(wit_val) = obj.get_view("witness") else { fail std.Malformed { at: idx } }
+    let wit = btc.wire.WitnessStack.new()
+    for wi in 0u64..wit_val.len() {
+        let .Some(item_val) = wit_val.at_view(wi) else { fail std.Malformed { at: wi } }
+        let .Some(item_hex) = item_val.as_str() else { fail std.Malformed { at: wi } }
+        wit.push(std.enc.hex_decode_vec(item_hex)?)
+    }
+    tx.inputs[idx].witness = move wit
+}
+
+test "Bitcoin Core script_assets_test.json (all 2895 Taproot/Tapscript vectors)" {
+    provide { std.sys.SystemFs, SecpNative } {
+        let ctx = SecpContext.open()?
+        defer ctx.close()
+        provide { Sigs.Secp(ctx.handle()) } {
+            let zst_buf = std.bytes.Bytes.new()
+            std.sys.Fs.read_into("${CORE_DATA_DIR}/script_assets_test.json.zst", mut zst_buf)?
+            let raw_json = std.compress.zstd.decompress(zst_buf.view_of(), 32u64 * 1_048_576u64)?
+            let text = std.text.from_utf8(raw_json)?
+            let root = std.json.Value.parse(text)?
+            let ok_checked = 0u64
+            let fail_checked = 0u64
+            let failures = Vec.new<str>()
+
+            for i in 0u64..root.len() {
+                let .Some(row) = root.at_view(i) else { continue }
+                let .Some(tx_val) = row.get_view("tx") else { continue }
+                let .Some(tx_hex) = tx_val.as_str() else { continue }
+                let .Some(prevs_val) = row.get_view("prevouts") else { continue }
+                let .Some(idx_val) = row.get_view("index") else { continue }
+                let .Some(idx) = idx_val.as_u64() else { continue }
+                let .Some(flags_val) = row.get_view("flags") else { continue }
+                let .Some(flags_str) = flags_val.as_str() else { continue }
+                let comment = match row.get_view("comment") {
+                    .Some(cv) => match cv.as_str() {
+                        .Some(cs) => cs,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+
+                let .Some(flags) = parse_flag_list_or_skip(flags_str) else { continue }
+                let tx_raw = std.enc.hex_decode_vec(tx_hex)?
+                let base_tx = btc.wire.Tx.decode_exact(tx_raw.view_of())?
+                let coins = Vec.with_capacity<SpentCoin>(prevs_val.len())
+                for pi in 0u64..prevs_val.len() {
+                    let .Some(pv) = prevs_val.at_view(pi) else { fail std.Malformed { at: pi } }
+                    let .Some(phex) = pv.as_str() else { fail std.Malformed { at: pi } }
+                    let praw = std.enc.hex_decode_vec(phex)?
+                    coins.push(decode_serialized_txout(praw.view_of())?)
+                }
+
+                if row.get_view("success") is .Some(succ_obj) {
+                    let tx_ok = base_tx.clone()
+                    apply_asset_witness(mut tx_ok, idx, succ_obj)?
+                    let res = try verify_script(tx_ok, idx, coins.view_of(), flags)
+                    match res {
+                        .Ok(_) => { ok_checked = ok_checked + 1u64 },
+                        .Err(e) => {
+                            if failures.len() < 10u64 {
+                                failures.push("row=$i comment=$comment expected=OK got=$e")
+                            }
+                        },
+                    }
+                }
+                if row.get_view("failure") is .Some(fail_obj) {
+                    let tx_bad = base_tx.clone()
+                    apply_asset_witness(mut tx_bad, idx, fail_obj)?
+                    let res = try verify_script(tx_bad, idx, coins.view_of(), flags)
+                    match res {
+                        .Ok(_) => {
+                            if failures.len() < 10u64 {
+                                failures.push("row=$i comment=$comment expected=FAIL got=OK")
+                            }
+                        },
+                        .Err(_) => { fail_checked = fail_checked + 1u64 },
+                    }
+                }
+            }
+
+            if !failures.is_empty() {
+                assert failures[0u64] == "ok"
+            }
+            assert ok_checked == 2895u64
+            assert fail_checked == 2577u64
+        }
+    }
+}
