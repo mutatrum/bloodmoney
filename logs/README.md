@@ -44,6 +44,31 @@ Measured from live mainnet segment headers at ~186M live UTXOs:
 - `WSEG0004` vs `WSEG0003` (`seg_5056`): **~18.6% smaller** (`-16.4 B/UTXO`, ~3.1 GB saved at 186M UTXOs).
 - `WSEG0004` vs `WSEG0001` / `WSEG0002`: **~28-30% smaller** (~5.5 GB saved at 186M UTXOs) while retaining O(1) single-probe lookups.
 
+## Containerized Xeon Runs (Archival Zstd + Electrum `ShIndex`)
+
+All runs below are on a shared Linux x86_64 host (Intel Xeon E-2286G 6C/12T @ 4.0 GHz, AVX2 + ADX/BMI2, no `sha_ni`, 62 GiB RAM, ~60-75% baseline CPU load from other host workloads before `bloodmoney`). Deployed in a hardened rootless container (`cpus: 4.0`, `BLOODMONEY_THREADS=4`, `BLOODMONEY_ARCHIVE=1` Zstd on HDD, `utxo/` + `shindex/` on SATA SSD, `BLOODMONEY_ELECTRUM_TCP`, `BLOODMONEY_STRATUM_TCP`, local clearnet peer + IPv4 DNS seeds, `blood 0.0.25`, Clang 18.1.3, `--opt 3 --symbols`, static `libsecp256k1 0.6.0 -O3 -march=native`).
+
+### Fragmented Bringup (Runs 26-30) & Clean Run (Run 31)
+
+| Run | Commit | Heights | Mode / Limits | Measured blk/s | Est. / Obs. tx/s | RES (anon / mmap) | Disk (`utxo` / `shindex` / Zstd `blocks`) | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 26 | `3bef118` | 0 -> ~225,391 | `ASSUMEVALID=0`, `MEM_MB=1024`, `12G` | 65 (180k-225k) | - | 938 MiB RES | 202 MiB / 925 MiB / 4.2 GiB @ 225k | Initial 8-block cross-block UTXO prefetch run. `perf` confirmed crypto-bound: **51.3%+** `libsecp256k1`, **9.1%** SHA-256 (`4.6%` AVX2 / `4.5%` scalar), **1.6%** kernel. Stopped to switch to `ASSUMEVALID` + `MEM_MB=4096`. |
+| 27 | `3bef118` | 0 -> 668,823 | `ASSUMEVALID=982146`, `MEM_MB=4096`, `12G` | 1,625 -> 39.4 -> ~10 | ~36,000 avg | 5.1 GiB (2.0 GiB anon / 3.1 GiB mmap) | 6.3 GiB / 57 GiB / 242 GiB @ 668k | Fresh `assumevalid` run (~4.5h to 668k). `perf` exposed **13.1% kernel syscall overhead** (`entry_SYSCALL` / `sysret` / `filemap_read`) from per-entry `pread`s during `ShIndex` compaction (`6.4%`), plus `14.6%` SHA-256 and `6.5%` parallel Zstd. |
+| 28 | `85fd7f5` | 668,823 -> 812,882 | `ASSUMEVALID=982146`, `MEM_MB=4096`, `12G` | ~11.1 (762k-785k) | ~25,000 avg | 6.5 GiB (2.2 GiB anon / 4.3 GiB mmap) @ 761k | 6.1 GiB / 84 GiB / 356 GiB @ 785k | Contiguous slab reads per partition (`85fd7f5`) + skip `OP_RETURN`/`>10KB` (`79f6eb1`) + 150M-tx merge cap (`b38ff45`). **`perf` confirmed kernel syscall overhead dropped from `13.1%` to `< 1.0%` (eliminated)**; CPU became 30% SHA-256 + 15.3% Zstd + 10.6% `std.Map`. |
+| 29 | `475f9a6` | 812,882 -> 895,755 | `ASSUMEVALID=982146`, `MEM_MB=4096`, `12G` | 9.9 avg / 12.4 peak (812k-818k) | **~35,000 - 50,000** | 5.8 GiB (1.8 GiB anon / 4.0 GiB mmap) @ 818k | 9.9 GiB / 88 GiB / 391 GiB @ 818k | Inline `<=34B` `ScriptBuf` (`5b0f5e0`) + single-probe hot UTXO + skip IBD `BlockUndo` cloning (`18e2ac2`) + BIP152 compact blocks + fee estimator. Clear throughput jump + `-400 MiB` anon RAM. `perf` during flush isolated `8.28%` `std.reindex_index` (`6.18%` `connect_block`, `2.03%` `write_cold_segment`). |
+| 30 | `1231213` | 895,755 -> **982,229 (tip!)** | `ASSUMEVALID=982146`, `MEM_MB=4096`, `12G -> 22G` | 9.7 -> **16.2** (908k-924k) -> 9.9 (928k-972k) | ~25,000 -> ~40,000 | 7.9 GiB (1.5 GiB anon / 6.4 GiB mmap) @ 899k | 11 GiB / 124 GiB / 553 GiB @ tip | 64-sharded `utxo.hot` (`e1c47a8`) + pre-sized maps (`e499a94`) + flat `WitnessStack` blob (`1231213`) + persisted `undo.bin` (`c3d69db`). Raising cgroup limit `12G -> 22G` eliminated `seg_128.bin` `mmap` page-cache eviction and jumped active CPU from `1.08` to `1.85` cores (`reindex_index` cut `8.28% -> 3.19%`). Reached tip `982,229` (~12.8h total across restarts) and served Electrum 1.4 live. |
+| 31 | `0d3c9f0` | **0 -> 982,319 (tip!)** | `ASSUMEVALID=982146`, `MEM_MB=4096`, `22G` | 1,240+ (0-75k) -> ~10 (late) | - | **5.5 GiB RES** (`282 MiB` mmap) @ tip, `0.0%` CPU idle | **11 GiB** / **129 GiB** / **564 GiB** @ tip | **Clean uninterrupted `0 -> 982,319` archival Zstd + Electrum `ShIndex` IBD** (~14h 30m wall time including tip compaction, IBD catch-up loop, and background live `ShIndex` compaction; plus BIP133 `feefilter`, BIP339 `wtxidrelay`, and `in/s` + `MB/s` logging). Zstd archival `blocks/` (`564 GiB`) is ~38% smaller than uncompressed Core blocks (~905 GiB). Electrum 1.4 smoke test at tip: `server.version` `2.8 ms`, `headers.subscribe` `1.0 ms`, `mempool.get_fee_histogram` `10.0 ms`, `estimatefee(6)` `8.2 ms`. |
+
+### `perf` Evolution Summary (Under `ASSUMEVALID=982146`)
+
+| Bottleneck | `3bef118` (Run 27) | `85fd7f5` (Run 28) | `475f9a6` (Run 29, flush) | `1231213` (Run 30, `22G`) | Fix / Outcome |
+|---|---|---|---|---|---|
+| Kernel syscall entry/exit (`entry_SYSCALL` / `sysret`) | **13.1%** | **< 1.0%** | **< 1.0%** | **< 1.0%** | Eliminated by contiguous partition slab reads (`85fd7f5`) |
+| Private anon heap (`RES - SHR`) | ~2.0 GiB | ~2.2 GiB | 1.8 GiB | **1.5 GiB** | `-700 MiB` via inline `ScriptBuf` + flat `WitnessStack` + 64-sharded `utxo.hot` |
+| `std.Map` `reindex_index` | 3.2% | < 1.0% | 8.3% (flush) | **3.19%** | Cut >2.5x via `e499a94` + `e1c47a8`; `std.seek` dropped `< 1.0%` |
+| SHA-256 (`scalar` + `avx2*`) | 14.6% | 30.0% | 20.2% | 14.0% | Expected #1 on Coffee Lake (no `sha_ni`) |
+| Zstd compression (`par_map`) | 6.5% | 15.3% | 6.9% | 4.8% | Already parallelized across workers |
+
 ## Running a benchmark (logging live to `logs/`)
 
 ```sh
