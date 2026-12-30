@@ -69,6 +69,14 @@ All runs below are on a shared Linux x86_64 host (Intel Xeon E-2286G 6C/12T @ 4.
 | SHA-256 (`scalar` + `avx2*`) | 14.6% | 30.0% | 20.2% | 14.0% | Expected #1 on Coffee Lake (no `sha_ni`) |
 | Zstd compression (`par_map`) | 6.5% | 15.3% | 6.9% | 4.8% | Already parallelized across workers |
 
+## Raspberry Pi 5 (`aarch64`, Archival Zstd + Electrum `ShIndex` + Stratum Local)
+
+Runs on `pi-bitcoin` (Raspberry Pi 5, ARM Cortex-A76 4C, 8 GiB RAM, 917 GiB NVMe, `blood 0.0.25`, Clang 19, `--opt 3 --symbols`, IPv4 DNS seeds, pure auto-tuned defaults with `BLOODMONEY_THREADS`/`BLOODMONEY_MEM_MB`/`BLOODMONEY_MAX_PEERS` unset).
+
+| Run | Commit | Log file | Heights | Mode / Auto-Tuned Limits | Txs | Wall Time | Avg tx/s | RES | Disk (`utxo` / `shindex` / Zstd `blocks`) | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 32 | `c9458b2` | [bench-32-pi5-archival-electrum.log](bench-32-pi5-archival-electrum.log) | **0 -> 982,219 (tip!)** | `ASSUMEVALID=981752`, auto `threads=3/4`, `mem_mb=1584`, `peers=8->16`, `ARCHIVE=1` (Zstd), `ELECTRUM_TCP`, `STRATUM_UNIX` | 1,506,383,427 | **18h 06m** (79s headers + 18h 04m blocks + 56.4s tip compact) | **23,254** (54k peak; 18k-31k post-840k) | **3.21 GiB** (3.7 GiB host used / 4.1 GiB avail) | **11 GiB** / **123 GiB** / **564 GiB** (`697 GiB` total) | **Clean uninterrupted `0 -> 982,219` genesis-to-tip archival + Electrum IBD on a Raspberry Pi 5!** Compacted `160,824,768` live UTXOs into 1 `WSEG0004` segment in `56.4s` and entered live Stratum Local + Electrum 1.4 mode. `perf` at height `289k`: `31.4%` Zstd, `10.2%` ARMv8 HW SHA-256, `6.7%` `connect_block`, `0%` `reindex_index` / allocator / syscalls. |
+
 ## Running a benchmark (logging live to `logs/`)
 
 ```sh
