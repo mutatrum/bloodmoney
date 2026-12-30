@@ -1,74 +1,23 @@
 /// Bitcoin Core-compatible `MuHash3072` (`hash_serialized_3`) over the safe prime
-/// `P = 2^3072 - 1103717`, using pure-Blood ChaCha20 keystream expansion and 96x32-bit limbs.
+/// `P = 2^3072 - 1103717`, using `std.crypto.chacha20_block` and 96x32-bit limbs.
 namespace btc.bloodbank;
 
 priv const MU_LIMBS: u64 = 96u64
 priv const MU_BYTE_SIZE: u64 = 384u64
 priv const MU_MAX_PRIME_DIFF: u32 = 1103717u32
 
-priv fn rotl32(x: u32, k: u32) -> u32 {
-    (x << k) | (x >> (32u32 - k))
-}
-
-priv fn chacha_qr(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
-    s[a] = s[a].wrapping_add(s[b])
-    s[d] = rotl32(s[d] ^ s[a], 16u32)
-    s[c] = s[c].wrapping_add(s[d])
-    s[b] = rotl32(s[b] ^ s[c], 12u32)
-    s[a] = s[a].wrapping_add(s[b])
-    s[d] = rotl32(s[d] ^ s[a], 8u32)
-    s[c] = s[c].wrapping_add(s[d])
-    s[b] = rotl32(s[b] ^ s[c], 7u32)
-}
-
 /// Expands a 32-byte key into 384 keystream bytes (6 ChaCha20 blocks, counter=0..5, nonce=0),
 /// matching Bitcoin Core `ChaCha20Aligned{key}.Keystream(384)`.
 priv fn chacha20_expand_384(key: [u8; 32]) -> [u32; 96] {
-    let k0 = read_u32_at(key, 0u64)
-    let k1 = read_u32_at(key, 4u64)
-    let k2 = read_u32_at(key, 8u64)
-    let k3 = read_u32_at(key, 12u64)
-    let k4 = read_u32_at(key, 16u64)
-    let k5 = read_u32_at(key, 20u64)
-    let k6 = read_u32_at(key, 24u64)
-    let k7 = read_u32_at(key, 28u64)
-
+    let nonce: [u8; 12] = [0u8; 12]
+    let blk_buf: [u8; 64] = [0u8; 64]
     let out: [u32; 96] = [0u32; 96]
     for blk in 0u64..6u64 {
-        let ctr = blk.to_u32()
-        let x: [u32; 16] = [
-            0x6170_7865u32, 0x3320_646eu32, 0x7962_2d32u32, 0x6b20_6574u32,
-            k0, k1, k2, k3,
-            k4, k5, k6, k7,
-            ctr, 0u32, 0u32, 0u32,
-        ]
-        for _ in 0u64..10u64 {
-            chacha_qr(mut x, 0u64, 4u64, 8u64, 12u64)
-            chacha_qr(mut x, 1u64, 5u64, 9u64, 13u64)
-            chacha_qr(mut x, 2u64, 6u64, 10u64, 14u64)
-            chacha_qr(mut x, 3u64, 7u64, 11u64, 15u64)
-            chacha_qr(mut x, 0u64, 5u64, 10u64, 15u64)
-            chacha_qr(mut x, 1u64, 6u64, 11u64, 12u64)
-            chacha_qr(mut x, 2u64, 7u64, 8u64, 13u64)
-            chacha_qr(mut x, 3u64, 4u64, 9u64, 14u64)
-        }
+        std.crypto.chacha20_block(key, blk.to_u32(), nonce, mut blk_buf)
         let base = blk * 16u64
-        out[base + 0u64] = x[0u64].wrapping_add(0x6170_7865u32)
-        out[base + 1u64] = x[1u64].wrapping_add(0x3320_646eu32)
-        out[base + 2u64] = x[2u64].wrapping_add(0x7962_2d32u32)
-        out[base + 3u64] = x[3u64].wrapping_add(0x6b20_6574u32)
-        out[base + 4u64] = x[4u64].wrapping_add(k0)
-        out[base + 5u64] = x[5u64].wrapping_add(k1)
-        out[base + 6u64] = x[6u64].wrapping_add(k2)
-        out[base + 7u64] = x[7u64].wrapping_add(k3)
-        out[base + 8u64] = x[8u64].wrapping_add(k4)
-        out[base + 9u64] = x[9u64].wrapping_add(k5)
-        out[base + 10u64] = x[10u64].wrapping_add(k6)
-        out[base + 11u64] = x[11u64].wrapping_add(k7)
-        out[base + 12u64] = x[12u64].wrapping_add(ctr)
-        out[base + 13u64] = x[13u64]
-        out[base + 14u64] = x[14u64]
-        out[base + 15u64] = x[15u64]
+        for w in 0u64..16u64 {
+            out[base + w] = read_u32_at(blk_buf, w * 4u64)
+        }
     }
     out
 }

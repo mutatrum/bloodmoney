@@ -40,11 +40,7 @@ pub struct BlockTxnPayload {
     pub txs: Vec<btc.wire.Tx>,
 }
 
-// --- Pure-Blood SipHash-2-4 (RFC / BIP152) ---
-
-priv fn rotl64(x: u64, b: u64) -> u64 {
-    (x << b) | (x >> (64u64 - b))
-}
+// --- SipHash-2-4 (RFC / BIP152, backed by std.crypto.siphash24) ---
 
 priv fn read_u64_le_slice(data: [u8], off: u64) -> u64 {
     data[off].to_u64()
@@ -57,52 +53,9 @@ priv fn read_u64_le_slice(data: [u8], off: u64) -> u64 {
         | (data[off + 7u64].to_u64() << 56u64)
 }
 
-priv fn sipround(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) {
-    v0 = v0.wrapping_add(v1)
-    v1 = rotl64(v1, 13u64) ^ v0
-    v0 = rotl64(v0, 32u64)
-    v2 = v2.wrapping_add(v3)
-    v3 = rotl64(v3, 16u64) ^ v2
-    v0 = v0.wrapping_add(v3)
-    v3 = rotl64(v3, 21u64) ^ v0
-    v2 = v2.wrapping_add(v1)
-    v1 = rotl64(v1, 17u64) ^ v2
-    v2 = rotl64(v2, 32u64)
-}
-
 /// Computes standard SipHash-2-4 over `data` with 128-bit key `(k0, k1)`.
 pub fn siphash_2_4(k0: u64, k1: u64, data: [u8]) -> u64 {
-    let v0 = 0x736f_6d65_7073_6575u64 ^ k0
-    let v1 = 0x646f_7261_6e64_6f6du64 ^ k1
-    let v2 = 0x6c79_6765_6e65_7261u64 ^ k0
-    let v3 = 0x7465_6462_7974_6573u64 ^ k1
-
-    let full_blocks = data.len / 8u64
-    for i in 0u64..full_blocks {
-        let m = read_u64_le_slice(data, i * 8u64)
-        v3 = v3 ^ m
-        sipround(mut v0, mut v1, mut v2, mut v3)
-        sipround(mut v0, mut v1, mut v2, mut v3)
-        v0 = v0 ^ m
-    }
-
-    let rem_off = full_blocks * 8u64
-    let rem = data.len - rem_off
-    let b = (data.len & 0xffu64) << 56u64
-    for j in 0u64..rem {
-        b = b | (data[rem_off + j].to_u64() << (j * 8u64))
-    }
-    v3 = v3 ^ b
-    sipround(mut v0, mut v1, mut v2, mut v3)
-    sipround(mut v0, mut v1, mut v2, mut v3)
-    v0 = v0 ^ b
-
-    v2 = v2 ^ 0xffu64
-    sipround(mut v0, mut v1, mut v2, mut v3)
-    sipround(mut v0, mut v1, mut v2, mut v3)
-    sipround(mut v0, mut v1, mut v2, mut v3)
-    sipround(mut v0, mut v1, mut v2, mut v3)
-    v0 ^ v1 ^ v2 ^ v3
+    std.crypto.siphash24(k0, k1, data)
 }
 
 /// Derives BIP152 SipHash-2-4 keys `(k0, k1)` from `SHA256(80-byte header || 8-byte LE nonce)`.
