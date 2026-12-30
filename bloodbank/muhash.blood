@@ -1,0 +1,257 @@
+/// Bitcoin Core-compatible `MuHash3072` (`hash_serialized_3`) over the safe prime
+/// `P = 2^3072 - 1103717`, using pure-Blood ChaCha20 keystream expansion and 96x32-bit limbs.
+namespace btc.bloodbank;
+
+priv const MU_LIMBS: u64 = 96u64
+priv const MU_BYTE_SIZE: u64 = 384u64
+priv const MU_MAX_PRIME_DIFF: u32 = 1103717u32
+
+priv fn rotl32(x: u32, k: u32) -> u32 {
+    (x << k) | (x >> (32u32 - k))
+}
+
+priv fn chacha_qr(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = rotl32(s[d] ^ s[a], 16u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = rotl32(s[b] ^ s[c], 12u32)
+    s[a] = s[a].wrapping_add(s[b])
+    s[d] = rotl32(s[d] ^ s[a], 8u32)
+    s[c] = s[c].wrapping_add(s[d])
+    s[b] = rotl32(s[b] ^ s[c], 7u32)
+}
+
+/// Expands a 32-byte key into 384 keystream bytes (6 ChaCha20 blocks, counter=0..5, nonce=0),
+/// matching Bitcoin Core `ChaCha20Aligned{key}.Keystream(384)`.
+priv fn chacha20_expand_384(key: [u8; 32]) -> [u32; 96] {
+    let k0 = read_u32_at(key, 0u64)
+    let k1 = read_u32_at(key, 4u64)
+    let k2 = read_u32_at(key, 8u64)
+    let k3 = read_u32_at(key, 12u64)
+    let k4 = read_u32_at(key, 16u64)
+    let k5 = read_u32_at(key, 20u64)
+    let k6 = read_u32_at(key, 24u64)
+    let k7 = read_u32_at(key, 28u64)
+
+    let out: [u32; 96] = [0u32; 96]
+    for blk in 0u64..6u64 {
+        let ctr = blk.to_u32()
+        let x: [u32; 16] = [
+            0x6170_7865u32, 0x3320_646eu32, 0x7962_2d32u32, 0x6b20_6574u32,
+            k0, k1, k2, k3,
+            k4, k5, k6, k7,
+            ctr, 0u32, 0u32, 0u32,
+        ]
+        for _ in 0u64..10u64 {
+            chacha_qr(mut x, 0u64, 4u64, 8u64, 12u64)
+            chacha_qr(mut x, 1u64, 5u64, 9u64, 13u64)
+            chacha_qr(mut x, 2u64, 6u64, 10u64, 14u64)
+            chacha_qr(mut x, 3u64, 7u64, 11u64, 15u64)
+            chacha_qr(mut x, 0u64, 5u64, 10u64, 15u64)
+            chacha_qr(mut x, 1u64, 6u64, 11u64, 12u64)
+            chacha_qr(mut x, 2u64, 7u64, 8u64, 13u64)
+            chacha_qr(mut x, 3u64, 4u64, 9u64, 14u64)
+        }
+        let base = blk * 16u64
+        out[base + 0u64] = x[0u64].wrapping_add(0x6170_7865u32)
+        out[base + 1u64] = x[1u64].wrapping_add(0x3320_646eu32)
+        out[base + 2u64] = x[2u64].wrapping_add(0x7962_2d32u32)
+        out[base + 3u64] = x[3u64].wrapping_add(0x6b20_6574u32)
+        out[base + 4u64] = x[4u64].wrapping_add(k0)
+        out[base + 5u64] = x[5u64].wrapping_add(k1)
+        out[base + 6u64] = x[6u64].wrapping_add(k2)
+        out[base + 7u64] = x[7u64].wrapping_add(k3)
+        out[base + 8u64] = x[8u64].wrapping_add(k4)
+        out[base + 9u64] = x[9u64].wrapping_add(k5)
+        out[base + 10u64] = x[10u64].wrapping_add(k6)
+        out[base + 11u64] = x[11u64].wrapping_add(k7)
+        out[base + 12u64] = x[12u64].wrapping_add(ctr)
+        out[base + 13u64] = x[13u64]
+        out[base + 14u64] = x[14u64]
+        out[base + 15u64] = x[15u64]
+    }
+    out
+}
+
+/// 3072-bit unsigned integer modulo `2^3072 - 1103717` (96 little-endian `u32` limbs).
+pub struct Num3072 {
+    pub limbs: [u32; 96],
+}
+
+pub fn Num3072.one() -> Num3072 {
+    let limbs: [u32; 96] = [0u32; 96]
+    limbs[0u64] = 1u32
+    Num3072 { limbs }
+}
+
+priv fn num3072_is_overflow(n: Num3072) -> bool {
+    if n.limbs[0u64] <= 0xffff_ffffu32 - MU_MAX_PRIME_DIFF {
+        return false
+    }
+    for i in 1u64..MU_LIMBS {
+        if n.limbs[i] != 0xffff_ffffu32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn num3072_full_reduce(mut n: Num3072) {
+    let c0 = MU_MAX_PRIME_DIFF
+    let c1 = 0u32
+    for i in 0u64..MU_LIMBS {
+        let a = n.limbs[i]
+        let c2 = 0u32
+        c0 = c0.wrapping_add(a)
+        if c0 < a {
+            c1 = c1.wrapping_add(1u32)
+            if c1 == 0u32 { c2 = 1u32 }
+        }
+        n.limbs[i] = c0
+        c0 = c1
+        c1 = c2
+    }
+}
+
+/// Multiplies `lhs` by `a` modulo `2^3072 - 1103717` (exact port of Bitcoin Core `Num3072::Multiply`).
+pub fn Num3072.multiply(mut lhs: Num3072, a: Num3072) {
+    let c0 = 0u32
+    let c1 = 0u32
+    let c2 = 0u32
+    let tmp: [u32; 96] = [0u32; 96]
+
+    for j in 0u64..(MU_LIMBS - 1u64) {
+        let d0 = 0u32
+        let d1 = 0u32
+        let d2 = 0u32
+        let t0 = lhs.limbs[1u64 + j].to_u64() * a.limbs[MU_LIMBS - 1u64].to_u64()
+        d0 = t0.to_u32()
+        d1 = (t0 >> 32u64).to_u32()
+        let i = 2u64 + j
+        while i < MU_LIMBS {
+            let t = lhs.limbs[i].to_u64() * a.limbs[MU_LIMBS + j - i].to_u64()
+            let tl = t.to_u32()
+            let th = (t >> 32u64).to_u32()
+            d0 = d0.wrapping_add(tl)
+            if d0 < tl { th = th.wrapping_add(1u32) }
+            d1 = d1.wrapping_add(th)
+            if d1 < th { d2 = d2.wrapping_add(1u32) }
+            i = i + 1u64
+        }
+        // [c0,c1,c2] += MAX_PRIME_DIFF * [d0,d1,d2]
+        let m0 = d0.to_u64() * MU_MAX_PRIME_DIFF.to_u64() + c0.to_u64()
+        c0 = m0.to_u32()
+        let m1 = (m0 >> 32u64) + d1.to_u64() * MU_MAX_PRIME_DIFF.to_u64() + c1.to_u64()
+        c1 = m1.to_u32()
+        c2 = ((m1 >> 32u64) + d2.to_u64() * MU_MAX_PRIME_DIFF.to_u64()).to_u32()
+
+        for k in 0u64..(j + 1u64) {
+            let t = lhs.limbs[k].to_u64() * a.limbs[j - k].to_u64()
+            let tl = t.to_u32()
+            let th = (t >> 32u64).to_u32()
+            c0 = c0.wrapping_add(tl)
+            if c0 < tl { th = th.wrapping_add(1u32) }
+            c1 = c1.wrapping_add(th)
+            if c1 < th { c2 = c2.wrapping_add(1u32) }
+        }
+        tmp[j] = c0
+        c0 = c1
+        c1 = c2
+        c2 = 0u32
+    }
+
+    // Limb N-1
+    for i in 0u64..MU_LIMBS {
+        let t = lhs.limbs[i].to_u64() * a.limbs[MU_LIMBS - 1u64 - i].to_u64()
+        let tl = t.to_u32()
+        let th = (t >> 32u64).to_u32()
+        c0 = c0.wrapping_add(tl)
+        if c0 < tl { th = th.wrapping_add(1u32) }
+        c1 = c1.wrapping_add(th)
+        if c1 < th { c2 = c2.wrapping_add(1u32) }
+    }
+    tmp[MU_LIMBS - 1u64] = c0
+    c0 = c1
+    c1 = c2
+
+    // Second reduction
+    let r0 = c0.to_u64() * MU_MAX_PRIME_DIFF.to_u64()
+    c0 = r0.to_u32()
+    let r1 = (r0 >> 32u64) + c1.to_u64() * MU_MAX_PRIME_DIFF.to_u64()
+    c1 = r1.to_u32()
+
+    for j in 0u64..MU_LIMBS {
+        let av = tmp[j]
+        let c2_l = 0u32
+        c0 = c0.wrapping_add(av)
+        if c0 < av {
+            c1 = c1.wrapping_add(1u32)
+            if c1 == 0u32 { c2_l = 1u32 }
+        }
+        lhs.limbs[j] = c0
+        c0 = c1
+        c1 = c2_l
+    }
+
+    if num3072_is_overflow(lhs) {
+        num3072_full_reduce(mut lhs)
+    }
+    if c0 != 0u32 {
+        num3072_full_reduce(mut lhs)
+    }
+}
+
+/// Commutative multiplicative UTXO set hash (`hash_serialized_3` / AssumeUTXO).
+pub struct MuHash3072 {
+    pub num: Num3072,
+}
+
+pub fn MuHash3072.new() -> MuHash3072 {
+    MuHash3072 { num: Num3072.one() }
+}
+
+/// Inserts an arbitrary byte slice into the `MuHash3072` accumulator.
+pub fn MuHash3072.insert(mut h: MuHash3072, data: [u8]) {
+    let key = std.crypto.sha256(data)
+    let elem = Num3072 { limbs: chacha20_expand_384(key) }
+    h.num.multiply(elem)
+}
+
+/// Combines another `MuHash3072` accumulator into `h` (union of sets; associative & commutative).
+pub fn MuHash3072.combine(mut h: MuHash3072, other: MuHash3072) {
+    h.num.multiply(other.num)
+}
+
+/// Inserts a Bitcoin Core `TxOutSer(outpoint, coin)` into `h`.
+pub fn MuHash3072.insert_coin(
+    mut h: MuHash3072,
+    txid: [u8; 32],
+    vout: u32,
+    height: u32,
+    is_coinbase: bool,
+    value: u64,
+    script_pubkey: [u8],
+) {
+    let ss = std.bytes.Bytes.with_capacity(56u64 + script_pubkey.len)
+    btc.wire.write_hash32(mut ss, txid)
+    ss.push_u32_le(vout)
+    let code = (height << 1u32) | (if is_coinbase { 1u32 } else { 0u32 })
+    ss.push_u32_le(code)
+    ss.push_u64_le(value)
+    btc.wire.write_compact_size(mut ss, script_pubkey.len)
+    ss.push_bytes(script_pubkey)
+    h.insert(ss.view_of())
+}
+
+/// Finalizes `h` into the 32-byte `hash_serialized_3` digest (internal byte order).
+pub fn MuHash3072.finalize(h: MuHash3072) -> [u8; 32] {
+    let n = Num3072 { limbs: h.num.limbs }
+    if num3072_is_overflow(n) {
+        num3072_full_reduce(mut n)
+    }
+    let out = std.bytes.Bytes.with_capacity(MU_BYTE_SIZE)
+    for i in 0u64..MU_LIMBS {
+        out.push_u32_le(n.limbs[i])
+    }
+    std.crypto.sha256(out.view_of())
+}

@@ -1,0 +1,125 @@
+/// Unit tests for `MuHash3072` (Core vectors) and `export_txoutset_v2` (`utxo.dat`).
+namespace btc.bloodbank;
+
+test "muhash core vectors" {
+    // 1. Core crypto_tests.cpp: serchk = FromInt(1); serchk *= FromInt(2)
+    let a = MuHash3072.new()
+    let b1: [u8; 32] = [0u8; 32]
+    b1[0u64] = 1u8
+    let b2: [u8; 32] = [0u8; 32]
+    b2[0u64] = 2u8
+    a.insert(b1)
+    a.insert(b2)
+
+    let exp_num_hex = "1fa093295ea30a6a3acdc7b3f770fa538eff537528e990e2910e40bbcfd7f6696b1256901929094694b56316de342f593303dd12ac43e06dce1be1ff8301c845beb15468fff0ef002dbf80c29f26e6452bccc91b5cb9437ad410d2a67ea847887fa3c6a6553309946880fe20db2c73fe0641adbd4e86edfee0d9f8cd0ee1230898873dc13ed8ddcaf045c80faa082774279007a2253f8922ee3ef361d378a6af3ddaf180b190ac97e556888c36b3d1fb1c85aab9ccd46e3deaeb7b7cf5db067a7e9ff86b658cf3acd6662bbcce37232daa753c48b794356c020090c831a8304416e2aa7ad633c0ddb2f11be1be316a81be7f7e472071c042cb68faef549c221ebff209273638b741aba5a81675c45a5fa92fea4ca821d7a324cb1e1a2ccd3b76c4228ec8066dad2a5df6e1bd0de45c7dd5de8070bdb46db6c554cf9aefc9b7b2bbf9f75b1864d9f95005314593905c0109b71f703d49944ae94477b51dac10a816bb6d1c700bafabc8bd86fac8df24be519a2f2836b16392e18036cb13e48c5c"
+    let exp_num = match try std.enc.hex_decode_vec(exp_num_hex) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    assert exp_num.len() == 384u64
+    let got_bytes = std.bytes.Bytes.with_capacity(384u64)
+    for i in 0u64..96u64 {
+        got_bytes.push_u32_le(a.num.limbs[i])
+    }
+    assert got_bytes.view_of() == exp_num.view_of()
+
+    // Commutativity: inserting b2 then b1 gives the exact same finalize hash.
+    let rev = MuHash3072.new()
+    rev.insert(b2)
+    rev.insert(b1)
+    assert a.finalize() == rev.finalize()
+
+    // 2. Core crypto_tests.cpp overflow test: all-0xff 384 bytes reduces cleanly.
+    let ov = MuHash3072 { num: Num3072 { limbs: [0xffff_ffffu32; 96] } }
+    let ov_hash = ov.finalize()
+    let ov_hex = std.enc.hex_32(ov_hash)
+    assert ov_hex == "3a31e6903aff0de9f62f9a9f7f8b861de76ce2cda09822b90014319ae5dc2271"
+}
+
+test "core varint and script compression" {
+    let b = std.bytes.Bytes.new()
+    write_core_varint(mut b, 0u64)
+    assert b.view_of() == [0x00u8]
+    b.clear()
+    write_core_varint(mut b, 127u64)
+    assert b.view_of() == [0x7fu8]
+    b.clear()
+    write_core_varint(mut b, 128u64)
+    assert b.view_of() == [0x80u8, 0x00u8]
+    b.clear()
+    write_core_varint(mut b, 255u64)
+    assert b.view_of() == [0x80u8, 0x7fu8]
+    b.clear()
+    write_core_varint(mut b, 16384u64)
+    assert b.view_of() == [0xffu8, 0x00u8]
+    b.clear()
+    write_core_varint(mut b, 16512u64)
+    assert b.view_of() == [0x80u8, 0x80u8, 0x00u8]
+
+    // Uncompressed secp256k1 generator point G is valid -> compressed to type 0x04 (even y? G.y ends in 0xb8 -> even -> 0x04)
+    let g_uncomp_hex = "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8ac"
+    let g_spk = match try std.enc.hex_decode_vec(g_uncomp_hex) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    b.clear()
+    write_core_compressed_script(mut b, g_spk.view_of())
+    assert b.len() == 33u64
+    assert b.view_of()[0u64] == 0x04u8
+
+    // Flip last byte of G.y -> off-curve -> must NOT compress (encoded as VARINT(67 + 6 = 73) || raw 67 bytes)
+    let bad_spk = g_spk.clone()
+    bad_spk[65u64] = bad_spk[65u64] ^ 0x01u8
+    b.clear()
+    write_core_compressed_script(mut b, bad_spk.view_of())
+    assert b.len() == 68u64
+    assert b.view_of()[0u64] == 73u8
+}
+
+test "export txoutset v2 memfs sorted" {
+    provide { std.sys.MemFs } {
+        let store: Option<GenUtxoStore> = try {
+            .Some(GenUtxoStore.open("/utxo", 100u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(st) = store else { assert false; return }
+        defer st.close()
+
+        let tx_hi: [u8; 32] = [0xbbu8; 32]
+        let tx_lo: [u8; 32] = [0x11u8; 32]
+        let spk = btc.wire.ScriptBuf.from_slice([0x51u8, 0x20u8, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa])
+
+        st.put_new(
+            btc.wire.OutPoint { txid: tx_hi, vout: 1u32 },
+            UtxoEntry { value: 50_000_000i64, script_pubkey: spk.clone(), height: 10u32, is_coinbase: false },
+        )
+        st.put_new(
+            btc.wire.OutPoint { txid: tx_lo, vout: 0u32 },
+            UtxoEntry { value: 5_000_000_000i64, script_pubkey: spk.clone(), height: 1u32, is_coinbase: true },
+        )
+        let tip_hash: [u8; 32] = [0x42u8; 32]
+        let _ = try { st.flush(tip_hash, 10u32)?; true } catch { _ => false }
+
+        let magic: [u8; 4] = [0xfau8, 0xbfu8, 0xb5u8, 0xdau8]
+        let res: Option<SnapshotExportStats> = try {
+            .Some(export_txoutset_v2(mut st, magic, "/utxo.dat")?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(stats) = res else { assert false; return }
+        assert stats.coins_written == 2u64
+        assert stats.base_height == 10u32
+        assert stats.base_hash == tip_hash
+
+        let raw = std.bytes.Bytes.new()
+        let _ = try std.sys.Fs.read_into("/utxo.dat", mut raw)
+        let v = raw.view_of()
+        assert v.len > 51u64
+        // Magic "utxo\xff" + version 2 + regtest magic
+        assert v[0u64] == 0x75u8 && v[4u64] == 0xffu8
+        assert v[5u64] == 0x02u8 && v[6u64] == 0x00u8
+        // First txid written must be tx_lo (0x11...), not tx_hi (0xbb...)
+        assert v[51u64] == 0x11u8 && v[82u64] == 0x11u8
+    }
+}

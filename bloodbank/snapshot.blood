@@ -1,0 +1,311 @@
+/// Bitcoin Core-compatible `dumptxoutset` v2 (`utxo.dat`) streaming exporter.
+/// Produces byte-for-byte identical snapshots (and `MuHash3072` `hash_serialized_3`)
+/// to Bitcoin Core `dumptxoutset <path> latest`.
+namespace btc.bloodbank;
+
+priv const SNAPSHOT_MAGIC: [u8; 5] = [0x75u8, 0x74u8, 0x78u8, 0x6fu8, 0xffu8] // "utxo\xff"
+priv const SNAPSHOT_VERSION: u16 = 2u16
+priv const SNAPSHOT_BUF_BYTES: u64 = 1_048_576u64 // 1 MiB write buffer
+
+/// Summary returned by `export_txoutset_v2`.
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotExportStats {
+    pub coins_written: u64,
+    pub base_height: u32,
+    pub base_hash: [u8; 32],
+    /// `hash_serialized_3` (`SHA256d` of `TxOutSer` in LevelDB order; used by Core `dumptxoutset` & AssumeUTXO).
+    pub hash_serialized_3: [u8; 32],
+    /// `MuHash3072` (`gettxoutsetinfo muhash`, order-independent commutative UTXO hash).
+    pub muhash: [u8; 32],
+}
+
+/// Bitcoin Core `WriteVarInt` (`src/serialize.h`, big-endian base-128 with +1 carry offset).
+pub fn write_core_varint(mut out: std.bytes.Bytes, n_in: u64) {
+    let tmp: [u8; 10] = [0u8; 10]
+    let len = 0u64
+    let n = n_in
+    loop {
+        let hi = if len > 0u64 { 0x80u8 } else { 0x00u8 }
+        tmp[len] = (n & 0x7fu64).to_u8() | hi
+        if n <= 0x7fu64 { break }
+        n = (n >> 7u64) - 1u64
+        len = len + 1u64
+    }
+    let i = len + 1u64
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(tmp[i])
+    }
+}
+
+priv fn u256_from_be_slice(buf: [u8], off: u64) -> uint.U256 {
+    let le: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        le[i] = buf[off + 31u64 - i]
+    }
+    uint.U256.from_le_bytes(le)
+}
+
+/// Pure-Blood secp256k1 affine point validation for 65-byte uncompressed pubkeys:
+/// `0 <= x < p`, `0 <= y < p`, and `y^2 == x^3 + 7 (mod p)` where `p = 2^256 - 2^32 - 977`.
+priv fn is_valid_uncompressed_secp_pubkey(pk: [u8]) -> bool {
+    if pk.len != 65u64 || pk[0u64] != 0x04u8 { return false }
+    let p_le: [u8; 32] = [
+        0x2fu8, 0xfcu8, 0xffu8, 0xffu8, 0xfeu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    ]
+    let p = uint.U256.from_le_bytes(p_le)
+    let x = u256_from_be_slice(pk, 1u64)
+    let y = u256_from_be_slice(pk, 33u64)
+    if !x.lt(p) || !y.lt(p) { return false }
+
+    let (_, y2) = uint.U512.div_rem_u256(uint.U256.mul_wide(y, y), p) ?? (uint.U256.ZERO, uint.U256.ZERO)
+    let (_, x2) = uint.U512.div_rem_u256(uint.U256.mul_wide(x, x), p) ?? (uint.U256.ZERO, uint.U256.ZERO)
+    let (_, x3) = uint.U512.div_rem_u256(uint.U256.mul_wide(x2, x), p) ?? (uint.U256.ZERO, uint.U256.ZERO)
+    let seven = uint.U256.from_u64(7u64)
+    let p_minus_7 = p.wrapping_sub(seven)
+    let rhs = if !x3.lt(p_minus_7) { x3.wrapping_sub(p_minus_7) } else { x3.wrapping_add(seven) }
+    y2 == rhs
+}
+
+/// Bitcoin Core `ScriptCompression::Ser` (`src/compressor.h` / `src/compressor.cpp`).
+pub fn write_core_compressed_script(mut out: std.bytes.Bytes, spk: [u8]) {
+    // Type 0: P2PKH (OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG)
+    if spk.len == 25u64
+        && spk[0u64] == 0x76u8
+        && spk[1u64] == 0xa9u8
+        && spk[2u64] == 0x14u8
+        && spk[23u64] == 0x88u8
+        && spk[24u64] == 0xacu8
+    {
+        out.push_byte(0x00u8)
+        out.push_bytes(spk[3u64..23u64])
+        return
+    }
+    // Type 1: P2SH (OP_HASH160 <20> OP_EQUAL)
+    if spk.len == 23u64
+        && spk[0u64] == 0xa9u8
+        && spk[1u64] == 0x14u8
+        && spk[22u64] == 0x87u8
+    {
+        out.push_byte(0x01u8)
+        out.push_bytes(spk[2u64..22u64])
+        return
+    }
+    // Types 2 & 3: compressed P2PK (<33> (02|03) <32> OP_CHECKSIG)
+    if spk.len == 35u64
+        && spk[0u64] == 33u8
+        && (spk[1u64] == 0x02u8 || spk[1u64] == 0x03u8)
+        && spk[34u64] == 0xacu8
+    {
+        out.push_byte(spk[1u64])
+        out.push_bytes(spk[2u64..34u64])
+        return
+    }
+    // Types 4 & 5: uncompressed P2PK (<65> 04 <64> OP_CHECKSIG) if valid secp256k1 point
+    if spk.len == 67u64
+        && spk[0u64] == 65u8
+        && spk[1u64] == 0x04u8
+        && spk[66u64] == 0xacu8
+        && is_valid_uncompressed_secp_pubkey(spk[1u64..66u64])
+    {
+        out.push_byte(0x04u8 | (spk[65u64] & 0x01u8))
+        out.push_bytes(spk[2u64..34u64])
+        return
+    }
+    // General script: VARINT(len + 6) || raw script bytes
+    write_core_varint(mut out, spk.len + 6u64)
+    out.push_bytes(spk)
+}
+
+/// Lexicographical comparison of `(txid[0..32], vout)` matching Bitcoin Core's LevelDB cursor order.
+/// Returns `< 0` if `a < b`, `0` if equal, `> 0` if `a > b`.
+priv fn cmp_snapshot_coin(a: SnapshotCoin, b: SnapshotCoin) -> i32 {
+    for i in 0u64..32u64 {
+        if a.txid[i] < b.txid[i] { return -1i32 }
+        if a.txid[i] > b.txid[i] { return 1i32 }
+    }
+    if a.vout < b.vout { return -1i32 }
+    if a.vout > b.vout { return 1i32 }
+    0i32
+}
+
+priv fn sort_snapshot_coins(mut coins: Vec<SnapshotCoin>) {
+    let n = coins.len()
+    if n <= 1u64 { return }
+    // Iterative bottom-up merge sort (O(n log n), zero recursion depth risk).
+    let aux = Vec.with_capacity<SnapshotCoin>(n)
+    for i in 0u64..n {
+        aux.push(SnapshotCoin {
+            txid: [0u8; 32],
+            vout: 0u32,
+            entry: UtxoEntry {
+                value: 0i64,
+                script_pubkey: btc.wire.ScriptBuf.empty(),
+                height: 0u32,
+                is_coinbase: false,
+            },
+        })
+    }
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + 2u64 * width < n { left + 2u64 * width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if cmp_snapshot_coin(coins[i], coins[j]) <= 0i32 {
+                    aux[k] = SnapshotCoin {
+                        txid: coins[i].txid,
+                        vout: coins[i].vout,
+                        entry: coins[i].entry.clone(),
+                    }
+                    i = i + 1u64
+                } else {
+                    aux[k] = SnapshotCoin {
+                        txid: coins[j].txid,
+                        vout: coins[j].vout,
+                        entry: coins[j].entry.clone(),
+                    }
+                    j = j + 1u64
+                }
+                k = k + 1u64
+            }
+            while i < mid {
+                aux[k] = SnapshotCoin {
+                    txid: coins[i].txid,
+                    vout: coins[i].vout,
+                    entry: coins[i].entry.clone(),
+                }
+                i = i + 1u64
+                k = k + 1u64
+            }
+            while j < right {
+                aux[k] = SnapshotCoin {
+                    txid: coins[j].txid,
+                    vout: coins[j].vout,
+                    entry: coins[j].entry.clone(),
+                }
+                j = j + 1u64
+                k = k + 1u64
+            }
+            for p in left..right {
+                coins[p] = SnapshotCoin {
+                    txid: aux[p].txid,
+                    vout: aux[p].vout,
+                    entry: aux[p].entry.clone(),
+                }
+            }
+            left = left + 2u64 * width
+        }
+        width = width * 2u64
+    }
+}
+
+/// Exports `store`'s entire live UTXO set to `out_path` in Bitcoin Core `dumptxoutset` v2 format
+/// (byte-for-byte identical to Core), computing `MuHash3072` (`hash_serialized_3`) on the fly.
+/// Automatically flushes `store.hot` first and streams in prefix buckets so peak RAM stays bounded.
+pub fn export_txoutset_v2(
+    mut store: GenUtxoStore,
+    network_magic: [u8; 4],
+    out_path: str,
+) -> SnapshotExportStats needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let base_hash = store.tip_hash
+    let base_height = store.tip_height
+    store.flush(base_hash, base_height)?
+    let total_coins = store.cold_live_count()
+
+    // Choose prefix bucket count to keep per-bucket RAM bounded (~50-200 MiB even at 180M UTXOs).
+    let (shift, num_buckets) = if total_coins <= 1_000_000u64 {
+        (8u8, 1u64)
+    } else if total_coins <= 20_000_000u64 {
+        (4u8, 16u64)
+    } else {
+        (2u8, 64u64)
+    }
+
+    let tmp_path = "$out_path.incomplete"
+    let mh = MuHash3072.new()
+    let ser_hasher = std.crypto.Sha256.new()
+    let coin_ser = std.bytes.Bytes.with_capacity(128u64)
+    let written = 0u64
+
+    {
+        let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+
+        let buf = std.bytes.Bytes.with_capacity(SNAPSHOT_BUF_BYTES + 65_536u64)
+        // 51-byte SnapshotMetadata v2 header
+        let mag: [u8] = SNAPSHOT_MAGIC
+        buf.push_bytes(mag)
+        buf.push_u16_le(SNAPSHOT_VERSION)
+        let nmag: [u8] = network_magic
+        buf.push_bytes(nmag)
+        btc.wire.write_hash32(mut buf, base_hash)
+        buf.push_u64_le(total_coins)
+
+        for b in 0u64..num_buckets {
+            let coins = store.collect_live_bucket(shift, b.to_u8())?
+            if coins.is_empty() { continue }
+            sort_snapshot_coins(mut coins)
+
+            let i = 0u64
+            let n = coins.len()
+            while i < n {
+                let txid = coins[i].txid
+                let j = i + 1u64
+                while j < n && coins[j].txid == txid {
+                    j = j + 1u64
+                }
+                let group_len = j - i
+                btc.wire.write_hash32(mut buf, txid)
+                btc.wire.write_compact_size(mut buf, group_len)
+                for k in i..j {
+                    let c = coins[k]
+                    btc.wire.write_compact_size(mut buf, c.vout.to_u64())
+                    let code = (c.entry.height.to_u64() << 1u64)
+                        | (if c.entry.is_coinbase { 1u64 } else { 0u64 })
+                    write_core_varint(mut buf, code)
+                    write_core_varint(mut buf, compress_amount(c.entry.value.to_u64()))
+                    write_core_compressed_script(mut buf, c.entry.script_pubkey.view_of())
+                    coin_ser.clear()
+                    btc.wire.write_hash32(mut coin_ser, c.txid)
+                    coin_ser.push_u32_le(c.vout)
+                    coin_ser.push_u32_le(code.to_u32())
+                    coin_ser.push_u64_le(c.entry.value.to_u64())
+                    let spk_v = c.entry.script_pubkey.view_of()
+                    btc.wire.write_compact_size(mut coin_ser, spk_v.len)
+                    coin_ser.push_bytes(spk_v)
+                    ser_hasher.update(coin_ser.view_of())
+                    mh.insert(coin_ser.view_of())
+                    written = written + 1u64
+                }
+                if buf.len() >= SNAPSHOT_BUF_BYTES {
+                    std.sys.Fs.write_all(fd, buf.view_of())?
+                    buf.clear()
+                }
+                i = j
+            }
+        }
+        if !buf.is_empty() {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            buf.clear()
+        }
+    }
+
+    std.sys.Fs.rename(tmp_path, out_path)?
+    let h1 = ser_hasher.finish()
+    let hash_serialized_3 = std.crypto.sha256(h1)
+    SnapshotExportStats {
+        coins_written: written,
+        base_height,
+        base_hash,
+        hash_serialized_3,
+        muhash: mh.finalize(),
+    }
+}

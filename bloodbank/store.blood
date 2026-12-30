@@ -2173,3 +2173,112 @@ pub fn GenUtxoStore.flush(
         store.apply_compaction(res)?
     }
 }
+
+/// One live coin extracted from `GenUtxoStore` for UTXO snapshot export or hashing.
+pub struct SnapshotCoin {
+    pub txid: [u8; 32],
+    pub vout: u32,
+    pub entry: UtxoEntry,
+}
+
+/// Returns total live coins currently stored across all cold segments (call after `flush()`).
+pub fn GenUtxoStore.cold_live_count(store: GenUtxoStore) -> u64 {
+    let total = 0u64
+    for s in store.segments {
+        if s.count > s.spent_count {
+            total = total + (s.count - s.spent_count)
+        }
+    }
+    total
+}
+
+/// Collects all live coins across `store.segments` whose first `txid` byte satisfies
+/// `(txid[0] >> shift) == bucket` (pass `shift = 8u8, bucket = 0u8` to collect all coins).
+/// Caller must call `store.flush(...)` first so `store.hot` is empty.
+pub fn GenUtxoStore.collect_live_bucket(
+    store: GenUtxoStore,
+    shift: u8,
+    bucket: u8,
+) -> Vec<SnapshotCoin> fails { StoreError } {
+    let out = Vec.new<SnapshotCoin>()
+    for seg_i in 0u64..store.segments.len() {
+        let buf = store.segments[seg_i].map.view_of()
+        let ver = store.segments[seg_i].version
+        let end_off = store.segments[seg_i].buckets_offset
+        let cur = btc.wire.Cursor { offset: SEG_V3_HEADER_LEN }
+        while cur.offset < end_off {
+            if cur.offset + 32u64 > end_off { fail StoreError.CorruptSegment }
+            let tx_start = cur.offset
+            let b0 = buf[tx_start]
+            let match_bucket = if shift >= 8u8 { true } else { (b0 >> shift) == bucket }
+            cur.offset = cur.offset + 32u64
+            if ver >= 4u8 {
+                if cur.offset + 4u64 > end_off { fail StoreError.CorruptSegment }
+                let base_slot = read_u32_at(buf, cur.offset).to_u64()
+                cur.offset = cur.offset + 4u64
+                let hc = read_uvarint(buf, mut cur)?
+                let height = (hc >> 1u64).to_u32()
+                let is_coinbase = (hc & 1u64) != 0u64
+                let n_out = read_uvarint(buf, mut cur)?
+                for oi in 0u64..n_out {
+                    let vout_u64 = read_uvarint(buf, mut cur)?
+                    let comp_val = read_uvarint(buf, mut cur)?
+                    let slot = base_slot + oi
+                    let is_live = match_bucket
+                        && slot < store.segments[seg_i].count
+                        && !bit_is_set(store.segments[seg_i].spent_bits.view_of(), slot)
+                    if is_live {
+                        let spk = read_compressed_script(buf, mut cur)?
+                        let txid: [u8; 32] = [0u8; 32]
+                        for k in 0u64..32u64 { txid[k] = buf[tx_start + k] }
+                        out.push(SnapshotCoin {
+                            txid,
+                            vout: vout_u64.to_u32(),
+                            entry: UtxoEntry {
+                                value: decompress_amount(comp_val).to_i64(),
+                                script_pubkey: move spk,
+                                height,
+                                is_coinbase,
+                            },
+                        })
+                    } else {
+                        skip_compressed_script(buf, mut cur)?
+                    }
+                }
+            } else {
+                let hc = read_uvarint(buf, mut cur)?
+                let height = (hc >> 1u64).to_u32()
+                let is_coinbase = (hc & 1u64) != 0u64
+                let n_out = read_uvarint(buf, mut cur)?
+                for _ in 0u64..n_out {
+                    let vout_u64 = read_uvarint(buf, mut cur)?
+                    if cur.offset + 4u64 > end_off { fail StoreError.CorruptSegment }
+                    let slot = read_u32_at(buf, cur.offset).to_u64()
+                    cur.offset = cur.offset + 4u64
+                    let val_u64 = read_uvarint(buf, mut cur)?
+                    let is_live = match_bucket
+                        && slot < store.segments[seg_i].count
+                        && !bit_is_set(store.segments[seg_i].spent_bits.view_of(), slot)
+                    if is_live {
+                        let spk = read_compressed_script(buf, mut cur)?
+                        let txid: [u8; 32] = [0u8; 32]
+                        for k in 0u64..32u64 { txid[k] = buf[tx_start + k] }
+                        out.push(SnapshotCoin {
+                            txid,
+                            vout: vout_u64.to_u32(),
+                            entry: UtxoEntry {
+                                value: val_u64.to_i64(),
+                                script_pubkey: move spk,
+                                height,
+                                is_coinbase,
+                            },
+                        })
+                    } else {
+                        skip_compressed_script(buf, mut cur)?
+                    }
+                }
+            }
+        }
+    }
+    out
+}

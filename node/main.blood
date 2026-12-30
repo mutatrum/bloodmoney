@@ -166,6 +166,41 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
         return 0u8
     }
 
+    if std.sys.Env.var("BLOODMONEY_DUMP_UTXO") is .Some(dump_path) {
+        if dump_path.len > 0u64 {
+            let t0 = std.sys.Clock.now()
+            let cs = try {
+                btc.pulse.ChainState.open(utxo_dir, 200_000u64, btc.pulse.DEFAULT_MAX_UNDO_DEPTH)?
+            } catch {
+                _ => {
+                    std.sys.Stdio.write_out("Failed to open UTXO store in $utxo_dir\n")?
+                    return 1u8
+                },
+            }
+            defer cs.close()
+            std.sys.Stdio.write_out("Exporting Bitcoin Core v2 UTXO snapshot at height=${cs.tip_height} to $dump_path...\n")?
+            let res: Option<btc.bloodbank.SnapshotExportStats> = try {
+                .Some(btc.bloodbank.export_txoutset_v2(mut cs.utxo, params.magic, dump_path)?)
+            } catch {
+                _ => .None,
+            }
+            match res {
+                .Some(st) => {
+                    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+                    let base_hex = btc.wire.hash_to_display_hex(st.base_hash)
+                    let hs3_hex = btc.wire.hash_to_display_hex(st.hash_serialized_3)
+                    let muhash_hex = btc.wire.hash_to_display_hex(st.muhash)
+                    std.sys.Stdio.write_out("UTXO snapshot complete: coins=${st.coins_written} base_height=${st.base_height} base_hash=$base_hex hash_serialized_3=$hs3_hex muhash=$muhash_hex elapsed=${elapsed_ms}ms\n")?
+                    return 0u8
+                },
+                .None => {
+                    std.sys.Stdio.write_out("UTXO snapshot export failed.\n")?
+                    return 1u8
+                },
+            }
+        }
+    }
+
     let addrs = Vec.new<std.sys.SocketAddr>()
     if std.sys.Env.var("BLOODMONEY_PEERS") is .Some(raw_peers) {
         parse_peer_list(raw_peers, mut addrs)
