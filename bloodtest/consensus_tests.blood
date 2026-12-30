@@ -360,3 +360,65 @@ test "BIP342 Tapscript OP_SUCCESSx bypasses CleanStack and PushSize" {
         assert r3 is .Err(ScriptError.CleanStack)
     }
 }
+
+test "BIP342 OP_CHECKSIGADD respects flags.minimaldata for n" {
+    let p2tr_spk = std.enc.hex_decode_vec("5120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3")?
+    let ctrl = Vec.with_capacity<u8>(33u64)
+    ctrl.push(0xc0u8) // TAPROOT_LEAF_TAPSCRIPT, parity 0
+    for _ in 0u64..32u64 { ctrl.push(0x22u8) }
+
+    // Tapscript: <32B pubkey> OP_CHECKSIGADD OP_1 OP_EQUAL
+    let csa_script = Vec.with_capacity<u8>(36u64)
+    csa_script.push(0x20u8) // push 32 bytes
+    for _ in 0u64..32u64 { csa_script.push(0x11u8) }
+    csa_script.push(0xbau8) // OP_CHECKSIGADD
+    csa_script.push(0x51u8) // OP_1
+    csa_script.push(0x87u8) // OP_EQUAL
+
+    let consensus_flags = ScriptFlags.consensus_all()
+    let minimal_flags = ScriptFlags.consensus_all()
+    minimal_flags.minimaldata = true
+
+    // Case 1: non-minimal zero n = [0x00] with valid 64B sig -> result 0 + 1 = 1 (OP_1 = 0x51).
+    let sig1 = Vec.with_capacity<u8>(64u64)
+    for _ in 0u64..64u64 { sig1.push(0x33u8) }
+    let n_zero_nonmin = Vec.new<u8>()
+    n_zero_nonmin.push(0x00u8)
+    let wit1 = Vec.new<Vec<u8>>()
+    wit1.push(move sig1)
+    wit1.push(move n_zero_nonmin)
+    wit1.push(csa_script.clone())
+    wit1.push(ctrl.clone())
+    let tx1 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit1)
+    let coins1 = Vec.new<SpentCoin>()
+    coins1.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(p2tr_spk.view_of()) })
+
+    provide { Sigs.Fake } {
+        // Consensus (minimaldata = false): must succeed.
+        verify_script(tx1, 0u64, coins1.view_of(), consensus_flags)?
+        // Policy (minimaldata = true): must fail MinimalData.
+        let r1 = try verify_script(tx1, 0u64, coins1.view_of(), minimal_flags)
+        assert r1 is .Err(ScriptError.MinimalData)
+    }
+
+    // Case 2: non-minimal one n = [0x01, 0x00] with empty sig -> result 1 + 0 = 1 (OP_1 = 0x51).
+    let n_one_nonmin = Vec.new<u8>()
+    n_one_nonmin.push(0x01u8)
+    n_one_nonmin.push(0x00u8)
+    let wit2 = Vec.new<Vec<u8>>()
+    wit2.push(Vec.new<u8>()) // empty sig -> inc = 0
+    wit2.push(move n_one_nonmin)
+    wit2.push(move csa_script)
+    wit2.push(move ctrl)
+    let tx2 = make_dummy_tx(2i32, 0u32, 0xffff_ffffu32, Vec.new<u8>(), move wit2)
+    let coins2 = Vec.new<SpentCoin>()
+    coins2.push(SpentCoin { value: 100_000i64, height: 750_000u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_vec(move p2tr_spk) })
+
+    provide { Sigs.Fake } {
+        // Consensus (minimaldata = false): must succeed.
+        verify_script(tx2, 0u64, coins2.view_of(), consensus_flags)?
+        // Policy (minimaldata = true): must fail MinimalData.
+        let r2 = try verify_script(tx2, 0u64, coins2.view_of(), minimal_flags)
+        assert r2 is .Err(ScriptError.MinimalData)
+    }
+}

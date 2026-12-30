@@ -1041,7 +1041,7 @@ priv fn eval_script_cached(
             let pk = pop_stack(mut stack)?
             let n_raw = pop_stack(mut stack)?
             let sig = pop_stack(mut stack)?
-            let n = decode_script_num(n_raw.view_of(), true, 4u64)?
+            let n = decode_script_num(n_raw.view_of(), flags.minimaldata, 4u64)?
             if !sig.is_empty() {
                 validation_weight_left = validation_weight_left - 50i64
                 if validation_weight_left < 0i64 { fail ScriptError.TapscriptValidationWeight }
