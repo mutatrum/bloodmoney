@@ -1054,6 +1054,113 @@ pub fn ShIndex.index_block(
     touched
 }
 
+/// Fast IBD variant of `index_block`: reuses precomputed `txids` (avoiding redundant
+/// double-SHA-256 per tx) and skips allocating live-subscription `touched` sets.
+pub fn ShIndex.index_block_ibd(
+    mut idx: ShIndex,
+    block: btc.wire.Block,
+    txids: [[u8; 32]],
+    height: u32,
+    spent_scripts_per_tx: [Vec<Vec<u8>>],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if idx.has_blocks && height <= idx.tip_height {
+        return
+    }
+    if idx.hot_tx_count == 0u64 {
+        idx.hot_min_tx_num = idx.next_tx_num
+    }
+    let first_tx_num = idx.next_tx_num
+    let tx_count = block.txs.len().to_u32()
+
+    for ti in 0u64..block.txs.len() {
+        let tx = block.txs[ti]
+        let txid = if ti < txids.len { txids[ti] } else { tx.txid() }
+        let tx_num = idx.next_tx_num
+        idx.next_tx_num = idx.next_tx_num + 1u32
+        idx.hot_tx_count = idx.hot_tx_count + 1u64
+
+        let tx_p8 = hash_prefix8(txid)
+        match idx.hot_tx_by_p8.remove(tx_p8) {
+            .Some(v) => {
+                v.push(tx_num)
+                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
+            },
+            .None => {
+                let v = Vec.with_capacity<u32>(1u64)
+                v.push(tx_num)
+                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
+            },
+        }
+
+        let tx_sh_seen = Map.new<uint.U256, bool>()
+        for outp in tx.outputs {
+            let spk = outp.script_pubkey.view_of()
+            if spk.len == 0u64 || spk[0u64] == 0x6au8 || spk.len > 10_000u64 {
+                continue
+            }
+            let sh = electrum_scripthash(spk)
+            let k12 = sh_key12(sh)
+            if tx_sh_seen.get_view(k12) is .None {
+                let _ = tx_sh_seen.insert(k12, true)
+                match idx.hot_sh_to_txs.remove(k12) {
+                    .Some(v) => {
+                        v.push(tx_num)
+                        let _ = idx.hot_sh_to_txs.insert(k12, move v)
+                    },
+                    .None => {
+                        let v = Vec.with_capacity<u32>(2u64)
+                        v.push(tx_num)
+                        let _ = idx.hot_sh_to_txs.insert(k12, move v)
+                    },
+                }
+            }
+        }
+        if ti < spent_scripts_per_tx.len {
+            for spk in spent_scripts_per_tx[ti] {
+                if spk.is_empty() { continue }
+                let sh = electrum_scripthash(spk.view_of())
+                let k12 = sh_key12(sh)
+                if tx_sh_seen.get_view(k12) is .None {
+                    let _ = tx_sh_seen.insert(k12, true)
+                    match idx.hot_sh_to_txs.remove(k12) {
+                        .Some(v) => {
+                            v.push(tx_num)
+                            let _ = idx.hot_sh_to_txs.insert(k12, move v)
+                        },
+                        .None => {
+                            let v = Vec.with_capacity<u32>(2u64)
+                            v.push(tx_num)
+                            let _ = idx.hot_sh_to_txs.insert(k12, move v)
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    let span = BlockSpan { height, first_tx_num, tx_count }
+    idx.block_spans.push(span)
+    let span_bytes = std.bytes.Bytes.with_capacity(BLOCK_SPAN_REC_LEN)
+    span_bytes.push_u32_le(span.height)
+    span_bytes.push_u32_le(span.first_tx_num)
+    span_bytes.push_u32_le(span.tx_count)
+    {
+        let fd = std.sys.Fs.open(block_spans_path(idx.dir), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, span_bytes.view_of())?
+    }
+
+    idx.tip_height = height
+    idx.has_blocks = true
+    if idx.hot_tx_count >= idx.hot_limit {
+        if idx.defer_compact {
+            idx.flush_hot_only()?
+        } else {
+            idx.flush()?
+        }
+    }
+}
+
 /// Rolls back all indexed transactions at `height >= min_height` in O(reorg-tail) with zero
 /// disk reads and zero cold segment rewrites.
 pub fn ShIndex.disconnect_from_height(

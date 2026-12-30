@@ -258,12 +258,14 @@ struct RawBlockWork {
     frame: RawP2pFrame,
     check_witness: bool,
     compress_zstd: bool,
+    keep_raw_for_archive: bool,
 }
 
 struct DecodedBatchBlock {
     prechecked: btc.pulse.PrecheckedBlock,
-    zstd_payload: Vec<u8>,
+    archive_payload: Vec<u8>,
     is_zstd: bool,
+    raw_len: u64,
 }
 
 priv enum BatchDecodeErr {
@@ -273,14 +275,17 @@ priv enum BatchDecodeErr {
 
 priv fn decode_and_precheck_work(w: RawBlockWork) -> DecodedBatchBlock fails { BatchDecodeErr } {
     let raw_len = w.frame.payload.len()
-    let zstd_payload = Vec.new<u8>()
+    let archive_payload = Vec.new<u8>()
     let is_zstd = false
     if w.compress_zstd && raw_len >= 256u64 {
         let c = std.compress.zstd.compress(w.frame.payload.view_of())
         if c.len() < raw_len {
-            zstd_payload = move c
+            archive_payload = move c
             is_zstd = true
         }
+    }
+    if !is_zstd && w.keep_raw_for_archive {
+        archive_payload = w.frame.payload.clone()
     }
     let blk = match try decode_raw_block_frame(w.frame) {
         .Ok(b) => b,
@@ -302,8 +307,22 @@ priv fn decode_and_precheck_work(w: RawBlockWork) -> DecodedBatchBlock fails { B
     }
     DecodedBatchBlock {
         prechecked: btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks },
-        zstd_payload: move zstd_payload,
+        archive_payload: move archive_payload,
         is_zstd,
+        raw_len,
+    }
+}
+
+priv fn decode_batch_work(batch: [RawBlockWork]) -> Vec<Result<DecodedBatchBlock, BatchDecodeErr>> needs { std.tasks.Tasks } {
+    if batch.len == 1u64 {
+        let out = Vec.with_capacity<Result<DecodedBatchBlock, BatchDecodeErr>>(1u64)
+        out.push(try decode_and_precheck_work(batch[0u64]))
+        out
+    } else {
+        std.tasks.par_map(
+            batch,
+            { w: RawBlockWork => try decode_and_precheck_work(w) },
+        )
     }
 }
 
@@ -961,9 +980,31 @@ priv fn ibd_sync_multi_core(
     let sh_compact_done = std.sync.Atomic.new<u64>(0u64)
     let sh_compact_cancel = std.sync.Atomic.new<u64>(0u64)
 
+    // Stage A: 1-batch overlapped decode + Zstd channel so Batch N+1's `par_map` runs
+    // concurrently with Batch N's `prefetch_cold_batch` + `connect_block`.
+    let decode_work_ch = std.sync.Channel.new<Vec<RawBlockWork>>(1u64)
+    defer std.sync.Channel.release<Vec<RawBlockWork>>(move decode_work_ch)
+    let decode_res_ch = std.sync.Channel.new<Vec<Result<DecodedBatchBlock, BatchDecodeErr>>>(1u64)
+    defer std.sync.Channel.release<Vec<Result<DecodedBatchBlock, BatchDecodeErr>>>(move decode_res_ch)
+    let inflight_decode = false
+    let target_decode = target_connect
+
+    // Stage C: 1-batch overlapped `ShIndex` indexing worker so Batch N's Electrum scripthash
+    // hashing + hot-map writes + `flush_hot_only` overlap with Batch N+1's `connect_block`.
+    let shindex_enabled = shindex_opt is .Some(_)
+    let sh_idx_work_ch = std.sync.Channel.new<ShIndexBatchJob>(1u64)
+    defer std.sync.Channel.release<ShIndexBatchJob>(move sh_idx_work_ch)
+    let sh_idx_res_ch = std.sync.Channel.new<ShIndexBatchResult>(1u64)
+    defer std.sync.Channel.release<ShIndexBatchResult>(move sh_idx_res_ch)
+    let inflight_sh_index = false
+
     scope {
+        let pending_decode = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        defer drain_unit_tasks(move pending_decode)
+        let pending_sh_index = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        defer drain_unit_tasks(move pending_sh_index)
         let script_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
-        defer drain_script_tasks(move script_tasks)
+        defer drain_unit_tasks(move script_tasks)
         let pending_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>>, std.tasks.NoError>>()
         defer drain_pending_compact(move pending_compact)
         let pending_sh_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>>, std.tasks.NoError>>()
@@ -974,6 +1015,13 @@ priv fn ibd_sync_multi_core(
             if ShutdownSignal.requested() is .Some(sig) {
                 sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
                 std.sys.Stdio.write_out("[ibd] received $sig; awaiting in-flight work and flushing UTXO state...\n")?
+                await_discard_decode(decode_res_ch, mut inflight_decode, mut pending_decode)
+                await_inflight_sh_index(
+                    sh_idx_res_ch,
+                    mut inflight_sh_index,
+                    mut pending_sh_index,
+                    mut shindex_opt,
+                )?
                 await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
                 await_and_apply_compact(mut pending_compact, mut chainstate)?
                 compact_done.store(0u64, std.sync.Ordering.Release)
@@ -988,7 +1036,10 @@ priv fn ibd_sync_multi_core(
                 await_and_apply_compact(mut pending_compact, mut chainstate)?
                 compact_done.store(0u64, std.sync.Ordering.Release)
             }
-            if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+            if !inflight_sh_index
+                && !pending_sh_compact.is_empty()
+                && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64
+            {
                 await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
                 sh_compact_done.store(0u64, std.sync.Ordering.Release)
             }
@@ -1208,9 +1259,18 @@ priv fn ibd_sync_multi_core(
         }
 
         if alive_count == 0u64 {
+            await_discard_decode(decode_res_ch, mut inflight_decode, mut pending_decode)
+            await_inflight_sh_index(
+                sh_idx_res_ch,
+                mut inflight_sh_index,
+                mut pending_sh_index,
+                mut shindex_opt,
+            )?
             await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
             await_and_apply_compact(mut pending_compact, mut chainstate)?
             compact_done.store(0u64, std.sync.Ordering.Release)
+            await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
+            sh_compact_done.store(0u64, std.sync.Ordering.Release)
             if blocks_connected > 0u64 {
                 chainstate.flush()?
             }
@@ -1296,59 +1356,96 @@ priv fn ibd_sync_multi_core(
             }
         }
 
-        // 3. Pop up to 8 contiguous raw blocks at `target_connect`:
-        //    (a) decode + verify P2P checksum + precheck_tx + merkle in ONE 8-core `par_map`,
-        //    (b) resolve cold UTXOs + apply UTXO mutations across the batch,
-        //    (c) verify ALL scripts for ALL 8 blocks in ONE 8-core `verify_script_batch`!
+        // 3. 3-stage overlapped batch pipeline at `target_connect`:
+        //    (a) Stage A: pop up to 8 contiguous raw blocks at `target_decode` and decode +
+        //        Zstd-compress in a background `par_map` overlapping with Stage B,
+        //    (b) Stage B: resolve cold UTXOs + apply UTXO mutations + archive write on Batch N
+        //        (while Batch N+1 is already decoding in Stage A),
+        //    (c) Stage C: pipeline `ShIndex.index_block_ibd` onto a background worker (below
+        //        assumevalid) and verify scripts in overlapped `verify_script_batch_owned`
+        //        (above assumevalid).
         let connected_any = false
-        let raw_batch = Vec.with_capacity<RawBlockWork>(8u64)
-        let batch_h = target_connect
-        while raw_batch.len() < 8u64 && batch_h < target_end {
-            let want_key = uint.U256.from_le_bytes(active_path[batch_h])
-            if raw_reorder.remove(want_key) is .Some(rf) {
-                let flen = rf.payload.len()
-                reorder_bytes = reorder_bytes.saturating_sub(flen)
-                avg_blk_bytes = (avg_blk_bytes * 15u64 + flen) / 16u64
-                let bf = block_flags_for_height(chain_id, batch_h.to_u32())
-                let do_zstd = cfg.archive_zstd && (archive_opt is .Some(_))
-                raw_batch.push(RawBlockWork { frame: move rf, check_witness: bf.script.witness, compress_zstd: do_zstd })
-                batch_h = batch_h + 1u64
-            } else {
-                break
+        let archive_enabled = archive_opt is .Some(_)
+        if !inflight_decode && target_decode < target_end {
+            let raw_batch = pop_decode_batch(
+                mut raw_reorder,
+                active_path.view_of(),
+                mut target_decode,
+                target_end,
+                mut reorder_bytes,
+                mut avg_blk_bytes,
+                chain_id,
+                cfg.archive_zstd && archive_enabled,
+                archive_enabled,
+            )
+            if !raw_batch.is_empty() {
+                let _ = decode_work_ch.send(move raw_batch)
+                let dt = fork {
+                    let res = match try decode_work_ch.recv() {
+                        .Ok(batch) => decode_batch_work(batch.view_of()),
+                        .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
+                    }
+                    let _ = decode_res_ch.send(move res)
+                }
+                pending_decode.push_linear(move dt)
+                inflight_decode = true
             }
         }
-        if !raw_batch.is_empty() {
+        if inflight_decode {
             let before_batch_ns = std.sys.Clock.now()
-            let prechecked_blocks = Vec.with_capacity<btc.pulse.PrecheckedBlock>(raw_batch.len())
-            let batch_zstd = Vec.with_capacity<(Vec<u8>, bool)>(raw_batch.len())
-            if raw_batch.len() == 1u64 {
-                let single_res = try decode_and_precheck_work(raw_batch[0u64])
-                match move single_res {
+            let dec_res = match try decode_res_ch.recv() {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
+            }
+            while !pending_decode.is_empty() {
+                match try pending_decode.pop_linear() {
+                    .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
+                    .Err(_) => break,
+                }
+            }
+            inflight_decode = false
+
+            // Immediately kick off Batch N+1 decode + Zstd BEFORE connecting Batch N!
+            if target_decode < target_end {
+                let next_batch = pop_decode_batch(
+                    mut raw_reorder,
+                    active_path.view_of(),
+                    mut target_decode,
+                    target_end,
+                    mut reorder_bytes,
+                    mut avg_blk_bytes,
+                    chain_id,
+                    cfg.archive_zstd && archive_enabled,
+                    archive_enabled,
+                )
+                if !next_batch.is_empty() {
+                    let _ = decode_work_ch.send(move next_batch)
+                    let dt2 = fork {
+                        let res = match try decode_work_ch.recv() {
+                            .Ok(batch) => decode_batch_work(batch.view_of()),
+                            .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
+                        }
+                        let _ = decode_res_ch.send(move res)
+                    }
+                    pending_decode.push_linear(move dt2)
+                    inflight_decode = true
+                }
+            }
+
+            let prechecked_blocks = Vec.with_capacity<btc.pulse.PrecheckedBlock>(dec_res.len())
+            let batch_archive = Vec.with_capacity<(Vec<u8>, bool)>(dec_res.len())
+            let batch_raw_lens = Vec.with_capacity<u64>(dec_res.len())
+            for dr in move dec_res {
+                match move dr {
                     .Ok(db) => {
                         prechecked_blocks.push(move db.prechecked)
-                        batch_zstd.push((move db.zstd_payload, db.is_zstd))
+                        batch_archive.push((move db.archive_payload, db.is_zstd))
+                        batch_raw_lens.push(db.raw_len)
                     },
                     .Err(err) => match err {
                         BatchDecodeErr.P2p(e) => fail e,
                         BatchDecodeErr.Rule(e) => fail btc.pulse.ConnectError.BlockRule(e),
                     },
-                }
-            } else {
-                let dec_res: Vec<Result<DecodedBatchBlock, BatchDecodeErr>> = std.tasks.par_map(
-                    raw_batch.view_of(),
-                    { w: RawBlockWork => try decode_and_precheck_work(w) },
-                )
-                for dr in move dec_res {
-                    match move dr {
-                        .Ok(db) => {
-                            prechecked_blocks.push(move db.prechecked)
-                            batch_zstd.push((move db.zstd_payload, db.is_zstd))
-                        },
-                        .Err(err) => match err {
-                            BatchDecodeErr.P2p(e) => fail e,
-                            BatchDecodeErr.Rule(e) => fail btc.pulse.ConnectError.BlockRule(e),
-                        },
-                    }
                 }
             }
 
@@ -1356,15 +1453,17 @@ priv fn ibd_sync_multi_core(
             let batch_prefetched = chainstate.prefetch_cold_batch(prechecked_blocks.view_of())?
             let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
             let batch_stats = Vec.with_capacity<(u64, u64, u64)>(prechecked_blocks.len())
+            let sh_heights = Vec.with_capacity<u32>(if shindex_enabled { prechecked_blocks.len() } else { 0u64 })
+            let sh_spent = Vec.with_capacity<Vec<Vec<Vec<u8>>>>(if shindex_enabled { prechecked_blocks.len() } else { 0u64 })
             let saved_max_undo = chainstate.max_undo
             for bi in 0u64..prechecked_blocks.len() {
                 let h_u64 = target_connect + bi
                 let h_u32 = h_u64.to_u32()
                 // Skip BlockUndo recording when more than `max_undo` blocks below header tip
                 // (eliminates per-output UtxoEntry cloning and undo_log churn during IBD; keep
-                // depth 1 when `shindex_opt` is active so `extract_spent_scripts_from_undo` works).
+                // depth 1 when `shindex_enabled` so `extract_spent_scripts_from_undo` works).
                 chainstate.max_undo = if saved_max_undo > 0u64 && h_u64 + saved_max_undo < target_end {
-                    if shindex_opt is .Some(_) { 1u64 } else { 0u64 }
+                    if shindex_enabled { 1u64 } else { 0u64 }
                 } else {
                     saved_max_undo
                 }
@@ -1373,7 +1472,7 @@ priv fn ibd_sync_multi_core(
                 for ti in 1u64..blk_txs {
                     blk_ins = blk_ins + prechecked_blocks[bi].block.txs[ti].inputs.len()
                 }
-                let blk_raw_b = raw_batch[bi].frame.payload.len()
+                let blk_raw_b = batch_raw_lens[bi]
                 batch_stats.push((blk_txs, blk_ins, blk_raw_b))
                 chainstate.connect_block_prechecked_with_prefetch(
                     prechecked_blocks[bi],
@@ -1386,22 +1485,121 @@ priv fn ibd_sync_multi_core(
                     mut batch_jobs,
                 )?
                 chainstate.max_undo = saved_max_undo
-                if (archive_opt is .Some(_)) || (shindex_opt is .Some(_)) {
+                if archive_enabled || shindex_enabled {
                     let bh = active_path[target_connect + bi]
                     if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
-                        let (zpayload, use_z) = batch_zstd[bi]
-                        let ares = if use_z {
-                            try arch.put_precompressed_block(bh, zpayload.view_of(), true)
-                        } else {
-                            try arch.put_precompressed_block(bh, raw_batch[bi].frame.payload.view_of(), false)
-                        }
+                        let (apayload, use_z) = batch_archive[bi]
+                        let ares = try arch.put_precompressed_block(bh, apayload.view_of(), use_z)
                         archive_opt = .Some(move arch)
                         if ares is .Err(e) { fail e }
                     }
-                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                    if shindex_enabled {
                         let spent = extract_spent_scripts_from_undo(chainstate, prechecked_blocks[bi].block, bh)
-                        let sres = try si.index_block(prechecked_blocks[bi].block, h_u32, spent.view_of())
-                        let sh_job_opt: Option<btc.bloodbank.ShCompactionJob> = if pending_sh_compact.is_empty() && (sres is .Ok(_)) {
+                        sh_heights.push(h_u32)
+                        sh_spent.push(move spent)
+                    }
+                }
+            }
+
+            // Stage C: pipeline `ShIndex` onto a background worker when `batch_jobs.is_empty()`
+            // (below assumevalid, zero-copy move of `prechecked_blocks`), or index synchronously
+            // with precomputed txids right before handing `prechecked_blocks` to script workers.
+            if batch_jobs.is_empty() {
+                if shindex_enabled {
+                    let prev_sh_cjob = await_inflight_sh_index(
+                        sh_idx_res_ch,
+                        mut inflight_sh_index,
+                        mut pending_sh_index,
+                        mut shindex_opt,
+                    )?
+                    if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+                        await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
+                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                    }
+                    if move prev_sh_cjob is .Some(sjob) {
+                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                        let _ = sh_compact_work_ch.send(move sjob)
+                        let shtask = fork {
+                            let r: Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>> = match try sh_compact_work_ch.recv() {
+                                .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job_cancellable(
+                                    sj,
+                                    sh_compact_cancel,
+                                )),
+                                .Err(_) => .None,
+                            }
+                            sh_compact_done.store(1u64, std.sync.Ordering.Release)
+                            r
+                        }
+                        pending_sh_compact.push_linear(move shtask)
+                    }
+                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                        let can_compact = pending_sh_compact.is_empty()
+                        let _ = sh_idx_work_ch.send(ShIndexBatchJob {
+                            si: move si,
+                            blocks: move prechecked_blocks,
+                            heights: move sh_heights,
+                            spent: move sh_spent,
+                            can_prepare_compact: can_compact,
+                        })
+                        let sit = fork {
+                            if (try sh_idx_work_ch.recv()) is .Ok(job) {
+                                let res = run_sh_index_batch_job(move job)
+                                let _ = sh_idx_res_ch.send(move res)
+                            }
+                        }
+                        pending_sh_index.push_linear(move sit)
+                        inflight_sh_index = true
+                    }
+                }
+            } else {
+                if shindex_enabled {
+                    let prev_sh_cjob = await_inflight_sh_index(
+                        sh_idx_res_ch,
+                        mut inflight_sh_index,
+                        mut pending_sh_index,
+                        mut shindex_opt,
+                    )?
+                    if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+                        await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
+                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                    }
+                    if move prev_sh_cjob is .Some(sjob) {
+                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                        let _ = sh_compact_work_ch.send(move sjob)
+                        let shtask = fork {
+                            let r: Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>> = match try sh_compact_work_ch.recv() {
+                                .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job_cancellable(
+                                    sj,
+                                    sh_compact_cancel,
+                                )),
+                                .Err(_) => .None,
+                            }
+                            sh_compact_done.store(1u64, std.sync.Ordering.Release)
+                            r
+                        }
+                        pending_sh_compact.push_linear(move shtask)
+                    }
+                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                        let sync_err: Option<std.sys.IoError> = .None
+                        for bi in 0u64..prechecked_blocks.len() {
+                            let txids = Vec.with_capacity<[u8; 32]>(prechecked_blocks[bi].prechecks.len())
+                            for p in prechecked_blocks[bi].prechecks {
+                                txids.push(p.txid)
+                            }
+                            match try si.index_block_ibd(
+                                prechecked_blocks[bi].block,
+                                txids.view_of(),
+                                sh_heights[bi],
+                                sh_spent[bi].view_of(),
+                            ) {
+                                .Ok(_) => {},
+                                .Err(e) => {
+                                    sync_err = .Some(e)
+                                    break
+                                },
+                            }
+                        }
+                        let sh_job_opt: Option<btc.bloodbank.ShCompactionJob> = if (sync_err is .None) && pending_sh_compact.is_empty() {
                             match try si.prepare_compaction_job() {
                                 .Ok(j) => j,
                                 .Err(_) => .None,
@@ -1410,7 +1608,7 @@ priv fn ibd_sync_multi_core(
                             .None
                         }
                         shindex_opt = .Some(move si)
-                        if sres is .Err(e) { fail e }
+                        if sync_err is .Some(e) { fail e }
                         if move sh_job_opt is .Some(sjob) {
                             sh_compact_done.store(0u64, std.sync.Ordering.Release)
                             let _ = sh_compact_work_ch.send(move sjob)
@@ -1429,12 +1627,9 @@ priv fn ibd_sync_multi_core(
                         }
                     }
                 }
-            }
-
-            // Keep up to `max_inflight_scripts` batches overlapping continuously in the
-            // work-stealing pool; `script_res_ch.recv()` unblocks as soon as ANY batch finishes
-            // (out-of-order completion, zero 8-block sync barrier).
-            if !batch_jobs.is_empty() {
+                // Keep up to `max_inflight_scripts` batches overlapping continuously in the
+                // work-stealing pool; `script_res_ch.recv()` unblocks as soon as ANY batch finishes
+                // (out-of-order completion, zero 8-block sync barrier).
                 if inflight_scripts >= max_inflight_scripts {
                     inflight_scripts = inflight_scripts - 1u64
                     if (try script_res_ch.recv()) is .Ok(.Some(e)) {
@@ -1696,6 +1891,13 @@ priv fn ibd_sync_multi_core(
         }
         }
 
+        await_discard_decode(decode_res_ch, mut inflight_decode, mut pending_decode)
+        let _ = await_inflight_sh_index(
+            sh_idx_res_ch,
+            mut inflight_sh_index,
+            mut pending_sh_index,
+            mut shindex_opt,
+        )?
         await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
         await_and_apply_compact(mut pending_compact, mut chainstate)?
         compact_done.store(0u64, std.sync.Ordering.Release)
@@ -1726,12 +1928,139 @@ priv struct ScriptBatchPayload {
     jobs: Vec<btc.pulse.BatchScriptJob>,
 }
 
-priv fn drain_script_tasks(
+priv struct ShIndexBatchJob {
+    si: btc.bloodbank.ShIndex,
+    blocks: Vec<btc.pulse.PrecheckedBlock>,
+    heights: Vec<u32>,
+    spent: Vec<Vec<Vec<Vec<u8>>>>,
+    can_prepare_compact: bool,
+}
+
+priv struct ShIndexBatchResult {
+    si: btc.bloodbank.ShIndex,
+    err: Option<std.sys.IoError>,
+    compact_job: Option<btc.bloodbank.ShCompactionJob>,
+}
+
+priv fn pop_decode_batch(
+    mut raw_reorder: Map<uint.U256, RawP2pFrame>,
+    active_path: [[u8; 32]],
+    mut target_decode: u64,
+    target_end: u64,
+    mut reorder_bytes: u64,
+    mut avg_blk_bytes: u64,
+    chain_id: btc.bloodline.ChainId,
+    compress_zstd: bool,
+    keep_raw_for_archive: bool,
+) -> Vec<RawBlockWork> {
+    let raw_batch = Vec.with_capacity<RawBlockWork>(8u64)
+    while raw_batch.len() < 8u64 && target_decode < target_end {
+        let want_key = uint.U256.from_le_bytes(active_path[target_decode])
+        if raw_reorder.remove(want_key) is .Some(rf) {
+            let flen = rf.payload.len()
+            reorder_bytes = reorder_bytes.saturating_sub(flen)
+            avg_blk_bytes = (avg_blk_bytes * 15u64 + flen) / 16u64
+            let bf = block_flags_for_height(chain_id, target_decode.to_u32())
+            raw_batch.push(RawBlockWork {
+                frame: move rf,
+                check_witness: bf.script.witness,
+                compress_zstd,
+                keep_raw_for_archive,
+            })
+            target_decode = target_decode + 1u64
+        } else {
+            break
+        }
+    }
+    raw_batch
+}
+
+priv fn run_sh_index_batch_job(move job: ShIndexBatchJob) -> ShIndexBatchResult needs { std.sys.Fs } {
+    let si = move job.si
+    let err_opt: Option<std.sys.IoError> = .None
+    let compact_job: Option<btc.bloodbank.ShCompactionJob> = .None
+    for bi in 0u64..job.blocks.len() {
+        let txids = Vec.with_capacity<[u8; 32]>(job.blocks[bi].prechecks.len())
+        for p in job.blocks[bi].prechecks {
+            txids.push(p.txid)
+        }
+        match try si.index_block_ibd(
+            job.blocks[bi].block,
+            txids.view_of(),
+            job.heights[bi],
+            job.spent[bi].view_of(),
+        ) {
+            .Ok(_) => {},
+            .Err(e) => {
+                err_opt = .Some(e)
+                break
+            },
+        }
+    }
+    if err_opt is .None && job.can_prepare_compact {
+        compact_job = match try si.prepare_compaction_job() {
+            .Ok(j) => j,
+            .Err(_) => .None,
+        }
+    }
+    ShIndexBatchResult {
+        si: move si,
+        err: err_opt,
+        compact_job: move compact_job,
+    }
+}
+
+priv fn drain_unit_tasks(
     move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
 ) needs { std.tasks.Tasks } {
     for t in move tasks {
         let _ = std.tasks.Task.join_ok(move t)
     }
+}
+
+priv fn await_discard_decode(
+    decode_res_ch: std.sync.Channel<Vec<Result<DecodedBatchBlock, BatchDecodeErr>>>,
+    mut inflight_decode: bool,
+    mut pending_decode: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+) needs { std.tasks.Tasks } {
+    if inflight_decode {
+        let _ = try decode_res_ch.recv()
+        inflight_decode = false
+    }
+    while !pending_decode.is_empty() {
+        match try pending_decode.pop_linear() {
+            .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn await_inflight_sh_index(
+    sh_idx_res_ch: std.sync.Channel<ShIndexBatchResult>,
+    mut inflight_sh_index: bool,
+    mut pending_sh_index: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+) -> Option<btc.bloodbank.ShCompactionJob> needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    let out_job: Option<btc.bloodbank.ShCompactionJob> = .None
+    let out_err: Option<std.sys.IoError> = .None
+    if inflight_sh_index {
+        if (try sh_idx_res_ch.recv()) is .Ok(res) {
+            shindex_opt = .Some(move res.si)
+            out_err = res.err
+            out_job = move res.compact_job
+        }
+        inflight_sh_index = false
+    }
+    while !pending_sh_index.is_empty() {
+        match try pending_sh_index.pop_linear() {
+            .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
+            .Err(_) => break,
+        }
+    }
+    if out_err is .Some(e) {
+        fail e
+    }
+    out_job
 }
 
 priv fn await_inflight_scripts(
