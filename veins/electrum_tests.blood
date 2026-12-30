@@ -529,3 +529,111 @@ test "Pruned + indexed Electrum defers missing blocks, fetches over P2P with dec
         assert final_arch.len() == 1u64
     }
 }
+
+test "Electrum 1.4 JSON-RPC batch arrays and off-loop scripthash worker dispatch" {
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+        let magic = params.magic
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, params.genesis.time + 600u32)
+        let spk = blk1.txs[0u64].outputs[0u64].script_pubkey.clone()
+        let sh = btc.bloodbank.electrum_scripthash(spk.view_of())
+        let sh_hex = btc.wire.hash_to_display_hex(sh)
+        let cb1_txid_hex = btc.wire.hash_to_display_hex(blk1.txs[0u64].txid())
+        let cb1_val = blk1.txs[0u64].outputs[0u64].value.to_u64()
+        let hdr1 = blk1.header.clone()
+        let b1_hash = hdr1.block_hash()
+        let b1_raw = blk1.to_bytes()
+        assert hc.add_header(hdr1, params.genesis.time + 600u32)?
+        hc.ensure_index()
+
+        let cs = btc.pulse.ChainState.open("batch_el_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_hash = params.genesis.block_hash()
+        cs.tip_height = 0u32
+        cs.has_genesis = true
+        cs.block_times.push(params.genesis.time)
+        let bflags = block_flags_for_height(btc.bloodline.ChainId.Regtest, 1u32)
+        cs.connect_block(blk1.clone(), 1u32, 150u32, bflags, true)?
+
+        let arch = btc.bloodbank.BlockArchive.open_with_zstd("batch_el_blocks", magic, 0u64, true)?
+        let _ = arch.put_raw_block(b1_hash, b1_raw.view_of())?
+        let si = btc.bloodbank.ShIndex.open("batch_el_shindex")?
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+        empty_spent.push(Vec.new<Vec<u8>>())
+        let _ = si.index_block(blk1, 1u32, empty_spent.view_of())?
+
+        let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
+        let arch_opt: Option<btc.bloodbank.BlockArchive> = .Some(move arch)
+        let si_opt: Option<btc.bloodbank.ShIndex> = .Some(move si)
+
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let srv = ElectrumServer.new()
+        srv.async_disk_io = true
+        srv.add_client_fd(move server_fd)
+        defer srv.close()
+        std.sys.Net.set_nonblocking(client_fd, true)?
+        std.sys.Net.set_nonblocking(srv.clients[0u64].fd, true)?
+
+        // 1. Send a JSON-RPC batch array with 3 mixed requests
+        let batch_req = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.version\",\"params\":[]},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"$sh_hex\"]},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"blockchain.scripthash.get_balance\",\"params\":[\"$sh_hex\"]}]"
+        send_json_line(client_fd, batch_req)?
+        let _ = srv.poll_once(hc, cs, mut mp, arch_opt, si_opt, bflags.script, 100u64)
+        let replies1 = read_json_lines(client_fd)
+        assert replies1.len() == 1u64
+        let arr = std.json.Value.parse(replies1[0u64])?
+        assert arr.is_array()
+        assert arr.len() == 3u64
+        let elem1 = arr.at(1u64)?
+        let h_res = match elem1.get_view("result") {
+            .Some(rv) => match rv.at_view(0u64) {
+                .Some(iv) => match iv.get_view("tx_hash") {
+                    .Some(tv) => tv.as_str() ?? "",
+                    .None => "",
+                },
+                .None => "",
+            },
+            .None => "",
+        }
+        assert h_res == cb1_txid_hex
+        let elem2 = arr.at(2u64)?
+        let conf_bal = match elem2.get_view("result") {
+            .Some(rv) => match rv.get_view("confirmed") {
+                .Some(cv) => cv.as_u64() ?? 0u64,
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        assert conf_bal == cb1_val
+
+        // 2. Send single scripthash queries with async_disk_io=true -> verify off-loop worker dispatch
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"blockchain.scripthash.subscribe\",\"params\":[\"$sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"blockchain.scripthash.listunspent\",\"params\":[\"$sh_hex\"]}")?
+        send_json_line(client_fd, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"blockchain.scripthash.get_balance\",\"params\":[\"$sh_hex\"]}")?
+        let _ = srv.poll_once(hc, cs, mut mp, arch_opt, si_opt, bflags.script, 101u64)
+        let jobs = std.mem.replace(mut srv.pending_disk_jobs, Vec.new<ElectrumDiskJob>())
+        assert jobs.len() == 3u64
+        for j in move jobs {
+            let res = run_electrum_disk_job(j)
+            srv.apply_disk_result(res, cs, mp)
+        }
+        let replies2 = read_json_lines(client_fd)
+        assert replies2.len() == 3u64
+        for rline in replies2 {
+            let rv = std.json.Value.parse(rline)?
+            assert rv.get_view("error") is .None
+        }
+        // Subscription must have been registered by apply_disk_result!
+        assert srv.clients[0u64].scripthash_subs.len() == 1u64
+    }
+}

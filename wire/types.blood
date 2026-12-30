@@ -518,3 +518,123 @@ pub fn Block.weight(b: Block) -> u64 {
     let full = b.to_bytes()
     base.len() * 3u64 + full.len()
 }
+
+priv fn skip_bytes(buf: [u8], mut cur: Cursor, n: u64) fails { WireError } {
+    if cur.remaining(buf) < n { fail WireError.UnexpectedEof }
+    cur.offset = cur.offset + n
+}
+
+/// Advances `cur` past one serialized transaction in `buf` with zero heap allocations,
+/// returning `(tx_start, tx_end, has_witness, io_start, io_end)`.
+priv fn scan_tx_bounds(buf: [u8], mut cur: Cursor) -> (u64, u64, bool, u64, u64) fails { WireError } {
+    let tx_start = cur.offset
+    skip_bytes(buf, mut cur, 4u64)? // version
+    let has_witness = false
+    if cur.remaining(buf) >= 2u64 && buf[cur.offset] == 0x00u8 {
+        let flag = buf[cur.offset + 1u64]
+        if flag != 0x01u8 { fail WireError.InvalidWitnessFlag { flag } }
+        has_witness = true
+        cur.offset = cur.offset + 2u64
+    }
+    let io_start = cur.offset
+    let in_count = read_compact_size(buf, mut cur)?
+    if in_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    for _ in 0u64..in_count {
+        skip_bytes(buf, mut cur, 36u64)? // prevout
+        let slen = read_compact_size(buf, mut cur)?
+        if slen > MAX_BLOCK_SERIALIZED_SIZE { fail WireError.LimitExceeded }
+        skip_bytes(buf, mut cur, slen)? // script_sig
+        skip_bytes(buf, mut cur, 4u64)? // sequence
+    }
+    let out_count = read_compact_size(buf, mut cur)?
+    if out_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    for _ in 0u64..out_count {
+        skip_bytes(buf, mut cur, 8u64)? // value
+        let slen = read_compact_size(buf, mut cur)?
+        if slen > MAX_BLOCK_SERIALIZED_SIZE { fail WireError.LimitExceeded }
+        skip_bytes(buf, mut cur, slen)? // script_pubkey
+    }
+    let io_end = cur.offset
+    if has_witness {
+        for _ in 0u64..in_count {
+            let n_items = read_compact_size(buf, mut cur)?
+            if n_items > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+            for _ in 0u64..n_items {
+                let ilen = read_compact_size(buf, mut cur)?
+                if ilen > MAX_BLOCK_SERIALIZED_SIZE { fail WireError.LimitExceeded }
+                skip_bytes(buf, mut cur, ilen)?
+            }
+        }
+    }
+    skip_bytes(buf, mut cur, 4u64)? // locktime
+    (tx_start, cur.offset, has_witness, io_start, io_end)
+}
+
+/// Computes the `txid` (legacy/non-witness double-SHA256) directly from a serialized tx slice
+/// with zero heap allocations.
+pub fn txid_from_slice(tx_bytes: [u8]) -> [u8; 32] fails { WireError } {
+    let cur = Cursor.new()
+    let (_, tx_end, has_witness, io_start, io_end) = scan_tx_bounds(tx_bytes, mut cur)?
+    if tx_end != tx_bytes.len {
+        fail WireError.TrailingBytes { remaining: tx_bytes.len - tx_end }
+    }
+    if !has_witness {
+        return sha256d(tx_bytes)
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(tx_bytes[0u64..4u64])
+    h.update(tx_bytes[io_start..io_end])
+    h.update(tx_bytes[(tx_end - 4u64)..tx_end])
+    let d1 = h.finish()
+    std.crypto.sha256(d1)
+}
+
+/// Extracts `(tx_pos, start_off, end_off)` byte ranges for each position in `sorted_positions`
+/// from `raw_block` in a single forward pass with zero per-transaction allocations, exiting
+/// immediately once past the last requested position.
+pub fn extract_tx_slices(
+    raw_block: [u8],
+    sorted_positions: [u32],
+) -> Vec<(u32, u64, u64)> fails { WireError } {
+    let out = Vec.with_capacity<(u32, u64, u64)>(sorted_positions.len)
+    if sorted_positions.len == 0u64 { return out }
+    let cur = Cursor.new()
+    skip_bytes(raw_block, mut cur, 80u64)?
+    let tx_count = read_compact_size(raw_block, mut cur)?
+    if tx_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    let next_i = 0u64
+    let ti = 0u64
+    while ti < tx_count && next_i < sorted_positions.len {
+        let (s, e, _, _, _) = scan_tx_bounds(raw_block, mut cur)?
+        while next_i < sorted_positions.len && sorted_positions[next_i].to_u64() == ti {
+            out.push((sorted_positions[next_i], s, e))
+            next_i = next_i + 1u64
+        }
+        ti = ti + 1u64
+    }
+    out
+}
+
+/// Extracts all `txid`s in `raw_block` in a single forward pass with zero `Tx` allocations
+/// (used for `blockchain.transaction.get_merkle`).
+pub fn extract_all_txids(raw_block: [u8]) -> Vec<[u8; 32]> fails { WireError } {
+    let cur = Cursor.new()
+    skip_bytes(raw_block, mut cur, 80u64)?
+    let tx_count = read_compact_size(raw_block, mut cur)?
+    if tx_count > MAX_VECTOR_COUNT { fail WireError.LimitExceeded }
+    let out = Vec.with_capacity<[u8; 32]>(tx_count)
+    for _ in 0u64..tx_count {
+        let (s, e, has_w, io_s, io_e) = scan_tx_bounds(raw_block, mut cur)?
+        if !has_w {
+            out.push(sha256d(raw_block[s..e]))
+        } else {
+            let h = std.crypto.Sha256.new()
+            h.update(raw_block[s..(s + 4u64)])
+            h.update(raw_block[io_s..io_e])
+            h.update(raw_block[(e - 4u64)..e])
+            let d1 = h.finish()
+            out.push(std.crypto.sha256(d1))
+        }
+    }
+    out
+}

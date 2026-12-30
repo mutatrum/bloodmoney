@@ -255,3 +255,107 @@ test "FeeEstimator confirmed horizons, Mempool fee_histogram, estimate_fee_sat_k
         assert mp.estimate_fee_sat_kvb(1u32) == 75_000u64
     }
 }
+
+test "Mempool scripthash_index tracks admit, spend, RBF, eviction, and block confirmation" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, btc.bloodtest.Sigs.Fake } {
+        let cs = btc.pulse.ChainState.open("sh_mp_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_height = 50u32
+        cs.has_genesis = true
+        let flags = btc.bloodtest.ScriptFlags.genesis()
+
+        // Seed two UTXOs with distinct scriptPubKeys: input_spk (OP_TRUE) and output_spk_a/b.
+        let op1 = seed_utxo(mut cs, 0x71u8, 100_000i64)
+        let op2 = seed_utxo(mut cs, 0x72u8, 100_000i64)
+        let in_sh = btc.bloodbank.electrum_scripthash([0x51u8])
+        let out_spk_a = btc.wire.ScriptBuf.from_slice([0x52u8])
+        let out_sh_a = btc.bloodbank.electrum_scripthash([0x52u8])
+        let out_spk_b = btc.wire.ScriptBuf.from_slice([0x53u8])
+        let out_sh_b = btc.bloodbank.electrum_scripthash([0x53u8])
+
+        let mp = Mempool.new(10_000_000u64, 1_000u64)
+
+        // 1. Admit tx1 spending op1 (in_sh) -> out_spk_a (out_sh_a), signaling RBF
+        let ins1 = Vec.new<btc.wire.TxIn>()
+        ins1.push(btc.wire.TxIn {
+            prevout: op1,
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_fffdu32,
+            witness: btc.wire.WitnessStack.new(),
+        })
+        let outs1 = Vec.new<btc.wire.TxOut>()
+        outs1.push(btc.wire.TxOut { value: 99_000i64, script_pubkey: out_spk_a.clone() })
+        let tx1 = btc.wire.Tx { version: 2i32, inputs: ins1, outputs: outs1, lock_time: 0u32 }
+        let id1 = mp.accept_tx(tx1, cs, flags, 1u64)?
+        assert mp.txids_for_scripthash(in_sh).len() == 1u64
+        assert mp.txids_for_scripthash(out_sh_a).len() == 1u64
+        assert mp.txids_for_scripthash(out_sh_b).is_empty()
+
+        // 2. RBF replace tx1 with tx1_rbf spending op1 (in_sh) -> out_spk_b (out_sh_b)
+        let ins1r = Vec.new<btc.wire.TxIn>()
+        ins1r.push(btc.wire.TxIn {
+            prevout: op1,
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_fffdu32,
+            witness: btc.wire.WitnessStack.new(),
+        })
+        let outs1r = Vec.new<btc.wire.TxOut>()
+        outs1r.push(btc.wire.TxOut { value: 95_000i64, script_pubkey: out_spk_b.clone() })
+        let tx1r = btc.wire.Tx { version: 2i32, inputs: ins1r, outputs: outs1r, lock_time: 0u32 }
+        let id1r = mp.accept_tx(tx1r.clone(), cs, flags, 2u64)?
+        assert id1r != id1
+        assert mp.txids_for_scripthash(out_sh_a).is_empty()
+        assert mp.txids_for_scripthash(out_sh_b).len() == 1u64
+        assert mp.txids_for_scripthash(in_sh).len() == 1u64
+
+        // 3. Confirm tx1r in a block -> scripthash_index cleaned up
+        let cb_in = Vec.new<btc.wire.TxIn>()
+        cb_in.push(btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: btc.wire.WitnessStack.new(),
+        })
+        let cb = btc.wire.Tx { version: 2i32, inputs: cb_in, outputs: Vec.new<btc.wire.TxOut>(), lock_time: 0u32 }
+        let hdr = btc.wire.Header {
+            version: 1i32, prev_block: [0u8; 32], merkle_root: [0u8; 32], time: 0u32, bits: 0u32, nonce: 0u32,
+        }
+        let btxs = Vec.new<btc.wire.Tx>()
+        btxs.push(cb)
+        btxs.push(tx1r)
+        mp.on_block_connected_at_height(btc.wire.Block { header: hdr, txs: btxs }, 51u32)
+        assert mp.txids_for_scripthash(out_sh_b).is_empty()
+        assert mp.txids_for_scripthash(in_sh).is_empty()
+
+        // 4. Eviction under tiny max_bytes cleans up scripthash_index
+        let tiny_mp = Mempool.new(700u64, 1_000u64)
+        let ins2 = Vec.new<btc.wire.TxIn>()
+        ins2.push(btc.wire.TxIn {
+            prevout: op2,
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: btc.wire.WitnessStack.new(),
+        })
+        let outs2 = Vec.new<btc.wire.TxOut>()
+        outs2.push(btc.wire.TxOut { value: 99_500i64, script_pubkey: out_spk_a.clone() })
+        let tx2 = btc.wire.Tx { version: 2i32, inputs: ins2, outputs: outs2, lock_time: 0u32 }
+        let _ = tiny_mp.accept_tx(tx2, cs, flags, 3u64)?
+        assert tiny_mp.txids_for_scripthash(out_sh_a).len() == 1u64
+
+        // Higher-fee tx3 triggers eviction of tx2
+        let op3 = seed_utxo(mut cs, 0x73u8, 100_000i64)
+        let ins3 = Vec.new<btc.wire.TxIn>()
+        ins3.push(btc.wire.TxIn {
+            prevout: op3,
+            script_sig: Vec.new<u8>(),
+            sequence: 0xffff_ffffu32,
+            witness: btc.wire.WitnessStack.new(),
+        })
+        let outs3 = Vec.new<btc.wire.TxOut>()
+        outs3.push(btc.wire.TxOut { value: 90_000i64, script_pubkey: out_spk_b.clone() })
+        let tx3 = btc.wire.Tx { version: 2i32, inputs: ins3, outputs: outs3, lock_time: 0u32 }
+        let _ = tiny_mp.accept_tx(tx3, cs, flags, 4u64)?
+        assert tiny_mp.txids_for_scripthash(out_sh_a).is_empty()
+        assert tiny_mp.txids_for_scripthash(out_sh_b).len() == 1u64
+    }
+}

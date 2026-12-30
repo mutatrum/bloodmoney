@@ -1704,9 +1704,9 @@ priv fn ibd_sync_multi_core(
     }
 
     if blocks_connected > 0u64 {
-        chainstate.flush()?
+        let _ = chainstate.flush_defer_compact()?
         if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-            let res = try si.flush()
+            let res = try si.flush_hot_only()
             shindex_opt = .Some(move si)
             if res is .Err(e) { fail e }
         }

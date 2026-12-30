@@ -43,12 +43,14 @@ pub struct MempoolEntry {
     pub descendant_fee: i64,
     pub descendant_vsize: u64,
     pub approx_bytes: u64,
+    pub touched_scripthashes: Vec<uint.U256>,
 }
 
 pub struct Mempool {
     pub entries: Map<uint.U256, MempoolEntry>,
     pub wtxid_index: Map<uint.U256, uint.U256>,
     pub spent_outpoints: Map<btc.bloodbank.OutPointKey, uint.U256>,
+    pub scripthash_index: Map<uint.U256, Vec<uint.U256>>,
     pub total_bytes: u64,
     pub max_bytes: u64,
     pub min_relay_feerate: u64,
@@ -63,11 +65,22 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         entries: Map.new<uint.U256, MempoolEntry>(),
         wtxid_index: Map.new<uint.U256, uint.U256>(),
         spent_outpoints: Map.new<btc.bloodbank.OutPointKey, uint.U256>(),
+        scripthash_index: Map.new<uint.U256, Vec<uint.U256>>(),
         total_bytes: 0u64,
         max_bytes: cap,
         min_relay_feerate: min_r,
         mempool_min_feerate: min_r,
         fee_estimator: FeeEstimator.new(),
+    }
+}
+
+/// O(1) lookup of all unconfirmed mempool transaction keys touching Electrum scripthash `sh`
+/// (via either an output `script_pubkey` or a spent input coin).
+pub fn Mempool.txids_for_scripthash(mp: Mempool, sh: [u8; 32]) -> Vec<uint.U256> {
+    let shk = uint.U256.from_le_bytes(sh)
+    match mp.scripthash_index.get_view(shk) {
+        .Some(v) => v.to_owned(),
+        .None => Vec.new<uint.U256>(),
     }
 }
 
@@ -221,8 +234,25 @@ priv fn recompute_entry_stats(mut mp: Mempool, key: uint.U256) {
             descendant_fee: desc_fee,
             descendant_vsize: desc_vsize,
             approx_bytes: e.approx_bytes,
+            touched_scripthashes: move e.touched_scripthashes,
         }
         let _ = mp.entries.insert(key, move updated)
+    }
+}
+
+priv fn remove_u256_from_vec(mut v: Vec<uint.U256>, target: uint.U256) {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == target {
+            let last = v.len() - 1u64
+            v[i] = v[last]
+            let _ = match try v.pop() {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            return
+        }
+        i = i + 1u64
     }
 }
 
@@ -247,6 +277,14 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
     let affected = Vec.new<uint.U256>()
     let .Some(e) = mp.entries.remove(key) else { return affected }
     let _ = mp.wtxid_index.remove(uint.U256.from_le_bytes(e.wtxid))
+    for shk in e.touched_scripthashes {
+        if mp.scripthash_index.remove(shk) is .Some(tks) {
+            remove_u256_from_vec(mut tks, key)
+            if !tks.is_empty() {
+                let _ = mp.scripthash_index.insert(shk, move tks)
+            }
+        }
+    }
     mp.total_bytes = mp.total_bytes.saturating_sub(e.approx_bytes)
 
     for inp in e.tx.inputs {
@@ -281,6 +319,7 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
                 descendant_fee: pe.descendant_fee,
                 descendant_vsize: pe.descendant_vsize,
                 approx_bytes: pe.approx_bytes,
+                touched_scripthashes: move pe.touched_scripthashes,
             }
             let _ = mp.entries.insert(pk, move updated)
             affected.push(pk)
@@ -310,6 +349,7 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
                 descendant_fee: ce.descendant_fee,
                 descendant_vsize: ce.descendant_vsize,
                 approx_bytes: ce.approx_bytes,
+                touched_scripthashes: move ce.touched_scripthashes,
             }
             let _ = mp.entries.insert(ck, move updated)
             affected.push(ck)
@@ -586,7 +626,31 @@ pub fn Mempool.accept_tx(
         remove_with_descendants(mut mp, ck)
     }
 
-    // Insert the new mempool entry, register spent outpoints, and link parent -> child edges.
+    // Collect deduplicated Electrum scripthashes touched by outputs and already-resolved spent inputs.
+    let touched_sh = Vec.new<uint.U256>()
+    let touched_sh_seen = Map.new<uint.U256, bool>()
+    for outp in tx.outputs {
+        let spk = outp.script_pubkey.view_of()
+        if spk.len > 0u64 && spk[0u64] != 0x6au8 && spk.len <= 10_000u64 {
+            let shk = uint.U256.from_le_bytes(btc.bloodbank.electrum_scripthash(spk))
+            if touched_sh_seen.get_view(shk) is .None {
+                let _ = touched_sh_seen.insert(shk, true)
+                touched_sh.push(shk)
+            }
+        }
+    }
+    for sc in spent_coins {
+        let spk = sc.script_pubkey.view_of()
+        if spk.len > 0u64 && spk[0u64] != 0x6au8 && spk.len <= 10_000u64 {
+            let shk = uint.U256.from_le_bytes(btc.bloodbank.electrum_scripthash(spk))
+            if touched_sh_seen.get_view(shk) is .None {
+                let _ = touched_sh_seen.insert(shk, true)
+                touched_sh.push(shk)
+            }
+        }
+    }
+
+    // Insert the new mempool entry, register spent outpoints + scripthashes, and link parent -> child edges.
     let approx_b = approx_entry_bytes(tx, weight)
     let entry = MempoolEntry {
         tx: tx.clone(),
@@ -606,10 +670,24 @@ pub fn Mempool.accept_tx(
         descendant_fee: fee,
         descendant_vsize: vsize,
         approx_bytes: approx_b,
+        touched_scripthashes: touched_sh.clone(),
     }
     let entry_wtxid = entry.wtxid
     let _ = mp.entries.insert(key, move entry)
     let _ = mp.wtxid_index.insert(uint.U256.from_le_bytes(entry_wtxid), key)
+    for shk in touched_sh {
+        match mp.scripthash_index.remove(shk) {
+            .Some(v) => {
+                v.push(key)
+                let _ = mp.scripthash_index.insert(shk, move v)
+            },
+            .None => {
+                let v = Vec.with_capacity<uint.U256>(1u64)
+                v.push(key)
+                let _ = mp.scripthash_index.insert(shk, move v)
+            },
+        }
+    }
     mp.total_bytes = mp.total_bytes + approx_b
     for inp in tx.inputs {
         let _ = mp.spent_outpoints.insert(btc.bloodbank.OutPointKey.from_outpoint(inp.prevout), key)
@@ -637,6 +715,7 @@ pub fn Mempool.accept_tx(
                 descendant_fee: pe.descendant_fee,
                 descendant_vsize: pe.descendant_vsize,
                 approx_bytes: pe.approx_bytes,
+                touched_scripthashes: move pe.touched_scripthashes,
             }
             let _ = mp.entries.insert(pk, move updated)
         }

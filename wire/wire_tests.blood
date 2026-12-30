@@ -225,3 +225,98 @@ test "prop: decode_tx and decode_block never trap on arbitrary bytes" (seed: u64
         .Err(_) => true,
     }
 }
+
+test "extract_tx_slices and txid_from_slice match Block.decode_exact on legacy + SegWit block" {
+    let txs = Vec.new<Tx>()
+    // tx 0: legacy coinbase
+    let cb_ins = Vec.new<TxIn>()
+    cb_ins.push(TxIn {
+        prevout: OutPoint { txid: [0u8; 32], vout: 0xffff_ffffu32 },
+        script_sig: [0x03u8, 0x01u8, 0x00u8, 0x00u8].to_vec(),
+        sequence: 0xffff_ffffu32,
+        witness: WitnessStack.new(),
+    })
+    let cb_outs = Vec.new<TxOut>()
+    cb_outs.push(TxOut { value: 5_000_000_000i64, script_pubkey: ScriptBuf.from_slice([0x51u8]) })
+    txs.push(Tx { version: 1i32, inputs: move cb_ins, outputs: move cb_outs, lock_time: 0u32 })
+
+    // tx 1: SegWit tx with 2 witness items
+    let w1 = WitnessStack.new()
+    w1.push_slice([0x30u8, 0x44u8, 0x02u8, 0x20u8])
+    w1.push_slice([0x02u8, 0x79u8, 0xbeu8, 0x66u8])
+    let sw_ins = Vec.new<TxIn>()
+    sw_ins.push(TxIn {
+        prevout: OutPoint { txid: [0x11u8; 32], vout: 0u32 },
+        script_sig: Vec.new<u8>(),
+        sequence: 0xffff_fffdu32,
+        witness: move w1,
+    })
+    let sw_outs = Vec.new<TxOut>()
+    sw_outs.push(TxOut { value: 123_456i64, script_pubkey: ScriptBuf.from_slice([0x00u8, 0x14u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8]) })
+    txs.push(Tx { version: 2i32, inputs: move sw_ins, outputs: move sw_outs, lock_time: 100u32 })
+
+    // tx 2: legacy tx
+    let l_ins = Vec.new<TxIn>()
+    l_ins.push(TxIn {
+        prevout: OutPoint { txid: [0x22u8; 32], vout: 1u32 },
+        script_sig: [0x01u8, 0x02u8].to_vec(),
+        sequence: 0xffff_ffffu32,
+        witness: WitnessStack.new(),
+    })
+    let l_outs = Vec.new<TxOut>()
+    l_outs.push(TxOut { value: 99_000i64, script_pubkey: ScriptBuf.from_slice([0x51u8, 0x20u8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8, 0xaau8]) })
+    txs.push(Tx { version: 2i32, inputs: move l_ins, outputs: move l_outs, lock_time: 0u32 })
+
+    // tx 3: SegWit tx (last)
+    let w3 = WitnessStack.new()
+    w3.push_slice([0x99u8; 64])
+    let sw3_ins = Vec.new<TxIn>()
+    sw3_ins.push(TxIn {
+        prevout: OutPoint { txid: [0x33u8; 32], vout: 2u32 },
+        script_sig: Vec.new<u8>(),
+        sequence: 0u32,
+        witness: move w3,
+    })
+    let sw3_outs = Vec.new<TxOut>()
+    sw3_outs.push(TxOut { value: 50_000i64, script_pubkey: ScriptBuf.from_slice([0x51u8]) })
+    txs.push(Tx { version: 2i32, inputs: move sw3_ins, outputs: move sw3_outs, lock_time: 500u32 })
+
+    let blk = Block {
+        header: Header {
+            version: 0x2000_0000i32,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            time: 1_700_000_000u32,
+            bits: 0x207f_ffffu32,
+            nonce: 42u32,
+        },
+        txs: move txs,
+    }
+    let raw = blk.to_bytes()
+    let raw_v = raw.view_of()
+    let decoded = Block.decode_exact(raw_v)?
+
+    // Single first, middle (SegWit), last, and multi-position extraction
+    let s0 = extract_tx_slices(raw_v, [0u32])?
+    assert s0.len() == 1u64
+    let (p0, a0, b0) = s0[0u64]
+    assert p0 == 0u32
+    assert txid_from_slice(raw_v[a0..b0])? == decoded.txs[0u64].txid()
+    assert Tx.decode_exact(raw_v[a0..b0])? == decoded.txs[0u64]
+
+    let s13 = extract_tx_slices(raw_v, [1u32, 3u32])?
+    assert s13.len() == 2u64
+    let (p1, a1, b1) = s13[0u64]
+    let (p3, a3, b3) = s13[1u64]
+    assert p1 == 1u32 && p3 == 3u32
+    assert txid_from_slice(raw_v[a1..b1])? == decoded.txs[1u64].txid()
+    assert txid_from_slice(raw_v[a3..b3])? == decoded.txs[3u64].txid()
+    assert Tx.decode_exact(raw_v[a1..b1])? == decoded.txs[1u64]
+    assert Tx.decode_exact(raw_v[a3..b3])? == decoded.txs[3u64]
+
+    let all_ids = extract_all_txids(raw_v)?
+    assert all_ids.len() == 4u64
+    for i in 0u64..4u64 {
+        assert all_ids[i] == decoded.txs[i].txid()
+    }
+}

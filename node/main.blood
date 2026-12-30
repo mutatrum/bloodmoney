@@ -715,13 +715,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         header_chain.save_to_file(headers_path)?
                         let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
                         std.sys.Stdio.write_out("IBD complete: headers=$total_headers blocks=$total_blocks txs=$total_txs tip=${cs.tip_height} ($tip_hex)\n")?
+                        let stratum_tcp_env = std.sys.Env.var("BLOODMONEY_STRATUM_TCP") ?? ""
+                        let stratum_unix_env = std.sys.Env.var("BLOODMONEY_STRATUM_UNIX") ?? ""
+                        let stratum_payout_hex = std.sys.Env.var("BLOODMONEY_STRATUM_PAYOUT") ?? ""
+                        let stratum_graffiti_env = std.sys.Env.var("BLOODMONEY_STRATUM_GRAFFITI") ?? ""
+                        let stratum_graffiti_budget_env = std.sys.Env.var("BLOODMONEY_STRATUM_GRAFFITI_BUDGET") ?? ""
+                        let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
+                        let entering_live = follow_tip || enable_stratum || enable_electrum
                         let at_tip = cs.tip_height >= header_chain.tip_height() && header_chain.tip_height() > 0u32
                         let has_old_seg = for i in 0u64..cs.utxo.segments.len() {
                             if cs.utxo.segments[i].version < 4u8 { break true }
                         } else {
                             false
                         }
-                        if at_tip && total_blocks > 0u64 && (btc.veins.ShutdownSignal.requested() is .None)
+                        if !entering_live && at_tip && total_blocks > 0u64 && (btc.veins.ShutdownSignal.requested() is .None)
                             && (cs.utxo.segments.len() > 1u64 || has_old_seg)
                         {
                             let ct0 = std.sys.Clock.now()
@@ -732,13 +739,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             let final_live = if cs.utxo.segments.is_empty() { 0u64 } else { cs.utxo.segments[0u64].count - cs.utxo.segments[0u64].spent_count }
                             std.sys.Stdio.write_out("Tip compaction complete: ${cs.utxo.segments.len()} cold seg, $final_live live UTXOs in ${cms}ms.\n")?
                         }
-                        let stratum_tcp_env = std.sys.Env.var("BLOODMONEY_STRATUM_TCP") ?? ""
-                        let stratum_unix_env = std.sys.Env.var("BLOODMONEY_STRATUM_UNIX") ?? ""
-                        let stratum_payout_hex = std.sys.Env.var("BLOODMONEY_STRATUM_PAYOUT") ?? ""
-                        let stratum_graffiti_env = std.sys.Env.var("BLOODMONEY_STRATUM_GRAFFITI") ?? ""
-                        let stratum_graffiti_budget_env = std.sys.Env.var("BLOODMONEY_STRATUM_GRAFFITI_BUDGET") ?? ""
-                        let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
-                        if (follow_tip || enable_stratum || enable_electrum) && (btc.veins.ShutdownSignal.requested() is .None) {
+                        if entering_live && (btc.veins.ShutdownSignal.requested() is .None) {
                             let mempool_path = "$datadir/mempool.dat"
                             let default_mp_mb = if eff_mem_mb < 300u64 { eff_mem_mb } else { 300u64 }
                             let mp_mb = match std.sys.Env.var("BLOODMONEY_MEMPOOL_MB") {

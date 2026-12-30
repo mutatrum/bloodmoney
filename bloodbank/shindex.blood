@@ -1287,7 +1287,11 @@ pub fn ShIndex.catch_up_from_archive(
         h = h + 1u64
     }
     if indexed > 0u64 {
-        idx.flush()?
+        if idx.defer_compact {
+            idx.flush_hot_only()?
+        } else {
+            idx.flush()?
+        }
     }
     indexed
 }

@@ -686,6 +686,9 @@ pub fn follow_tip_on_fds_full(
     defer std.sync.Channel.release<btc.bloodbank.ShCompactionJob>(move sh_compact_work_ch)
     let sh_compact_cancel = std.sync.Atomic.new<u64>(0u64)
     let sh_compact_done = std.sync.Atomic.new<u64>(0u64)
+    let utxo_compact_work_ch = std.sync.Channel.new<btc.bloodbank.CompactionJob>(2u64)
+    defer std.sync.Channel.release<btc.bloodbank.CompactionJob>(move utxo_compact_work_ch)
+    let utxo_compact_done = std.sync.Atomic.new<u64>(0u64)
     if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
         si.defer_compact = true
         shindex_opt = .Some(move si)
@@ -694,12 +697,31 @@ pub fn follow_tip_on_fds_full(
     scope {
     let prop_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
     let pending_sh_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>>, std.tasks.NoError>>()
+    let pending_utxo_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>>, std.tasks.NoError>>()
     defer {
         sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
         pending_sh_compact.drain_with { move t => let _ = t.join() }
+        pending_utxo_compact.drain_with { move t => let _ = t.join() }
         prop_tasks.drain_with { move t => let _ = t.join() }
     }
     loop {
+        if !pending_utxo_compact.is_empty() && utxo_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+            while !pending_utxo_compact.is_empty() {
+                match try pending_utxo_compact.pop_linear() {
+                    .Ok(t) => {
+                        if std.tasks.Task.join_ok(move t) is .Some(res) {
+                            match move res {
+                                .Ok(cr) => chainstate.apply_compaction(cr)?,
+                                .Err(btc.bloodbank.CompactionError.IoFailed) => fail btc.bloodbank.StoreError.CompactionIo,
+                                .Err(btc.bloodbank.CompactionError.Store(e)) => fail e,
+                            }
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            utxo_compact_done.store(0u64, std.sync.Ordering.Release)
+        }
         if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
             while !pending_sh_compact.is_empty() {
                 match try pending_sh_compact.pop_linear() {
@@ -756,8 +778,18 @@ pub fn follow_tip_on_fds_full(
                     .Err(_) => break,
                 }
             }
+            while !pending_utxo_compact.is_empty() {
+                match try pending_utxo_compact.pop_linear() {
+                    .Ok(t) => {
+                        if std.tasks.Task.join_ok(move t) is .Some(.Ok(cr)) {
+                            let _ = try { chainstate.apply_compaction(cr)?; true } catch { _ => false }
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
             let _ = try {
-                chainstate.flush()?
+                let _ = chainstate.flush_defer_compact()?
                 true
             } catch {
                 _ => false,
@@ -900,7 +932,23 @@ pub fn follow_tip_on_fds_full(
                         }
                     }
                     if connected_in_pass > 0u64 {
-                        chainstate.flush()?
+                        if pending_utxo_compact.is_empty() {
+                            if chainstate.flush_defer_compact()? is .Some(ujob) {
+                                utxo_compact_done.store(0u64, std.sync.Ordering.Release)
+                                let _ = utxo_compact_work_ch.send(move ujob)
+                                let utask = fork {
+                                    let r: Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>> = match try utxo_compact_work_ch.recv() {
+                                        .Ok(cj) => .Some(btc.bloodbank.run_compaction_job_bg(cj)),
+                                        .Err(_) => .None,
+                                    }
+                                    utxo_compact_done.store(1u64, std.sync.Ordering.Release)
+                                    r
+                                }
+                                pending_utxo_compact.push_linear(move utask)
+                            }
+                        } else {
+                            let _ = chainstate.flush_defer_compact()?
+                        }
                         notify_electrum_if_some(
                             mut electrum_opt,
                             header_chain,
@@ -1224,7 +1272,7 @@ pub fn follow_tip_on_fds_full(
             esrv.p2p_fetch_enabled = true
             loop {
                 match el_res_ch.try_recv() {
-                    .Ok(eres) => esrv.apply_disk_result(eres),
+                    .Ok(eres) => esrv.apply_disk_result(eres, chainstate, mempool),
                     .Err(_) => break,
                 }
             }
