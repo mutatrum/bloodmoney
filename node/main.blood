@@ -324,6 +324,120 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             let reorder_budget_bytes = reorder_mb * 1_048_576u64
 
+            if std.sys.Env.var("BLOODMONEY_LOAD_UTXO") is .Some(load_path) {
+                if load_path.len > 0u64 {
+                    let manifest_probe = std.bytes.Bytes.new()
+                    let already_init = try {
+                        std.sys.Fs.read_into("$utxo_dir/MANIFEST", mut manifest_probe)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if already_init {
+                        std.sys.Stdio.write_out("UTXO store already initialized in $utxo_dir; skipping BLOODMONEY_LOAD_UTXO.\n")?
+                    } else {
+                        let allow_unsafe = match std.sys.Env.var("BLOODMONEY_LOAD_UTXO_UNSAFE") {
+                            .Some(v) => v == "1" || v == "true",
+                            .None => false,
+                        }
+                        let hdr_now = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
+                        std.sys.Stdio.write_out("AssumeUTXO: syncing headers before loading snapshot '$load_path'...\n")?
+                        let hdr_synced = false
+                        for try_addr in addrs {
+                            let ok = try {
+                                let _ = btc.veins.sync_headers_from_addr(try_addr, mut header_chain, 2000u64, hdr_now)?
+                                true
+                            } catch {
+                                _ => false,
+                            }
+                            if ok && header_chain.tip_height() > 0u32 {
+                                hdr_synced = true
+                                break
+                            }
+                        }
+                        if !hdr_synced {
+                            std.sys.Stdio.write_out("AssumeUTXO error: failed to sync headers from any peer.\n")?
+                            return 1u8
+                        }
+                        header_chain.save_to_file(headers_path)?
+                        let active_path = header_chain.active_path_hashes()
+                        let lt0 = std.sys.Clock.now()
+                        let load_res: Option<btc.bloodbank.SnapshotImportStats> = provide { btc.bloodtest.SecpNative } {
+                            let ctx = match try btc.bloodtest.SecpContext.open() {
+                                .Ok(c) => c,
+                                .Err(_) => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: failed to create secp256k1 context.\n")?
+                                    return 1u8
+                                },
+                            }
+                            defer ctx.close()
+                            try {
+                                .Some(btc.bloodbank.import_txoutset_v2(
+                                    utxo_dir,
+                                    params.magic,
+                                    load_path,
+                                    ctx.handle(),
+                                    { meta: btc.bloodbank.SnapshotMetadata =>
+                                        let found_h: Option<u32> = .None
+                                        let hi = active_path.len()
+                                        while hi > 0u64 {
+                                            hi = hi - 1u64
+                                            if active_path[hi] == meta.base_blockhash {
+                                                found_h = .Some(hi.to_u32())
+                                                break
+                                            }
+                                        }
+                                        let .Some(bh) = found_h else { return .None }
+                                        if allow_unsafe {
+                                            .Some((bh, .None))
+                                        } else {
+                                            match btc.bloodline.assumeutxo_for_hash(chain_id, meta.base_blockhash) {
+                                                .Some(au) => if au.height == bh {
+                                                    .Some((au.height, .Some(au.hash_serialized_3)))
+                                                } else {
+                                                    .None
+                                                },
+                                                .None => .None,
+                                            }
+                                        }
+                                    },
+                                )?)
+                            } catch {
+                                btc.bloodbank.SnapshotError.BadMagic => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: invalid snapshot magic bytes.\n")?
+                                    .None
+                                },
+                                btc.bloodbank.SnapshotError.UnsupportedVersion => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: unsupported snapshot version (expected v2).\n")?
+                                    .None
+                                },
+                                btc.bloodbank.SnapshotError.WrongNetwork => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: snapshot network magic does not match $chain_name.\n")?
+                                    .None
+                                },
+                                btc.bloodbank.SnapshotError.RejectedMetadata => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: snapshot base_blockhash is not a trusted AssumeUTXO height on the best-work header chain (set BLOODMONEY_LOAD_UTXO_UNSAFE=1 for custom/regtest snapshots).\n")?
+                                    .None
+                                },
+                                btc.bloodbank.SnapshotError.HashMismatch => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: hash_serialized_3 mismatch! Snapshot rejected.\n")?
+                                    .None
+                                },
+                                _ => {
+                                    std.sys.Stdio.write_out("AssumeUTXO error: snapshot import failed (corrupt or truncated).\n")?
+                                    .None
+                                },
+                            }
+                        }
+                        let .Some(lst) = load_res else { return 1u8 }
+                        let lms = (std.sys.Clock.now() - lt0) / 1_000_000u64
+                        let lbase_hex = btc.wire.hash_to_display_hex(lst.base_hash)
+                        let lhs3_hex = btc.wire.hash_to_display_hex(lst.hash_serialized_3)
+                        std.sys.Stdio.write_out("AssumeUTXO loaded: coins=${lst.coins_loaded} txs=${lst.txs_loaded} base_height=${lst.base_height} base_hash=$lbase_hex hash_serialized_3=$lhs3_hex elapsed=${lms}ms\n")?
+                    }
+                }
+            }
+
             let open_t0 = std.sys.Clock.now()
             let cs = try {
                 btc.pulse.ChainState.open(utxo_dir, hot_limit, btc.pulse.DEFAULT_MAX_UNDO_DEPTH)?

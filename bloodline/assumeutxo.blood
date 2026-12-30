@@ -1,0 +1,123 @@
+/// Official Bitcoin Core AssumeUTXO snapshot commitments (`height`, `block_hash`,
+/// `hash_serialized_3`, and `chain_tx_count`) per network.
+namespace btc.bloodline;
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AssumeUtxoEntry {
+    pub height: u32,
+    pub block_hash: [u8; 32],
+    pub hash_serialized_3: [u8; 32],
+    pub chain_tx_count: u64,
+}
+
+priv fn make_au(height: u32, block_hex: str, hash_hex: str, chain_tx_count: u64) -> AssumeUtxoEntry {
+    let block_hash = match try btc.wire.hash_from_display_hex(block_hex) {
+        .Ok(h) => h,
+        .Err(_) => [0u8; 32],
+    }
+    let hash_serialized_3 = match try btc.wire.hash_from_display_hex(hash_hex) {
+        .Ok(h) => h,
+        .Err(_) => [0u8; 32],
+    }
+    AssumeUtxoEntry { height, block_hash, hash_serialized_3, chain_tx_count }
+}
+
+/// Returns all trusted AssumeUTXO entries for `chain_id`.
+pub fn assumeutxo_entries(chain_id: ChainId) -> Vec<AssumeUtxoEntry> {
+    let out = Vec.new<AssumeUtxoEntry>()
+    match chain_id {
+        ChainId.Mainnet => {
+            out.push(make_au(
+                840_000u32,
+                "0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
+                "a2a5521b1b5ab65f67818e5e8eccabb7171a517f9e2382208f77687310768f96",
+                991_032_194u64,
+            ))
+            out.push(make_au(
+                880_000u32,
+                "000000000000000000010b17283c3c400507969a9c2afd1dcf2082ec5cca2880",
+                "dbd190983eaf433ef7c15f78a278ae42c00ef52e0fd2a54953782175fbadcea9",
+                1_145_604_538u64,
+            ))
+            out.push(make_au(
+                910_000u32,
+                "0000000000000000000108970acb9522ffd516eae17acddcb1bd16469194a821",
+                "4daf8a17b4902498c5787966a2b51c613acdab5df5db73f196fa59a4da2f1568",
+                1_226_586_151u64,
+            ))
+        },
+        ChainId.Testnet3 => {
+            out.push(make_au(
+                2_500_000u32,
+                "0000000000000093bcb68c03a9a168ae252572d348a2eaeba2cdf9231d73206f",
+                "f841584909f68e47897952345234e37fcd9128cd818f41ee6c3ca68db8071be7",
+                66_484_552u64,
+            ))
+            out.push(make_au(
+                4_840_000u32,
+                "00000000000000f4971a7fb37fbdff89315b69a2e1920c467654a382f0d64786",
+                "ce6bb677bb2ee9789c4a1c9d73e6683c53fc20e8fdbedbdaaf468982a0c8db2a",
+                536_078_574u64,
+            ))
+            out.push(make_au(
+                5_125_000u32,
+                "00000000000009ad1946e21cb4f1a6323ee99c89017b59d5166472672b868133",
+                "d05430f34c9b7dd7eb98c0718cdf03782bcce8273847557d68ac2efc1365d4b8",
+                536_708_663u64,
+            ))
+        },
+        ChainId.Testnet4 => {
+            out.push(make_au(
+                90_000u32,
+                "0000000002ebe8bcda020e0dd6ccfbdfac531d2f6a81457191b99fc2df2dbe3b",
+                "784fb5e98241de66fdd429f4392155c9e7db5c017148e66e8fdbc95746f8b9b5",
+                11_347_043u64,
+            ))
+            out.push(make_au(
+                120_000u32,
+                "000000000bd2317e51b3c5794981c35ba894ce27d3e772d5c39ecd9cbce01dc8",
+                "10b05d05ad468d0971162e1b222a4aa66caca89da2bb2a93f8f37fb29c4794b0",
+                14_141_057u64,
+            ))
+            out.push(make_au(
+                150_000u32,
+                "0000000000d9877342754dea8ec1eb24631517d38e3443c370465ee53a8b7434",
+                "ca068cae50679d7c947454bbe4f0e6aeec1fbe2c6c2735a08bb988623649f950",
+                14_810_011u64,
+            ))
+        },
+        ChainId.Signet => {
+            out.push(make_au(
+                160_000u32,
+                "0000003ca3c99aff040f2563c2ad8f8ec88bd0fd6b8f0895cfaf1ef90353a62c",
+                "fe0a44309b74d6b5883d246cb419c6221bcccf0b308c9b59b7d70783dbdf928a",
+                2_289_496u64,
+            ))
+            out.push(make_au(
+                290_000u32,
+                "0000000577f2741bb30cd9d39d6d71b023afbeb9764f6260786a97969d5c9ac0",
+                "97267e000b4b876800167e71b9123f1529d13b14308abec2888bbd2160d14545",
+                28_547_497u64,
+            ))
+            out.push(make_au(
+                320_000u32,
+                "0000000740ae66b284da84387dcfa14d7b1385b0bad482005ba4e770ea6c4b95",
+                "1aaf72ecb376cc16957fbb8d5d406bfd6e3165510e2fc83879b6d14cd20b4462",
+                32_079_110u64,
+            ))
+        },
+        ChainId.Testnet5 => {},
+        ChainId.Regtest => {},
+    }
+    out
+}
+
+/// Looks up a trusted AssumeUTXO entry matching `block_hash` (internal byte order).
+pub fn assumeutxo_for_hash(chain_id: ChainId, block_hash: [u8; 32]) -> Option<AssumeUtxoEntry> {
+    for entry in assumeutxo_entries(chain_id) {
+        if entry.block_hash == block_hash {
+            return .Some(entry)
+        }
+    }
+    .None
+}

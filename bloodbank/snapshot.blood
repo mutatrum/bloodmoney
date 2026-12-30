@@ -283,3 +283,496 @@ pub fn export_txoutset_v2(
         muhash: mh.finalize(),
     }
 }
+
+// --- Streaming Bitcoin Core v2 `utxo.dat` Importer ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SnapshotError {
+    BadMagic,
+    UnsupportedVersion,
+    WrongNetwork,
+    UnexpectedEof,
+    CorruptData,
+    InvalidPubkey,
+    CountMismatch,
+    RejectedMetadata,
+    HashMismatch,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotMetadata {
+    pub version: u16,
+    pub network_magic: [u8; 4],
+    pub base_blockhash: [u8; 32],
+    pub coins_count: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotImportStats {
+    pub coins_loaded: u64,
+    pub txs_loaded: u64,
+    pub base_height: u32,
+    pub base_hash: [u8; 32],
+    pub hash_serialized_3: [u8; 32],
+}
+
+priv linear struct SnapshotReader {
+    fd: std.os.Fd,
+    buf: std.bytes.Bytes,
+    off: u64,
+    eof: bool,
+}
+
+priv fn SnapshotReader.close(move r: SnapshotReader) needs { std.sys.Fs } {
+    let SnapshotReader { fd, buf, off, eof } = r
+    let _ = buf
+    let _ = off
+    let _ = eof
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn SnapshotReader.ensure(
+    mut r: SnapshotReader,
+    need: u64,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.buf.len() - r.off >= need { return true }
+    if r.off > 0u64 {
+        let rem = r.buf.len() - r.off
+        if rem == 0u64 {
+            r.buf.clear()
+        } else {
+            let tail = r.buf.view_of()[r.off..r.buf.len()].to_vec()
+            r.buf.clear()
+            r.buf.push_bytes(tail.view_of())
+        }
+        r.off = 0u64
+    }
+    while r.buf.len() < need && !r.eof {
+        let chunk = std.bytes.Bytes.with_capacity(SNAPSHOT_BUF_BYTES)
+        let got = std.sys.Fs.read_some_max(r.fd, mut chunk, SNAPSHOT_BUF_BYTES)?
+        if got == 0u64 {
+            r.eof = true
+            break
+        }
+        r.buf.push_bytes(chunk.view_of())
+    }
+    r.buf.len() >= need
+}
+
+priv fn SnapshotReader.read_u8(
+    mut r: SnapshotReader,
+) -> u8 needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    if !r.ensure(1u64)? { fail SnapshotError.UnexpectedEof }
+    let b = r.buf.view_of()[r.off]
+    r.off = r.off + 1u64
+    b
+}
+
+priv fn SnapshotReader.read_u16_le(
+    mut r: SnapshotReader,
+) -> u16 needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    if !r.ensure(2u64)? { fail SnapshotError.UnexpectedEof }
+    let v = r.buf.view_of()
+    let res = v[r.off].to_u16() | (v[r.off + 1u64].to_u16() << 8u16)
+    r.off = r.off + 2u64
+    res
+}
+
+priv fn SnapshotReader.read_u32_le(
+    mut r: SnapshotReader,
+) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    if !r.ensure(4u64)? { fail SnapshotError.UnexpectedEof }
+    let res = read_u32_at(r.buf.view_of(), r.off)
+    r.off = r.off + 4u64
+    res
+}
+
+priv fn SnapshotReader.read_u64_le(
+    mut r: SnapshotReader,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    if !r.ensure(8u64)? { fail SnapshotError.UnexpectedEof }
+    let res = read_u64_at(r.buf.view_of(), r.off)
+    r.off = r.off + 8u64
+    res
+}
+
+priv fn SnapshotReader.read_exact_32(
+    mut r: SnapshotReader,
+) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    if !r.ensure(32u64)? { fail SnapshotError.UnexpectedEof }
+    let v = r.buf.view_of()
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = v[r.off + i] }
+    r.off = r.off + 32u64
+    out
+}
+
+priv fn SnapshotReader.read_exact_vec(
+    mut r: SnapshotReader,
+    n: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    if n == 0u64 { return Vec.new<u8>() }
+    if !r.ensure(n)? { fail SnapshotError.UnexpectedEof }
+    let out = r.buf.view_of()[r.off..(r.off + n)].to_vec()
+    r.off = r.off + n
+    out
+}
+
+priv fn SnapshotReader.read_compact_size(
+    mut r: SnapshotReader,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    let tag = r.read_u8()?
+    if tag < 253u8 {
+        tag.to_u64()
+    } else if tag == 253u8 {
+        r.read_u16_le()?.to_u64()
+    } else if tag == 254u8 {
+        r.read_u32_le()?.to_u64()
+    } else {
+        r.read_u64_le()?
+    }
+}
+
+/// Bitcoin Core `ReadVarInt` (`src/serialize.h`, inverse of `write_core_varint`).
+priv fn SnapshotReader.read_core_varint(
+    mut r: SnapshotReader,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    let n = 0u64
+    loop {
+        let ch = r.read_u8()?
+        if n > (0xffff_ffff_ffff_ffffu64 >> 7u64) {
+            fail SnapshotError.CorruptData
+        }
+        n = (n << 7u64) | (ch & 0x7fu8).to_u64()
+        if (ch & 0x80u8) != 0u8 {
+            if n == 0xffff_ffff_ffff_ffffu64 {
+                fail SnapshotError.CorruptData
+            }
+            n = n + 1u64
+        } else {
+            return n
+        }
+    }
+}
+
+/// Reads a Bitcoin Core `ScriptCompression` record, decompressing P2PK types 4 & 5 via `libsecp256k1`.
+priv fn SnapshotReader.read_core_compressed_script(
+    mut r: SnapshotReader,
+    secp_ctx_raw: u64,
+) -> Vec<u8> needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, SnapshotError } {
+    let nsize = r.read_core_varint()?
+    if nsize == 0u64 {
+        let h = r.read_exact_vec(20u64)?
+        let out = Vec.with_capacity<u8>(25u64)
+        out.push(0x76u8)
+        out.push(0xa9u8)
+        out.push(0x14u8)
+        for b in h { out.push(b) }
+        out.push(0x88u8)
+        out.push(0xacu8)
+        return out
+    } else if nsize == 1u64 {
+        let h = r.read_exact_vec(20u64)?
+        let out = Vec.with_capacity<u8>(23u64)
+        out.push(0xa9u8)
+        out.push(0x14u8)
+        for b in h { out.push(b) }
+        out.push(0x87u8)
+        return out
+    } else if nsize == 2u64 || nsize == 3u64 {
+        let x = r.read_exact_vec(32u64)?
+        let out = Vec.with_capacity<u8>(35u64)
+        out.push(33u8)
+        out.push(nsize.to_u8())
+        for b in x { out.push(b) }
+        out.push(0xacu8)
+        return out
+    } else if nsize == 4u64 || nsize == 5u64 {
+        let x = r.read_exact_vec(32u64)?
+        let comp33: [u8; 33] = [0u8; 33]
+        comp33[0u64] = (nsize - 2u64).to_u8() // 4 -> 0x02 (even), 5 -> 0x03 (odd)
+        for i in 0u64..32u64 { comp33[1u64 + i] = x[i] }
+        let .Some(uncomp) = btc.bloodtest.secp_decompress_pubkey_uncompressed(secp_ctx_raw, comp33) else {
+            fail SnapshotError.InvalidPubkey
+        }
+        let out = Vec.with_capacity<u8>(67u64)
+        out.push(65u8)
+        for i in 0u64..65u64 { out.push(uncomp[i]) }
+        out.push(0xacu8)
+        return out
+    } else {
+        let raw_len = nsize - 6u64
+        if raw_len > 10_000u64 {
+            fail SnapshotError.CorruptData
+        }
+        r.read_exact_vec(raw_len)?
+    }
+}
+
+priv fn write_single_seg_manifest(
+    dir: str,
+    tip_hash: [u8; 32],
+    tip_height: u32,
+    seg_id: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(68u64)
+    let mag: [u8] = MANIFEST_MAGIC
+    out.push_bytes(mag)
+    btc.wire.write_hash32(mut out, tip_hash)
+    out.push_u32_le(tip_height)
+    out.push_u64_le(seg_id + 1u64)
+    out.push_u64_le(1u64)
+    out.push_u64_le(seg_id)
+    std.sys.Fs.write_atomic(manifest_path(dir), out.view_of())?
+}
+
+/// Streams a Bitcoin Core `dumptxoutset` v2 (`utxo.dat`) snapshot from `in_path` (or stdin when
+/// `in_path == "-"`) directly into a single compacted `WSEG0004` segment in `utxo_dir` with
+/// bounded RAM (~64 MiB even for 185M mainnet UTXOs).
+///
+/// `resolve_meta` receives the parsed 51-byte `SnapshotMetadata` before any disk writes and
+/// returns `.Some((base_height, expected_hash_serialized_3_opt))` to proceed or `.None` to abort.
+/// On `HashMismatch` or any error, temporary files are removed and `MANIFEST` is never touched.
+pub fn import_txoutset_v2(
+    utxo_dir: str,
+    network_magic: [u8; 4],
+    in_path: str,
+    secp_ctx_raw: u64,
+    resolve_meta: (SnapshotMetadata) -> Option<(u32, Option<[u8; 32]>)>,
+) -> SnapshotImportStats needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, StoreError, SnapshotError } {
+    let open_path = if in_path == "-" { "/dev/stdin" } else { in_path }
+    let fd = std.sys.Fs.open(open_path, std.sys.OpenHow.Read)?
+    let reader = SnapshotReader {
+        fd: move fd,
+        buf: std.bytes.Bytes.with_capacity(SNAPSHOT_BUF_BYTES),
+        off: 0u64,
+        eof: false,
+    }
+    defer reader.close()
+
+    // 1. Read and validate 51-byte SnapshotMetadata v2 header.
+    let magic_bytes = reader.read_exact_vec(5u64)?
+    for i in 0u64..5u64 {
+        if magic_bytes[i] != SNAPSHOT_MAGIC[i] { fail SnapshotError.BadMagic }
+    }
+    let version = reader.read_u16_le()?
+    if version != SNAPSHOT_VERSION { fail SnapshotError.UnsupportedVersion }
+    let file_nmag_v = reader.read_exact_vec(4u64)?
+    let file_nmag: [u8; 4] = [file_nmag_v[0u64], file_nmag_v[1u64], file_nmag_v[2u64], file_nmag_v[3u64]]
+    if file_nmag != network_magic { fail SnapshotError.WrongNetwork }
+    let base_blockhash = reader.read_exact_32()?
+    let coins_count = reader.read_u64_le()?
+
+    let meta = SnapshotMetadata {
+        version,
+        network_magic: file_nmag,
+        base_blockhash,
+        coins_count,
+    }
+    let .Some((base_height, expected_hs3_opt)) = resolve_meta(meta) else {
+        fail SnapshotError.RejectedMetadata
+    }
+
+    create_dir_if_missing(utxo_dir)
+    let seg_id = 1u64
+    let bin_tmp = "$utxo_dir/seg_${seg_id}.bin.tmp"
+    let num_parts = if coins_count > 1_000_000u64 { 16u64 } else { 1u64 }
+
+    let ser_hasher = std.crypto.Sha256.new()
+    let coin_ser = std.bytes.Bytes.with_capacity(128u64)
+    let written_count = 0u64
+    let written_txs = 0u64
+
+    let single_pairs = Vec.new<(u64, u64)>()
+    let part_fds = Vec.new_linear<std.os.Fd>()
+    let part_bufs = Vec.new<std.bytes.Bytes>()
+    let part_counts = Vec.new<u64>()
+    let cleanup_tmp = true
+    defer {
+        part_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+        if cleanup_tmp {
+            remove_file_quiet(bin_tmp)
+            if num_parts > 1u64 {
+                for p in 0u64..num_parts {
+                    remove_file_quiet("$utxo_dir/seg_${seg_id}.p${p}.tmp")
+                }
+            }
+        }
+    }
+
+    if num_parts > 1u64 {
+        for p in 0u64..num_parts {
+            let pfd = std.sys.Fs.open("$utxo_dir/seg_${seg_id}.p${p}.tmp", std.sys.OpenHow.Truncate)?
+            part_fds.push_linear(move pfd)
+            part_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
+            part_counts.push(0u64)
+        }
+    }
+
+    let hash_serialized_3: [u8; 32] = [0u8; 32]
+    {
+        let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move bin_fd)
+        let hdr_placeholder = std.bytes.Bytes.zeroed(SEG_V3_HEADER_LEN)
+        std.sys.Fs.write_all(bin_fd, hdr_placeholder.view_of())?
+        let bin_written = SEG_V3_HEADER_LEN
+        let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES + 65_536u64)
+
+        let group_outs = Vec.new<(u64, u64, Vec<u8>)>()
+        while written_count < coins_count {
+            let txid = reader.read_exact_32()?
+            let n_coins = reader.read_compact_size()?
+            if n_coins == 0u64 || written_count + n_coins > coins_count {
+                fail SnapshotError.CorruptData
+            }
+            group_outs.clear()
+            let group_hc = 0u64
+            for ci in 0u64..n_coins {
+                let vout = reader.read_compact_size()?
+                let code = reader.read_core_varint()?
+                let comp_amt = reader.read_core_varint()?
+                let spk = reader.read_core_compressed_script(secp_ctx_raw)?
+                if ci == 0u64 { group_hc = code }
+
+                // Feed Bitcoin Core `TxOutSer(outpoint, coin)` into `hash_serialized_3`
+                let val_u64 = decompress_amount(comp_amt)
+                coin_ser.clear()
+                btc.wire.write_hash32(mut coin_ser, txid)
+                coin_ser.push_u32_le(vout.to_u32())
+                coin_ser.push_u32_le(code.to_u32())
+                coin_ser.push_u64_le(val_u64)
+                btc.wire.write_compact_size(mut coin_ser, spk.len())
+                coin_ser.push_bytes(spk.view_of())
+                ser_hasher.update(coin_ser.view_of())
+
+                group_outs.push((vout, comp_amt, move spk))
+            }
+
+            // Write WSEG0004 tx group: txid(32) + base_slot(4) + hc(varint) + n_out(varint) + [vout, comp_amt, comp_script]*
+            let rec_off = bin_written + bin_buf.len()
+            let txid_s: [u8] = txid
+            bin_buf.push_bytes(txid_s)
+            bin_buf.push_u32_le(written_count.to_u32())
+            write_uvarint(mut bin_buf, group_hc)
+            write_uvarint(mut bin_buf, n_coins)
+            for (vout, comp_amt, spk) in group_outs {
+                write_uvarint(mut bin_buf, vout)
+                write_uvarint(mut bin_buf, comp_amt)
+                write_compressed_script(mut bin_buf, btc.wire.ScriptBuf.from_slice(spk.view_of()))
+            }
+            written_count = written_count + n_coins
+            written_txs = written_txs + 1u64
+
+            if bin_buf.len() >= STREAM_BUF_BYTES {
+                bin_written = bin_written + bin_buf.len()
+                flush_stream_buf(bin_fd, mut bin_buf)?
+            }
+
+            let h = hash_txid_v3_slice(txid_s, 0u64)
+            if num_parts == 1u64 {
+                single_pairs.push((h, rec_off))
+            } else {
+                let p = (h >> 60u64) & (num_parts - 1u64)
+                part_counts[p] = part_counts[p] + 1u64
+                part_bufs[p].push_u64_le(h)
+                part_bufs[p].push_u64_le(rec_off)
+                if part_bufs[p].len() >= 65_536u64 {
+                    flush_stream_buf(part_fds[p], mut part_bufs[p])?
+                }
+            }
+        }
+
+        if written_count != coins_count {
+            fail SnapshotError.CountMismatch
+        }
+        // Verify `hash_serialized_3` BEFORE writing the hash-bucket index tail or committing MANIFEST!
+        let h1 = ser_hasher.finish()
+        hash_serialized_3 = std.crypto.sha256(h1)
+        if expected_hs3_opt is .Some(exp_hs3) {
+            if hash_serialized_3 != exp_hs3 {
+                fail SnapshotError.HashMismatch
+            }
+        }
+
+        bin_written = bin_written + bin_buf.len()
+        flush_stream_buf(bin_fd, mut bin_buf)?
+        let buckets_offset = bin_written
+
+        let (final_buckets, _) = choose_hash_params(written_txs)
+        let eff_buckets = if final_buckets < num_parts { num_parts } else { final_buckets }
+        if num_parts > 1u64 {
+            let max_pc = 0u64
+            for pc in part_counts {
+                if pc > max_pc { max_pc = pc }
+            }
+            let min_ps = (max_pc * 10u64) / 6u64 + 16u64
+            let need_ps = 16u64
+            while need_ps < min_ps { need_ps = need_ps * 2u64 }
+            let min_total = need_ps * num_parts
+            if eff_buckets < min_total { eff_buckets = min_total }
+        }
+
+        if num_parts == 1u64 {
+            let buckets_single = Vec.with_capacity<u64>(eff_buckets)
+            for _ in 0u64..eff_buckets { buckets_single.push(0u64) }
+            for (h, ro) in single_pairs {
+                if !insert_bucket_entry(mut buckets_single, eff_buckets, h, ro) {
+                    fail StoreError.CompactionIo
+                }
+            }
+            write_buckets_chunked(bin_fd, buckets_single.view_of())?
+        } else {
+            for p in 0u64..num_parts {
+                flush_stream_buf(part_fds[p], mut part_bufs[p])?
+            }
+            let old_pfds = std.mem.replace(mut part_fds, Vec.new_linear<std.os.Fd>())
+            old_pfds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+
+            let part_size = eff_buckets / num_parts
+            let buckets = Vec.with_capacity<u64>(part_size)
+            for _ in 0u64..part_size { buckets.push(0u64) }
+            let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+            for p in 0u64..num_parts {
+                for bi in 0u64..part_size { buckets[bi] = 0u64 }
+                let ppath = "$utxo_dir/seg_${seg_id}.p${p}.tmp"
+                {
+                    let pfd = std.sys.Fs.open(ppath, std.sys.OpenHow.Read)?
+                    defer std.sys.Fs.close_quiet(move pfd)
+                    let pos = 0u64
+                    loop {
+                        chunk.clear()
+                        let n = std.sys.Fs.read_at(pfd, pos, 1_048_576u64, mut chunk)?
+                        if n == 0u64 { break }
+                        let cb = chunk.view_of()
+                        let pairs = n / 16u64
+                        for r in 0u64..pairs {
+                            let h = read_u64_at(cb, r * 16u64)
+                            let ro = read_u64_at(cb, r * 16u64 + 8u64)
+                            if !insert_bucket_entry(mut buckets, part_size, h, ro) {
+                                fail StoreError.CompactionIo
+                            }
+                        }
+                        pos = pos + n
+                    }
+                }
+                remove_file_quiet(ppath)
+                write_buckets_chunked(bin_fd, buckets.view_of())?
+            }
+        }
+        write_v4_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset)?
+    }
+
+    std.sys.Fs.rename(bin_tmp, seg_bin_path(utxo_dir, seg_id))?
+    let zeros = std.bytes.Bytes.zeroed(bitset_len(written_count))
+    std.sys.Fs.write_atomic(seg_bits_path(utxo_dir, seg_id), zeros.view_of())?
+    write_single_seg_manifest(utxo_dir, base_blockhash, base_height, seg_id)?
+    cleanup_tmp = false
+
+    SnapshotImportStats {
+        coins_loaded: written_count,
+        txs_loaded: written_txs,
+        base_height,
+        base_hash: base_blockhash,
+        hash_serialized_3,
+    }
+}

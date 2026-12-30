@@ -77,6 +77,9 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_ARCHIVE_ZSTD` | `1` (when archive enabled) | Set `0` to write uncompressed Bitcoin Core-format `blkNNNNN.dat` instead of per-block `std.compress.zstd` (safe to toggle `0`/`1` at any time without re-syncing; raw and Zstd blocks coexist transparently) |
 | `BLOODMONEY_FOLLOW` | `0` | Set `1` to stay connected after IBD, following live tip blocks and handling automatic reorgs |
 | `BLOODMONEY_COMPACT` | `0` | Set `1` to run offline full compaction into a single `WSEG0004` base segment and exit |
+| `BLOODMONEY_DUMP_UTXO` | unset | Export live UTXO set to a Bitcoin Core-compatible `dumptxoutset` v2 (`utxo.dat`) file (printing `hash_serialized_3` and `MuHash3072`) and exit |
+| `BLOODMONEY_LOAD_UTXO` | unset | Stream-import a Bitcoin Core `dumptxoutset` v2 (`utxo.dat`) file or `-` (stdin pipe) directly into `WSEG0004` on a fresh datadir, verify `hash_serialized_3` against hardcoded AssumeUTXO params, and sync only delta blocks to tip |
+| `BLOODMONEY_LOAD_UTXO_UNSAFE` | `0` | Set `1` to allow `BLOODMONEY_LOAD_UTXO` with custom or regtest snapshots not in hardcoded AssumeUTXO params (still verifies header-chain membership) |
 | `BLOODMONEY_STRATUM_TCP` | unset | Bind Stratum Local Direct Framed TCP listener (e.g. `127.0.0.1:3332`) in follow mode |
 | `BLOODMONEY_STRATUM_UNIX` | unset | Bind Stratum Local Unix domain socket IPC path (e.g. `/tmp/bloodmoney-stratum.sock`) in follow mode |
 | `BLOODMONEY_STRATUM_PAYOUT` | unset | Hex-encoded coinbase payout `scriptPubKey` for Stratum Local templates |

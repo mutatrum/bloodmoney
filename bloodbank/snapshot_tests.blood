@@ -143,5 +143,77 @@ test "export txoutset v2 memfs sorted" {
         assert v[5u64] == 0x02u8 && v[6u64] == 0x00u8
         // First txid written must be tx_lo (0x11...), not tx_hi (0xbb...)
         assert v[51u64] == 0x11u8 && v[82u64] == 0x11u8
+
+        // Round-trip import into a fresh UTXO dir with hash_serialized_3 verification
+        {
+            let imp_res: Option<SnapshotImportStats> = try {
+                .Some(import_txoutset_v2(
+                    "/utxo_imported",
+                    magic,
+                    "/utxo.dat",
+                    ctx.handle(),
+                    { meta =>
+                        assert meta.coins_count == 2u64
+                        assert meta.base_blockhash == tip_hash
+                        .Some((10u32, .Some(stats.hash_serialized_3)))
+                    },
+                )?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(ist) = imp_res else { assert false; return }
+            assert ist.coins_loaded == 2u64
+            assert ist.txs_loaded == 2u64
+            assert ist.hash_serialized_3 == stats.hash_serialized_3
+
+            // Open the imported WSEG0004 store and verify both coins match
+            let reopened: Option<GenUtxoStore> = try {
+                .Some(GenUtxoStore.open("/utxo_imported", 100u64)?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(st2) = reopened else { assert false; return }
+            defer st2.close()
+            assert st2.tip_height == 10u32
+            assert st2.tip_hash == tip_hash
+            if st2.get(btc.wire.OutPoint { txid: tx_lo, vout: 0u32 })? is .Some(e1) {
+                assert e1.value == 5_000_000_000i64
+                assert e1.height == 1u32 && e1.is_coinbase
+            } else {
+                assert false
+            }
+            if st2.get(btc.wire.OutPoint { txid: tx_hi, vout: 1u32 })? is .Some(e2) {
+                assert e2.value == 50_000_000i64
+                assert e2.height == 10u32 && !e2.is_coinbase
+            } else {
+                assert false
+            }
+
+            // Tamper test: wrong expected hash_serialized_3 MUST fail and leave no MANIFEST
+            let bad_hs3 = stats.hash_serialized_3
+            bad_hs3[0u64] = bad_hs3[0u64] ^ 0xffu8
+            let tampered_failed = try {
+                let _ = import_txoutset_v2(
+                    "/utxo_tampered",
+                    magic,
+                    "/utxo.dat",
+                    ctx.handle(),
+                    { _ => .Some((10u32, .Some(bad_hs3))) },
+                )?
+                false
+            } catch {
+                SnapshotError.HashMismatch => true,
+                _ => false,
+            }
+            assert tampered_failed
+            let mprobe = std.bytes.Bytes.new()
+            let has_manifest = try {
+                std.sys.Fs.read_into("/utxo_tampered/MANIFEST", mut mprobe)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            assert !has_manifest
+        }
     }
 }
