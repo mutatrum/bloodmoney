@@ -530,16 +530,39 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         } else {
                             btc.veins.ibd_sync_from_addr(addr, mut header_chain, mut cs, cfg)?
                         }
+                        let total_headers = stats.headers_synced
+                        let total_blocks = stats.blocks_connected
+                        let total_txs = stats.total_txs
+                        let last_pass_blocks = stats.blocks_connected
+                        let catchup_pass = 0u64
+                        while max_blocks == 0u64
+                            && last_pass_blocks > 2u64
+                            && catchup_pass < 3u64
+                            && (btc.veins.ShutdownSignal.requested() is .None)
+                        {
+                            catchup_pass = catchup_pass + 1u64
+                            cfg.now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
+                            std.sys.Stdio.write_out("IBD catch-up pass #$catchup_pass: checking peers for new blocks mined during IBD...\n")?
+                            let cstats = if addrs.len() > 1u64 {
+                                btc.veins.ibd_sync_multi_addrs(addrs.view_of(), max_peers, mut header_chain, mut cs, cfg)?
+                            } else {
+                                btc.veins.ibd_sync_from_addr(addr, mut header_chain, mut cs, cfg)?
+                            }
+                            total_headers = total_headers + cstats.headers_synced
+                            total_blocks = total_blocks + cstats.blocks_connected
+                            total_txs = total_txs + cstats.total_txs
+                            last_pass_blocks = cstats.blocks_connected
+                        }
                         header_chain.save_to_file(headers_path)?
                         let tip_hex = btc.wire.hash_to_display_hex(cs.tip_hash)
-                        std.sys.Stdio.write_out("IBD complete: headers=${stats.headers_synced} blocks=${stats.blocks_connected} txs=${stats.total_txs} tip=${stats.tip_height} ($tip_hex)\n")?
+                        std.sys.Stdio.write_out("IBD complete: headers=$total_headers blocks=$total_blocks txs=$total_txs tip=${cs.tip_height} ($tip_hex)\n")?
                         let at_tip = cs.tip_height >= header_chain.tip_height() && header_chain.tip_height() > 0u32
                         let has_old_seg = for i in 0u64..cs.utxo.segments.len() {
                             if cs.utxo.segments[i].version < 4u8 { break true }
                         } else {
                             false
                         }
-                        if at_tip && stats.blocks_connected > 0u64 && (btc.veins.ShutdownSignal.requested() is .None)
+                        if at_tip && total_blocks > 0u64 && (btc.veins.ShutdownSignal.requested() is .None)
                             && (cs.utxo.segments.len() > 1u64 || has_old_seg)
                         {
                             let ct0 = std.sys.Clock.now()
@@ -683,10 +706,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             if cs.utxo.hot_limit > 50_000u64 {
                                 cs.utxo.hot_limit = 50_000u64
                             }
-                            let live_shindex_hot = if shindex_hot_limit > 25_000u64 { 25_000u64 } else { shindex_hot_limit }
+                            let live_shindex_hot = if shindex_hot_limit > 100_000u64 { 100_000u64 } else { shindex_hot_limit }
                             let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum {
                                 try {
                                     let si = btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, live_shindex_hot)?
+                                    si.defer_compact = true
                                     if si.has_blocks && si.tip_height > cs.tip_height {
                                         si.disconnect_from_height(cs.tip_height + 1u32)?
                                     }

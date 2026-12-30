@@ -682,15 +682,80 @@ pub fn follow_tip_on_fds_full(
     defer std.sync.Channel.release<ElectrumDiskJob>(move el_req_ch)
     let el_res_ch = std.sync.Channel.new<ElectrumDiskResult>(32u64)
     defer std.sync.Channel.release<ElectrumDiskResult>(move el_res_ch)
+    let sh_compact_work_ch = std.sync.Channel.new<btc.bloodbank.ShCompactionJob>(2u64)
+    defer std.sync.Channel.release<btc.bloodbank.ShCompactionJob>(move sh_compact_work_ch)
+    let sh_compact_cancel = std.sync.Atomic.new<u64>(0u64)
+    let sh_compact_done = std.sync.Atomic.new<u64>(0u64)
+    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+        si.defer_compact = true
+        shindex_opt = .Some(move si)
+    }
 
     scope {
     let prop_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+    let pending_sh_compact = Vec.new<std.tasks.Task<Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>>, std.tasks.NoError>>()
     defer {
+        sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
+        pending_sh_compact.drain_with { move t => let _ = t.join() }
         prop_tasks.drain_with { move t => let _ = t.join() }
     }
     loop {
+        if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+            while !pending_sh_compact.is_empty() {
+                match try pending_sh_compact.pop_linear() {
+                    .Ok(t) => {
+                        if std.tasks.Task.join_ok(move t) is .Some(res) {
+                            match move res {
+                                .Ok(sr) => {
+                                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                                        let ares = try si.apply_compaction_result(sr)
+                                        shindex_opt = .Some(move si)
+                                        if ares is .Err(e) { fail e }
+                                    }
+                                },
+                                .Err(e) => fail e,
+                            }
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            sh_compact_done.store(0u64, std.sync.Ordering.Release)
+        }
+        if pending_sh_compact.is_empty() {
+            if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                let sh_job_opt: Option<btc.bloodbank.ShCompactionJob> = match try si.prepare_compaction_job() {
+                    .Ok(j) => j,
+                    .Err(_) => .None,
+                }
+                shindex_opt = .Some(move si)
+                if move sh_job_opt is .Some(sjob) {
+                    sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                    let _ = sh_compact_work_ch.send(move sjob)
+                    let shtask = fork {
+                        let r: Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>> = match try sh_compact_work_ch.recv() {
+                            .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job_cancellable(
+                                sj,
+                                sh_compact_cancel,
+                            )),
+                            .Err(_) => .None,
+                        }
+                        sh_compact_done.store(1u64, std.sync.Ordering.Release)
+                        r
+                    }
+                    pending_sh_compact.push_linear(move shtask)
+                }
+            }
+        }
         if ShutdownSignal.requested() is .Some(sig) {
             log_ts_line("[live] received $sig; flushing UTXO state, headers, and mempool.dat...")?
+            sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
+            while !pending_sh_compact.is_empty() {
+                match try pending_sh_compact.pop_linear() {
+                    .Ok(t) => { let _ = t.join() },
+                    .Err(_) => break,
+                }
+            }
             let _ = try {
                 chainstate.flush()?
                 true
@@ -698,7 +763,7 @@ pub fn follow_tip_on_fds_full(
                 _ => false,
             }
             if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-                let _ = try { si.flush()?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { si.flush_hot_only()?; true } catch { std.sys.IoError { .. } => false }
                 shindex_opt = .Some(move si)
             }
             if cfg.headers_path != "" {
@@ -779,6 +844,8 @@ pub fn follow_tip_on_fds_full(
                 if fork_h == chainstate.tip_height {
                     // Case 1: Normal forward extension from current tip.
                     let h = need_start
+                    let connected_in_pass = 0u64
+                    let pass_touched = Vec.new<[u8; 32]>()
                     while h < cached_active_path.len() {
                         let bh = cached_active_path[h]
                         let bkey = uint.U256.from_le_bytes(bh)
@@ -821,24 +888,28 @@ pub fn follow_tip_on_fds_full(
                                 }
                                 t
                             }
-                            chainstate.flush()?
-                            notify_electrum_if_some(
-                                mut electrum_opt,
-                                header_chain,
-                                chainstate,
-                                mempool,
-                                archive_opt,
-                                shindex_opt,
-                                touched.view_of(),
-                            )
+                            for sh in touched { pass_touched.push(sh) }
                             let bh_hex = btc.wire.hash_to_display_hex(bh)
                             log_ts_quiet("[live] tip height=$h_u32 hash=$bh_hex txs=${entry.block.txs.len()} mempool=${mempool.len()} peers=$alive_count")
                             blocks_connected = blocks_connected + 1u64
+                            connected_in_pass = connected_in_pass + 1u64
                             tip_updates = tip_updates + 1u64
                             h = h + 1u64
                         } else {
                             break
                         }
+                    }
+                    if connected_in_pass > 0u64 {
+                        chainstate.flush()?
+                        notify_electrum_if_some(
+                            mut electrum_opt,
+                            header_chain,
+                            chainstate,
+                            mempool,
+                            archive_opt,
+                            shindex_opt,
+                            pass_touched.view_of(),
+                        )
                     }
                 } else {
                     // Case 2: Competing heavier branch -> check if every block in the new branch has arrived.
