@@ -45,6 +45,18 @@ pub fn assumeutxo_entries(chain_id: ChainId) -> Vec<AssumeUtxoEntry> {
                 "4daf8a17b4902498c5787966a2b51c613acdab5df5db73f196fa59a4da2f1568",
                 1_226_586_151u64,
             ))
+            out.push(make_au(
+                935_000u32,
+                "0000000000000000000147034958af1652b2b91bba607beacc5e72a56f0fb5ee",
+                "e4b90ef9eae834f56c4b64d2d50143cee10ad87994c614d7d04125e2a6025050",
+                1_305_397_408u64,
+            ))
+            out.push(make_au(
+                965_000u32,
+                "00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9",
+                "4a8d794337118c0c615b574f817c7306c687584a537184b8d233df42bf477ec2",
+                1_429_611_231u64,
+            ))
         },
         ChainId.Testnet3 => {
             out.push(make_au(
