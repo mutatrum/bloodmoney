@@ -647,9 +647,7 @@ priv fn ibd_sync_multi_core(
                 let m = recv_peer_msg_timeout(mut peers[hdr_peer_idx], magic, hdr_deadline - now_hdr)?
                 .Some(m)
             } catch {
-                std.sys.IoError { .. } => .None,
-                P2pError.UnexpectedEof => .None,
-                _ => ?,
+                _ => .None,
             }
             match msg_opt {
                 .None => {
@@ -2471,9 +2469,7 @@ pub fn sync_headers_multi_addrs(
                 let m = recv_peer_msg_timeout(mut peers[hdr_peer_idx], magic, hdr_deadline - now_hdr)?
                 .Some(m)
             } catch {
-                std.sys.IoError { .. } => .None,
-                P2pError.UnexpectedEof => .None,
-                _ => ?,
+                _ => .None,
             }
             match msg_opt {
                 .None => {
