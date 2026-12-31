@@ -1074,8 +1074,183 @@ priv fn hot_delta_approx_bytes(d: HotDelta) -> u64 {
     }
 }
 
+pub const HOT_SHARD_COUNT: u64 = 64u64
 priv const HOT_SHARDS: u64 = 64u64
 priv const HOT_SHARD_MASK: u64 = 63u64
+
+pub fn shard_index_for_key(key: OutPointKey) -> u64 {
+    key.txid.limbs[0u64] & HOT_SHARD_MASK
+}
+
+/// Single hot-UTXO shard mutation queued during batch block validation for parallel 64-shard commit.
+pub enum ShardOp {
+    PutNew { key: OutPointKey, entry: UtxoEntry },
+    RemoveHot { key: OutPointKey },
+    MarkColdSpentAbsent { key: OutPointKey, seg_id: u64, slot: u64 },
+    ReplaceRestoreWithSpent { key: OutPointKey },
+}
+
+priv struct ShardChunkWork {
+    chunk_idx: u64,
+    shards: Vec<Map<OutPointKey, HotDelta>>,
+    ops: Vec<Vec<ShardOp>>,
+}
+
+priv struct ShardChunkResult {
+    chunk_idx: u64,
+    shards: Vec<Map<OutPointKey, HotDelta>>,
+    add_len: u64,
+    sub_len: u64,
+    add_bytes: u64,
+    sub_bytes: u64,
+}
+
+priv fn apply_shard_chunk(move work: ShardChunkWork) -> ShardChunkResult {
+    let shards = move work.shards
+    let ops = move work.ops
+    let add_len = 0u64
+    let sub_len = 0u64
+    let add_bytes = 0u64
+    let sub_bytes = 0u64
+    let n = shards.len()
+    for i in 0u64..n {
+        let shard_ops = std.mem.replace(mut ops[i], Vec.new<ShardOp>())
+        for op in move shard_ops {
+            match move op {
+                ShardOp.PutNew { key, entry } => {
+                    let delta = HotDelta.Put(move entry)
+                    let ab = hot_delta_approx_bytes(delta)
+                    let before = shards[i].len()
+                    let _ = shards[i].insert(key, move delta)
+                    if shards[i].len() > before {
+                        add_len = add_len + 1u64
+                    }
+                    add_bytes = add_bytes + ab
+                },
+                ShardOp.RemoveHot { key } => {
+                    if shards[i].remove(key) is .Some(old) {
+                        sub_bytes = sub_bytes + hot_delta_approx_bytes(old)
+                        sub_len = sub_len + 1u64
+                    }
+                },
+                ShardOp.MarkColdSpentAbsent { key, seg_id, slot } => {
+                    let delta = HotDelta.Spent { seg_id, slot }
+                    let ab = hot_delta_approx_bytes(delta)
+                    let before = shards[i].len()
+                    let _ = shards[i].insert(key, move delta)
+                    if shards[i].len() > before {
+                        add_len = add_len + 1u64
+                    }
+                    add_bytes = add_bytes + ab
+                },
+                ShardOp.ReplaceRestoreWithSpent { key } => {
+                    if shards[i].remove(key) is .Some(old) {
+                        sub_bytes = sub_bytes + hot_delta_approx_bytes(old)
+                        sub_len = sub_len + 1u64
+                    }
+                    let delta = HotDelta.Spent { seg_id: 0u64, slot: 0u64 }
+                    let ab = hot_delta_approx_bytes(delta)
+                    let before = shards[i].len()
+                    let _ = shards[i].insert(key, move delta)
+                    if shards[i].len() > before {
+                        add_len = add_len + 1u64
+                    }
+                    add_bytes = add_bytes + ab
+                },
+            }
+        }
+    }
+    ShardChunkResult {
+        chunk_idx: work.chunk_idx,
+        shards: move shards,
+        add_len,
+        sub_len,
+        add_bytes,
+        sub_bytes,
+    }
+}
+
+/// Applies per-shard hot UTXO mutations (`ops_by_shard.len() == 64`) in parallel across
+/// 4 worker threads (16 disjoint shards per worker, zero locks, zero `Map` cloning).
+pub fn GenUtxoStore.apply_shard_ops_parallel(
+    mut store: GenUtxoStore,
+    move ops_by_shard: Vec<Vec<ShardOp>>,
+) needs { std.tasks.Tasks } {
+    if ops_by_shard.len() != HOT_SHARDS { return }
+    let all_shards = std.mem.replace(mut store.hot.shards, Vec.new<Map<OutPointKey, HotDelta>>())
+    let work_ch = std.sync.Channel.new<ShardChunkWork>(4u64)
+    defer std.sync.Channel.release<ShardChunkWork>(move work_ch)
+    let res_ch = std.sync.Channel.new<ShardChunkResult>(4u64)
+    defer std.sync.Channel.release<ShardChunkResult>(move res_ch)
+
+    // Partition 64 shards + ops into 4 chunks of 16 and enqueue BEFORE forking
+    // (required for deadlock-free `Tasks.Deterministic`).
+    let s_chunks = Vec.with_capacity<Vec<Map<OutPointKey, HotDelta>>>(4u64)
+    let o_chunks = Vec.with_capacity<Vec<Vec<ShardOp>>>(4u64)
+    for _ in 0u64..4u64 {
+        s_chunks.push(Vec.with_capacity<Map<OutPointKey, HotDelta>>(16u64))
+        o_chunks.push(Vec.with_capacity<Vec<ShardOp>>(16u64))
+    }
+    let idx = 0u64
+    for m in move all_shards {
+        s_chunks[idx / 16u64].push(move m)
+        idx = idx + 1u64
+    }
+    let oidx = 0u64
+    for ov in move ops_by_shard {
+        o_chunks[oidx / 16u64].push(move ov)
+        oidx = oidx + 1u64
+    }
+    for ci in 0u64..4u64 {
+        let sc = std.mem.replace(mut s_chunks[ci], Vec.new<Map<OutPointKey, HotDelta>>())
+        let oc = std.mem.replace(mut o_chunks[ci], Vec.new<Vec<ShardOp>>())
+        let _ = work_ch.send(ShardChunkWork { chunk_idx: ci, shards: move sc, ops: move oc })
+    }
+
+    let done_chunks = Vec.with_capacity<Option<Vec<Map<OutPointKey, HotDelta>>>>(4u64)
+    for _ in 0u64..4u64 { done_chunks.push(.None) }
+    let tot_add_len = 0u64
+    let tot_sub_len = 0u64
+    let tot_add_bytes = 0u64
+    let tot_sub_bytes = 0u64
+
+    scope {
+        let tasks = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(4u64)
+        for _ in 0u64..4u64 {
+            let t = fork {
+                if (try work_ch.recv()) is .Ok(w) {
+                    let r = apply_shard_chunk(move w)
+                    let _ = res_ch.send(move r)
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        for _ in 0u64..4u64 {
+            if (try res_ch.recv()) is .Ok(res) {
+                tot_add_len = tot_add_len + res.add_len
+                tot_sub_len = tot_sub_len + res.sub_len
+                tot_add_bytes = tot_add_bytes + res.add_bytes
+                tot_sub_bytes = tot_sub_bytes + res.sub_bytes
+                done_chunks[res.chunk_idx] = .Some(move res.shards)
+            }
+        }
+        for t in move tasks {
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    let rebuilt = Vec.with_capacity<Map<OutPointKey, HotDelta>>(HOT_SHARDS)
+    for ci in 0u64..4u64 {
+        if std.mem.replace(mut done_chunks[ci], .None) is .Some(cs_vec) {
+            for m in move cs_vec {
+                rebuilt.push(move m)
+            }
+        }
+    }
+    store.hot.shards = move rebuilt
+    store.hot.total_len = (store.hot.total_len + tot_add_len).saturating_sub(tot_sub_len)
+    store.hot_bytes = (store.hot_bytes + tot_add_bytes).saturating_sub(tot_sub_bytes)
+}
 
 /// 64-way sharded hot UTXO map (partitioned by `txid.w0 & 63`).
 /// Keeps each hash table ~64x smaller for L3 cache locality and fast incremental rehashes,

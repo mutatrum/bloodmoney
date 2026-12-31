@@ -1449,43 +1449,49 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
-            // Prefetch all cold-segment inputs across the entire 8-block batch in ONE parallel pass!
-            let batch_prefetched = chainstate.prefetch_cold_batch(prechecked_blocks.view_of())?
+            // Stage B: parallel read-only hot+cold prefetch, batch-local overlay reconcile
+            // (canceling intra-batch UTXO churn), and parallel 64-shard ShardedHotMap commit!
+            let n_blks = prechecked_blocks.len()
             let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
-            let batch_stats = Vec.with_capacity<(u64, u64, u64)>(prechecked_blocks.len())
-            let sh_heights = Vec.with_capacity<u32>(if shindex_enabled { prechecked_blocks.len() } else { 0u64 })
-            let sh_spent = Vec.with_capacity<Vec<Vec<Vec<u8>>>>(if shindex_enabled { prechecked_blocks.len() } else { 0u64 })
+            let batch_stats = Vec.with_capacity<(u64, u64, u64)>(n_blks)
+            let bf_list = Vec.with_capacity<btc.bloodtest.BlockFlags>(n_blks)
+            let vs_list = Vec.with_capacity<bool>(n_blks)
+            let mu_list = Vec.with_capacity<u64>(n_blks)
             let saved_max_undo = chainstate.max_undo
-            for bi in 0u64..prechecked_blocks.len() {
+            for bi in 0u64..n_blks {
                 let h_u64 = target_connect + bi
                 let h_u32 = h_u64.to_u32()
-                // Skip BlockUndo recording when more than `max_undo` blocks below header tip
-                // (eliminates per-output UtxoEntry cloning and undo_log churn during IBD; keep
-                // depth 1 when `shindex_enabled` so `extract_spent_scripts_from_undo` works).
-                chainstate.max_undo = if saved_max_undo > 0u64 && h_u64 + saved_max_undo < target_end {
-                    if shindex_enabled { 1u64 } else { 0u64 }
+                bf_list.push(block_flags_for_height(chain_id, h_u32))
+                vs_list.push(h_u32 > av_height)
+                let eff_mu = if saved_max_undo > 0u64 && h_u64 + saved_max_undo < target_end {
+                    if shindex_enabled { n_blks } else { 0u64 }
                 } else {
                     saved_max_undo
                 }
+                mu_list.push(eff_mu)
                 let blk_txs = prechecked_blocks[bi].block.txs.len()
                 let blk_ins = 0u64
                 for ti in 1u64..blk_txs {
                     blk_ins = blk_ins + prechecked_blocks[bi].block.txs[ti].inputs.len()
                 }
-                let blk_raw_b = batch_raw_lens[bi]
-                batch_stats.push((blk_txs, blk_ins, blk_raw_b))
-                chainstate.connect_block_prechecked_with_prefetch(
-                    prechecked_blocks[bi],
-                    bi,
-                    h_u32,
-                    cfg.halving_interval,
-                    block_flags_for_height(chain_id, h_u32),
-                    h_u32 > av_height,
-                    mut batch_prefetched[bi],
-                    mut batch_jobs,
-                )?
-                chainstate.max_undo = saved_max_undo
-                if archive_enabled || shindex_enabled {
+                batch_stats.push((blk_txs, blk_ins, batch_raw_lens[bi]))
+            }
+            chainstate.connect_block_batch_parallel(
+                prechecked_blocks.view_of(),
+                target_connect.to_u32(),
+                cfg.halving_interval,
+                bf_list.view_of(),
+                vs_list.view_of(),
+                mu_list.view_of(),
+                mut batch_jobs,
+            )?
+            chainstate.max_undo = saved_max_undo
+
+            let sh_heights = Vec.with_capacity<u32>(if shindex_enabled { n_blks } else { 0u64 })
+            let sh_spent = Vec.with_capacity<Vec<Vec<Vec<u8>>>>(if shindex_enabled { n_blks } else { 0u64 })
+            if archive_enabled || shindex_enabled {
+                for bi in 0u64..n_blks {
+                    let h_u32 = (target_connect + bi).to_u32()
                     let bh = active_path[target_connect + bi]
                     if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
                         let (apayload, use_z) = batch_archive[bi]

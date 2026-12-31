@@ -382,6 +382,384 @@ pub fn verify_script_batch_owned(
 /// Connects a pre-decoded, prechecked block (skipping `precheck_tx` and `check_block_with_prechecks`),
 /// appending script jobs to `out_jobs` so the caller can verify scripts across an entire multi-block
 /// batch in one `verify_script_batch` call, and deferring `utxo.flush()` until scripts pass.
+priv enum PrefetchedInput {
+    HotPut(btc.bloodbank.UtxoEntry),
+    HotRestore(btc.bloodbank.UtxoEntry),
+    HotSpent,
+    Cold(btc.bloodbank.ColdHit),
+    Miss,
+}
+
+priv enum BatchOverlayDelta {
+    Created(btc.bloodbank.UtxoEntry),
+    Spent,
+}
+
+priv fn prefetch_one_block_all(
+    utxo: btc.bloodbank.GenUtxoStore,
+    pb: PrecheckedBlock,
+) -> Vec<PrefetchedInput> needs { std.sys.Fs } fails { btc.bloodbank.StoreError } {
+    let n_ins = 0u64
+    for ti in 1u64..pb.block.txs.len() {
+        n_ins = n_ins + pb.block.txs[ti].inputs.len()
+    }
+    let out = Vec.with_capacity<PrefetchedInput>(n_ins)
+    let ti = 1u64
+    while ti < pb.block.txs.len() {
+        for inp in pb.block.txs[ti].inputs {
+            let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+            match utxo.hot.get_view(key) {
+                .Some(btc.bloodbank.HotDelta.Put(e)) => out.push(PrefetchedInput.HotPut(e.clone())),
+                .Some(btc.bloodbank.HotDelta.Restore(e)) => out.push(PrefetchedInput.HotRestore(e.clone())),
+                .Some(btc.bloodbank.HotDelta.Spent { .. }) => out.push(PrefetchedInput.HotSpent),
+                .None => {
+                    match utxo.get_cold_only_loc(key)? {
+                        .Some(hit) => out.push(PrefetchedInput.Cold(move hit)),
+                        .None => out.push(PrefetchedInput.Miss),
+                    }
+                },
+            }
+        }
+        ti = ti + 1u64
+    }
+    out
+}
+
+/// Connects a contiguous batch of prechecked blocks using:
+/// 1. Parallel per-block read-only prefetch against BOTH `utxo.hot` (64 shards) and `WSEG0004` cold segments,
+/// 2. Fast sequential reconcile against a small batch-local `overlay` (canceling out intra-batch
+///    UTXO creates/spends before they ever touch `utxo.hot`),
+/// 3. Parallel 64-shard `ShardedHotMap` commit across 4 worker threads (16 disjoint shards/worker).
+///
+/// Falls back cleanly to sequential `connect_block_prechecked_with_prefetch` if `blocks.len <= 1`
+/// or any block requires BIP30 duplicate-txid checks.
+pub fn ChainState.connect_block_batch_parallel(
+    mut cs: ChainState,
+    blocks: [PrecheckedBlock],
+    start_height: u32,
+    halving_interval: u32,
+    block_flags_list: [btc.bloodtest.BlockFlags],
+    verify_scripts_list: [bool],
+    max_undo_list: [u64],
+    mut out_jobs: Vec<BatchScriptJob>,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ConnectError } {
+    let any_bip30 = false
+    for bf in block_flags_list {
+        if bf.bip30 {
+            any_bip30 = true
+            break
+        }
+    }
+    if blocks.len <= 1u64 || any_bip30 {
+        let batch_prefetched = cs.prefetch_cold_batch(blocks)?
+        let saved_max_undo = cs.max_undo
+        for bi in 0u64..blocks.len {
+            cs.max_undo = max_undo_list[bi]
+            cs.connect_block_prechecked_with_prefetch(
+                blocks[bi],
+                bi,
+                start_height + bi.to_u32(),
+                halving_interval,
+                block_flags_list[bi],
+                verify_scripts_list[bi],
+                mut batch_prefetched[bi],
+                mut out_jobs,
+            )?
+        }
+        cs.max_undo = saved_max_undo
+        return
+    }
+
+    // 1. Parallel read-only prefetch of ALL inputs (hot + cold) across the entire batch.
+    let par_res = std.tasks.par_map(
+        blocks,
+        { pb: PrecheckedBlock => try prefetch_one_block_all(cs.utxo, pb) },
+    )
+    let batch_pf = Vec.with_capacity<Vec<PrefetchedInput>>(blocks.len)
+    for r in move par_res {
+        match move r {
+            .Ok(v) => batch_pf.push(move v),
+            .Err(e) => fail ConnectError.Store(e),
+        }
+    }
+
+    // 2. Sequential reconcile against small batch-local `overlay` + queue 64-shard ops.
+    let est_outs = 0u64
+    for pb in blocks {
+        for tx in pb.block.txs {
+            est_outs = est_outs + tx.outputs.len()
+        }
+    }
+    let overlay = Map.with_capacity<btc.bloodbank.OutPointKey, BatchOverlayDelta>(est_outs + 64u64)
+    let ops_by_shard = Vec.with_capacity<Vec<btc.bloodbank.ShardOp>>(btc.bloodbank.HOT_SHARD_COUNT)
+    for _ in 0u64..btc.bloodbank.HOT_SHARD_COUNT {
+        ops_by_shard.push(Vec.new<btc.bloodbank.ShardOp>())
+    }
+
+    let saved_tip_hash = cs.tip_hash
+    let saved_tip_height = cs.tip_height
+    let saved_has_genesis = cs.has_genesis
+    let saved_times_len = cs.block_times.len()
+    let saved_undo_len = cs.undo_log.len()
+    let saved_jobs_len = out_jobs.len()
+
+    let batch_res = try {
+        for bi in 0u64..blocks.len {
+            let pb = blocks[bi]
+            let block = pb.block
+            let prechecks = pb.prechecks
+            let height = start_height + bi.to_u32()
+            let block_flags = block_flags_list[bi]
+            let flags = block_flags.script
+            let verify_scripts = verify_scripts_list[bi]
+            let record_undo = max_undo_list[bi] > 0u64
+            let block_hash = block.header.block_hash()
+            let prev_hash = cs.tip_hash
+
+            if cs.has_genesis {
+                if block.header.prev_block != cs.tip_hash {
+                    fail ConnectError.BadPrevBlock
+                }
+            } else if height != 0u32 {
+                fail ConnectError.BadPrevBlock
+            }
+
+            if block_flags.bip34 && height > 0u32 {
+                match try btc.bloodtest.check_bip34_height(block.txs[0u64], height) {
+                    .Ok(_) => {},
+                    .Err(e) => fail ConnectError.BlockRule(e),
+                }
+            }
+
+            let lock_time_cutoff = if flags.csv && height > 0u32 && !cs.block_times.is_empty() {
+                btc.bloodtest.mtp_at_height(cs.block_times.view_of(), height - 1u32)
+            } else {
+                block.header.time
+            }
+            for tx in block.txs {
+                if !btc.bloodtest.is_final_tx(tx, height, lock_time_cutoff) {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.NonFinalTx)
+                }
+            }
+
+            let ops = Vec.new<UndoOp>()
+            let total_fees = 0i64
+            let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
+            if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+            }
+
+            let pf_idx = 0u64
+            let tx_idx = 1u64
+            while tx_idx < block.txs.len() {
+                let tx = block.txs[tx_idx]
+                let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
+
+                for inp in tx.inputs {
+                    let pf_slot = pf_idx
+                    pf_idx = pf_idx + 1u64
+                    let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+                    match overlay.remove(key) {
+                        .Some(BatchOverlayDelta.Created(entry)) => {
+                            // Intra-batch spend: cancels out before ever touching `utxo.hot`!
+                            spent_coins.push(entry.to_spent_coin())
+                            if record_undo {
+                                ops.push(UndoOp.Spent { op: inp.prevout, entry: move entry, prior: PriorCoinSource.FromPut })
+                            }
+                        },
+                        .Some(BatchOverlayDelta.Spent) => {
+                            let _ = overlay.insert(key, BatchOverlayDelta.Spent)
+                            fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+                        },
+                        .None => {
+                            let pf = std.mem.replace(mut batch_pf[bi][pf_slot], PrefetchedInput.Miss)
+                            match move pf {
+                                PrefetchedInput.HotPut(entry) => {
+                                    spent_coins.push(entry.to_spent_coin())
+                                    let si = btc.bloodbank.shard_index_for_key(key)
+                                    ops_by_shard[si].push(btc.bloodbank.ShardOp.RemoveHot { key })
+                                    let _ = overlay.insert(key, BatchOverlayDelta.Spent)
+                                    if record_undo {
+                                        ops.push(UndoOp.Spent { op: inp.prevout, entry: move entry, prior: PriorCoinSource.FromPut })
+                                    }
+                                },
+                                PrefetchedInput.HotRestore(entry) => {
+                                    spent_coins.push(entry.to_spent_coin())
+                                    let si = btc.bloodbank.shard_index_for_key(key)
+                                    ops_by_shard[si].push(btc.bloodbank.ShardOp.ReplaceRestoreWithSpent { key })
+                                    let _ = overlay.insert(key, BatchOverlayDelta.Spent)
+                                    if record_undo {
+                                        ops.push(UndoOp.Spent { op: inp.prevout, entry: move entry, prior: PriorCoinSource.FromRestore })
+                                    }
+                                },
+                                PrefetchedInput.HotSpent => {
+                                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+                                },
+                                PrefetchedInput.Cold(hit) => {
+                                    spent_coins.push(hit.entry.to_spent_coin())
+                                    let si = btc.bloodbank.shard_index_for_key(key)
+                                    ops_by_shard[si].push(btc.bloodbank.ShardOp.MarkColdSpentAbsent {
+                                        key,
+                                        seg_id: hit.seg_id,
+                                        slot: hit.slot,
+                                    })
+                                    let _ = overlay.insert(key, BatchOverlayDelta.Spent)
+                                    if record_undo {
+                                        ops.push(UndoOp.Spent { op: inp.prevout, entry: move hit.entry, prior: PriorCoinSource.FromCold })
+                                    }
+                                },
+                                PrefetchedInput.Miss => {
+                                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
+                                },
+                            }
+                        },
+                    }
+                }
+
+                let fee = match try btc.bloodtest.check_tx_inputs(tx, height, spent_coins.view_of()) {
+                    .Ok(f) => f,
+                    .Err(e) => fail ConnectError.BlockRule(e),
+                }
+                total_fees = total_fees + fee
+                if total_fees > btc.bloodtest.MAX_MONEY {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.TotalOutputsOverflow)
+                }
+
+                match try btc.bloodtest.check_sequence_locks(
+                    tx,
+                    height,
+                    spent_coins.view_of(),
+                    cs.block_times.view_of(),
+                    flags.csv,
+                ) {
+                    .Ok(_) => {},
+                    .Err(e) => fail ConnectError.BlockRule(e),
+                }
+
+                total_sigops = total_sigops + btc.bloodtest.tx_sigop_cost_with_legacy(
+                    tx,
+                    prechecks[tx_idx].legacy_sigops,
+                    spent_coins.view_of(),
+                    flags,
+                )
+                if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
+                    fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
+                }
+
+                if verify_scripts {
+                    out_jobs.push(BatchScriptJob { blk_idx: bi, tx_idx, spent_coins: move spent_coins, flags })
+                }
+
+                let txid = prechecks[tx_idx].txid
+                for vout_i in 0u64..tx.outputs.len() {
+                    let outp = tx.outputs[vout_i]
+                    if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+                    let op = btc.wire.OutPoint { txid, vout: vout_i.to_u32() }
+                    let key = btc.bloodbank.OutPointKey.from_outpoint(op)
+                    let new_entry = btc.bloodbank.UtxoEntry {
+                        value: outp.value,
+                        height,
+                        is_coinbase: false,
+                        script_pubkey: outp.script_pubkey.clone(),
+                    }
+                    if record_undo {
+                        ops.push(UndoOp.Created { op, entry: new_entry.clone() })
+                    }
+                    let _ = overlay.insert(key, BatchOverlayDelta.Created(move new_entry))
+                }
+                tx_idx = tx_idx + 1u64
+            }
+
+            let cb = block.txs[0u64]
+            let cb_out_sum = 0i64
+            for outp in cb.outputs {
+                cb_out_sum = cb_out_sum + outp.value
+            }
+            let max_reward = btc.bloodtest.block_subsidy(height, halving_interval) + total_fees
+            if cb_out_sum > max_reward {
+                fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SubsidyExceeded)
+            }
+
+            if height > 0u32 {
+                let cb_txid = prechecks[0u64].txid
+                for vout_i in 0u64..cb.outputs.len() {
+                    let outp = cb.outputs[vout_i]
+                    if is_unspendable_op_return(outp.script_pubkey.view_of()) { continue }
+                    let op = btc.wire.OutPoint { txid: cb_txid, vout: vout_i.to_u32() }
+                    let key = btc.bloodbank.OutPointKey.from_outpoint(op)
+                    let new_entry = btc.bloodbank.UtxoEntry {
+                        value: outp.value,
+                        height,
+                        is_coinbase: true,
+                        script_pubkey: outp.script_pubkey.clone(),
+                    }
+                    if record_undo {
+                        ops.push(UndoOp.Created { op, entry: new_entry.clone() })
+                    }
+                    let _ = overlay.insert(key, BatchOverlayDelta.Created(move new_entry))
+                }
+            }
+
+            cs.tip_hash = block_hash
+            cs.tip_height = height
+            cs.has_genesis = true
+            cs.utxo.tip_hash = block_hash
+            cs.utxo.tip_height = height
+            if height.to_u64() == cs.block_times.len() {
+                cs.block_times.push(block.header.time)
+            } else if height.to_u64() < cs.block_times.len() {
+                cs.block_times[height.to_u64()] = block.header.time
+            }
+            if record_undo {
+                cs.undo_log.push(BlockUndo {
+                    block_hash,
+                    prev_hash,
+                    height,
+                    block_time: block.header.time,
+                    ops: move ops,
+                })
+                if cs.undo_log.len() > max_undo_list[bi] {
+                    let drop_n = cs.undo_log.len() - max_undo_list[bi]
+                    let kept = Vec.with_capacity<BlockUndo>(max_undo_list[bi])
+                    for ui in drop_n..cs.undo_log.len() {
+                        kept.push(cs.undo_log[ui].clone())
+                    }
+                    cs.undo_log = move kept
+                }
+            }
+        }
+    }
+
+    if batch_res is .Err(e) {
+        // Restore pre-batch ChainState metadata; `cs.utxo` was never mutated!
+        cs.tip_hash = saved_tip_hash
+        cs.tip_height = saved_tip_height
+        cs.has_genesis = saved_has_genesis
+        cs.utxo.tip_hash = saved_tip_hash
+        cs.utxo.tip_height = saved_tip_height
+        while cs.block_times.len() > saved_times_len {
+            let _ = try cs.block_times.pop()
+        }
+        while cs.undo_log.len() > saved_undo_len {
+            let _ = try cs.undo_log.pop()
+        }
+        while out_jobs.len() > saved_jobs_len {
+            let _ = try out_jobs.pop()
+        }
+        fail e
+    }
+
+    // 3. Move surviving created UTXOs from `overlay` into per-shard queues and commit
+    //    all 64 shards of `ShardedHotMap` in parallel across 4 worker threads!
+    for (key, delta) in overlay.entries() {
+        if delta is BatchOverlayDelta.Created(entry) {
+            let si = btc.bloodbank.shard_index_for_key(key)
+            ops_by_shard[si].push(btc.bloodbank.ShardOp.PutNew { key, entry: entry.clone() })
+        }
+    }
+    cs.utxo.apply_shard_ops_parallel(move ops_by_shard)
+}
+
 priv fn prefetch_one_block_cold(
     utxo: btc.bloodbank.GenUtxoStore,
     pb: PrecheckedBlock,
