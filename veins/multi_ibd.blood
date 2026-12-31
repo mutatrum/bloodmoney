@@ -1481,7 +1481,7 @@ priv fn ibd_sync_multi_core(
                     cfg.halving_interval,
                     block_flags_for_height(chain_id, h_u32),
                     h_u32 > av_height,
-                    mut batch_prefetched,
+                    mut batch_prefetched[bi],
                     mut batch_jobs,
                 )?
                 chainstate.max_undo = saved_max_undo

@@ -382,63 +382,64 @@ pub fn verify_script_batch_owned(
 /// Connects a pre-decoded, prechecked block (skipping `precheck_tx` and `check_block_with_prechecks`),
 /// appending script jobs to `out_jobs` so the caller can verify scripts across an entire multi-block
 /// batch in one `verify_script_batch` call, and deferring `utxo.flush()` until scripts pass.
+priv fn prefetch_one_block_cold(
+    utxo: btc.bloodbank.GenUtxoStore,
+    pb: PrecheckedBlock,
+) -> Vec<Option<btc.bloodbank.ColdHit>> needs { std.sys.Fs } fails { btc.bloodbank.StoreError } {
+    let n_ins = 0u64
+    for ti in 1u64..pb.block.txs.len() {
+        n_ins = n_ins + pb.block.txs[ti].inputs.len()
+    }
+    let out = Vec.with_capacity<Option<btc.bloodbank.ColdHit>>(n_ins)
+    let ti = 1u64
+    while ti < pb.block.txs.len() {
+        for inp in pb.block.txs[ti].inputs {
+            let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+            if utxo.hot.get_view(key) is .Some(_) {
+                out.push(.None)
+            } else {
+                out.push(utxo.get_cold_only_loc(key)?)
+            }
+        }
+        ti = ti + 1u64
+    }
+    out
+}
+
 /// Prefetches all cold-segment inputs across a batch of contiguous `PrecheckedBlock`s
-/// in a single parallel `get_cold_batch_loc` pass, maximizing NVMe queue depth and
-/// eliminating per-block thread-pool barriers.
+/// in a single parallel per-block `par_map` pass (read-only against `utxo.hot` + `segments`),
+/// returning flat input-ordered `Vec<Option<ColdHit>>` per block (zero `Map` insert/remove churn).
 pub fn ChainState.prefetch_cold_batch(
     cs: ChainState,
     blocks: [PrecheckedBlock],
-) -> Map<btc.bloodbank.OutPointKey, btc.bloodbank.ColdHit> needs { std.sys.Fs, std.tasks.Tasks } fails { ConnectError } {
+) -> Vec<Vec<Option<btc.bloodbank.ColdHit>>> needs { std.sys.Fs, std.tasks.Tasks } fails { ConnectError } {
     if cs.utxo.segments.is_empty() || blocks.len == 0u64 {
-        return Map.new<btc.bloodbank.OutPointKey, btc.bloodbank.ColdHit>()
-    }
-    let total_txs = 0u64
-    let total_ins = 0u64
-    for pb in blocks {
-        total_txs = total_txs + pb.block.txs.len()
-        for ti in 1u64..pb.block.txs.len() {
-            total_ins = total_ins + pb.block.txs[ti].inputs.len()
+        let empty = Vec.with_capacity<Vec<Option<btc.bloodbank.ColdHit>>>(blocks.len)
+        for _ in 0u64..blocks.len {
+            empty.push(Vec.new<Option<btc.bloodbank.ColdHit>>())
         }
+        return empty
     }
-    if total_ins == 0u64 {
-        return Map.new<btc.bloodbank.OutPointKey, btc.bloodbank.ColdHit>()
-    }
-    let intra_txids = Map.with_capacity<uint.U256, bool>(total_txs)
-    let cold_keys = Vec.with_capacity<btc.bloodbank.OutPointKey>(total_ins)
-    for pb in blocks {
-        if !pb.prechecks.is_empty() {
-            let _ = intra_txids.insert(uint.U256.from_le_bytes(pb.prechecks[0u64].txid), true)
-        }
-        let pt_i = 1u64
-        while pt_i < pb.block.txs.len() {
-            let ptx = pb.block.txs[pt_i]
-            for inp in ptx.inputs {
-                let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
-                if intra_txids.get_view(key.txid) is .Some(_) { continue }
-                if cs.utxo.hot.get_view(key) is .Some(_) { continue }
-                cold_keys.push(key)
-            }
-            let _ = intra_txids.insert(uint.U256.from_le_bytes(pb.prechecks[pt_i].txid), true)
-            pt_i = pt_i + 1u64
-        }
-    }
-    if cold_keys.is_empty() {
-        return Map.new<btc.bloodbank.OutPointKey, btc.bloodbank.ColdHit>()
-    }
-    let prefetched = Map.with_capacity<btc.bloodbank.OutPointKey, btc.bloodbank.ColdHit>(cold_keys.len())
-    let cold_results = cs.utxo.get_cold_batch_loc(cold_keys.view_of())
-    let ci = 0u64
-    for cr in move cold_results {
-        match move cr {
-            .Ok(.Some(hit)) => {
-                let _ = prefetched.insert(cold_keys[ci], move hit)
-            },
-            .Ok(.None) => {},
+    if blocks.len == 1u64 {
+        let out = Vec.with_capacity<Vec<Option<btc.bloodbank.ColdHit>>>(1u64)
+        match try prefetch_one_block_cold(cs.utxo, blocks[0u64]) {
+            .Ok(v) => out.push(move v),
             .Err(e) => fail ConnectError.Store(e),
         }
-        ci = ci + 1u64
+        return out
     }
-    prefetched
+    let par_res = std.tasks.par_map(
+        blocks,
+        { pb: PrecheckedBlock => try prefetch_one_block_cold(cs.utxo, pb) },
+    )
+    let out = Vec.with_capacity<Vec<Option<btc.bloodbank.ColdHit>>>(blocks.len)
+    for r in move par_res {
+        match move r {
+            .Ok(v) => out.push(move v),
+            .Err(e) => fail ConnectError.Store(e),
+        }
+    }
+    out
 }
 
 pub fn ChainState.connect_block_prechecked_deferred(
@@ -461,7 +462,7 @@ pub fn ChainState.connect_block_prechecked_deferred(
         halving_interval,
         block_flags,
         verify_scripts,
-        mut prefetched,
+        mut prefetched[0u64],
         mut out_jobs,
     )?
 }
@@ -474,7 +475,7 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
     halving_interval: u32,
     block_flags: btc.bloodtest.BlockFlags,
     verify_scripts: bool,
-    mut prefetched: Map<btc.bloodbank.OutPointKey, btc.bloodbank.ColdHit>,
+    mut prefetched: Vec<Option<btc.bloodbank.ColdHit>>,
     mut out_jobs: Vec<BatchScriptJob>,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ConnectError } {
     let flags = block_flags.script
@@ -518,12 +519,15 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
     }
 
     let connect_res = try {
+        let pf_idx = 0u64
         let tx_idx = 1u64
         while tx_idx < block.txs.len() {
             let tx = block.txs[tx_idx]
             let spent_coins = Vec.with_capacity<btc.bloodtest.SpentCoin>(tx.inputs.len())
 
             for inp in tx.inputs {
+                let pf_slot = pf_idx
+                pf_idx = pf_idx + 1u64
                 let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
                 match cs.utxo.take_hot_for_spend(key) {
                     btc.bloodbank.TakeHotResult.Put(entry) => {
@@ -539,8 +543,8 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
                         fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.MissingInputCoin)
                     },
                     btc.bloodbank.TakeHotResult.NotInHot => {
-                        let cold_hit_opt: Option<btc.bloodbank.ColdHit> = if prefetched.remove(key) is .Some(hit) {
-                            .Some(move hit)
+                        let cold_hit_opt: Option<btc.bloodbank.ColdHit> = if pf_slot < prefetched.len() {
+                            std.mem.replace(mut prefetched[pf_slot], .None)
                         } else {
                             match try cs.utxo.get_cold_only_loc(key) {
                                 .Ok(v) => v,
