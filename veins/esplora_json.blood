@@ -283,11 +283,11 @@ pub fn esplora_fee_estimates_json(mp: btc.newblood.Mempool) -> str {
     "{\"1\":$f1,\"2\":$f2,\"3\":$f3,\"6\":$f6,\"12\":$f12,\"24\":$f24,\"144\":$f144}"
 }
 
-/// Projects up to 8 upcoming mempool blocks (4M weight each) from `mp.top_by_ancestor_feerate()`
-/// for `mempool-frontend`'s `GET /api/v1/fees/mempool-blocks`.
+/// Projects up to 8 upcoming mempool blocks (4M weight each) from `mp.top_summaries_by_ancestor_feerate()`
+/// for `mempool-frontend`'s `GET /api/v1/fees/mempool-blocks` (O(N log N), zero Tx clones/encodes).
 pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
     if mp.entries.is_empty() { return "[]" }
-    let ranked = mp.top_by_ancestor_feerate()
+    let ranked = mp.top_summaries_by_ancestor_feerate()
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_byte(0x5bu8)
 
@@ -307,9 +307,7 @@ pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
                 break
             }
             blk_weight = blk_weight + e.weight
-            let esb = std.bytes.Bytes.new()
-            e.tx.encode(mut esb)
-            blk_size = blk_size + esb.len()
+            blk_size = blk_size + e.approx_bytes
             blk_vsize = blk_vsize + e.vsize
             blk_ntx = blk_ntx + 1u64
             blk_fees = blk_fees + e.fee

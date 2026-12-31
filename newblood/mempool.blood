@@ -24,6 +24,16 @@ pub enum MempoolError {
     CorruptSnapshot,
 }
 
+@derive(Copy, std.Eq)
+pub struct MempoolSummary {
+    pub fee: i64,
+    pub vsize: u64,
+    pub weight: u64,
+    pub approx_bytes: u64,
+    pub ancestor_fee: i64,
+    pub ancestor_vsize: u64,
+}
+
 @derive(std.Eq)
 pub struct MempoolEntry {
     pub tx: btc.wire.Tx,
@@ -838,31 +848,128 @@ pub fn Mempool.on_block_disconnected(
     }
 }
 
-/// Returns all mempool entries sorted by descending ancestor fee-rate (`ancestor_fee / ancestor_vsize`),
-/// ready for greedy package selection in a block template builder (`stone`).
-pub fn Mempool.top_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolEntry> {
-    let out = Vec.with_capacity<MempoolEntry>(mp.entries.len())
-    for (_, e) in mp.entries.entries() {
-        out.push(e.clone())
-    }
-    // Insertion/selection sort descending by ancestor_fee / ancestor_vsize.
-    let i = 1u64
-    while i < out.len() {
-        let cur = out[i].clone()
-        let cur_v = if cur.ancestor_vsize == 0u64 { 1u64 } else { cur.ancestor_vsize }
-        let j = i
-        while j > 0u64 {
-            let prev = out[j - 1u64]
-            let prev_v = if prev.ancestor_vsize == 0u64 { 1u64 } else { prev.ancestor_vsize }
-            if feerate_lt(prev.ancestor_fee, prev_v, cur.ancestor_fee, cur_v) {
-                out[j] = out[j - 1u64].clone()
-                j = j - 1u64
-            } else {
-                break
+/// Sift-down helper for max-heap (by ascending feerate, so heap-popping to the end yields descending order).
+priv fn sift_down_keys(mut a: Vec<(uint.U256, i64, u64)>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= end { break }
+        let swap_i = root
+        let (_, sf, sv) = a[swap_i]
+        let (_, lf, lv) = a[left]
+        // Min-at-root so extracting to the tail produces descending feerate order.
+        if feerate_lt(lf, lv, sf, sv) {
+            swap_i = left
+        }
+        let right = left + 1u64
+        if right < end {
+            let (_, sf2, sv2) = a[swap_i]
+            let (_, rf, rv) = a[right]
+            if feerate_lt(rf, rv, sf2, sv2) {
+                swap_i = right
             }
         }
-        out[j] = move cur
-        i = i + 1u64
+        if swap_i == root { break }
+        let tmp = a[root]
+        a[root] = a[swap_i]
+        a[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+/// In-place O(N log N) heapsort descending by `ancestor_fee / ancestor_vsize`.
+priv fn heapsort_keys_desc(mut a: Vec<(uint.U256, i64, u64)>) {
+    let n = a.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_keys(mut a, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = a[0u64]
+        a[0u64] = a[end]
+        a[end] = tmp
+        sift_down_keys(mut a, 0u64, end)
+    }
+}
+
+priv fn sift_down_summaries(mut a: Vec<MempoolSummary>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= end { break }
+        let swap_i = root
+        let sv = if a[swap_i].ancestor_vsize == 0u64 { 1u64 } else { a[swap_i].ancestor_vsize }
+        let lv = if a[left].ancestor_vsize == 0u64 { 1u64 } else { a[left].ancestor_vsize }
+        if feerate_lt(a[left].ancestor_fee, lv, a[swap_i].ancestor_fee, sv) {
+            swap_i = left
+        }
+        let right = left + 1u64
+        if right < end {
+            let sv2 = if a[swap_i].ancestor_vsize == 0u64 { 1u64 } else { a[swap_i].ancestor_vsize }
+            let rv = if a[right].ancestor_vsize == 0u64 { 1u64 } else { a[right].ancestor_vsize }
+            if feerate_lt(a[right].ancestor_fee, rv, a[swap_i].ancestor_fee, sv2) {
+                swap_i = right
+            }
+        }
+        if swap_i == root { break }
+        let tmp = a[root]
+        a[root] = a[swap_i]
+        a[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+/// Returns lightweight `MempoolSummary` records sorted in O(N log N) descending by ancestor fee-rate
+/// with zero `Tx` clones, ideal for `mempool-blocks` projection.
+pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSummary> {
+    let out = Vec.with_capacity<MempoolSummary>(mp.entries.len())
+    for (_, e) in mp.entries.entries() {
+        out.push(MempoolSummary {
+            fee: e.fee,
+            vsize: e.vsize,
+            weight: e.weight,
+            approx_bytes: e.approx_bytes,
+            ancestor_fee: e.ancestor_fee,
+            ancestor_vsize: e.ancestor_vsize,
+        })
+    }
+    let n = out.len()
+    if n < 2u64 { return out }
+    let start = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_summaries(mut out, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = out[0u64]
+        out[0u64] = out[end]
+        out[end] = tmp
+        sift_down_summaries(mut out, 0u64, end)
+    }
+    out
+}
+
+/// Returns all mempool entries sorted in O(N log N) by descending ancestor fee-rate
+/// (`ancestor_fee / ancestor_vsize`), sorting lightweight key tuples first so each
+/// `MempoolEntry` is cloned at most once.
+pub fn Mempool.top_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolEntry> {
+    let keys = Vec.with_capacity<(uint.U256, i64, u64)>(mp.entries.len())
+    for (k, e) in mp.entries.entries() {
+        let av = if e.ancestor_vsize == 0u64 { 1u64 } else { e.ancestor_vsize }
+        keys.push((k, e.ancestor_fee, av))
+    }
+    heapsort_keys_desc(mut keys)
+    let out = Vec.with_capacity<MempoolEntry>(keys.len())
+    for (k, _, _) in keys {
+        if (try mp.entries.get(k)) is .Ok(e) {
+            out.push(move e)
+        }
     }
     out
 }

@@ -857,38 +857,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             if unix_bound {
                                 std.sys.Stdio.write_out("Stratum Local Unix IPC listening on $stratum_unix_env\n")?
                             }
-                            let electrum_opt: Option<btc.veins.ElectrumServer> = if enable_electrum {
-                                let el_addrs = Vec.new<std.sys.SocketAddr>()
-                                parse_peer_list(electrum_tcp_env, mut el_addrs)
-                                if el_addrs.is_empty() {
-                                    std.sys.Stdio.write_out("Invalid BLOODMONEY_ELECTRUM_TCP address: $electrum_tcp_env\n")?
-                                    return 1u8
-                                }
-                                let el_srv = btc.veins.ElectrumServer.new()
-                                let el_bound = try {
-                                    el_srv.bind_tcp(el_addrs[0u64])?
-                                    true
-                                } catch {
-                                    std.sys.IoError { .. } => false,
-                                }
-                                if !el_bound {
-                                    el_srv.close()
-                                    std.sys.Stdio.write_out("Failed to bind BLOODMONEY_ELECTRUM_TCP on $electrum_tcp_env\n")?
-                                    return 1u8
-                                }
-                                if std.sys.Env.var("BLOODMONEY_ELECTRUM_LOOKUP_LIMIT") is .Some(lim_s) {
-                                    el_srv.lookup_limit = std.num.parse_u64(lim_s) ?? btc.veins.ELECTRUM_DEFAULT_LOOKUP_LIMIT
-                                }
-                                .Some(move el_srv)
-                            } else {
-                                .None
-                            }
-                            defer {
-                                if move electrum_opt is .Some(e) { e.close() }
-                            }
-                            if enable_electrum {
-                                std.sys.Stdio.write_out("Electrum 1.4 JSON-RPC listening on $electrum_tcp_env\n")?
-                            }
                             // Re-tune hot-tier budgets down to lean steady-state sizes at chain tip.
                             let live_hot_bytes = 32u64 * 1_048_576u64
                             if cs.utxo.hot_bytes_limit == 0u64 || cs.utxo.hot_bytes_limit > live_hot_bytes {
@@ -898,7 +866,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 cs.utxo.hot_limit = 50_000u64
                             }
                             let live_shindex_hot = if shindex_hot_limit > 100_000u64 { 100_000u64 } else { shindex_hot_limit }
-                            let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum {
+                            let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum || enable_http {
                                 try {
                                     let si = btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, live_shindex_hot)?
                                     si.defer_compact = true
@@ -915,31 +883,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } else {
                                 .None
                             }
-                            let esplora_opt: Option<btc.veins.EsploraServer> = if enable_http {
-                                let h_addrs = Vec.new<std.sys.SocketAddr>()
-                                parse_peer_list(http_tcp_env, mut h_addrs)
-                                if h_addrs.is_empty() {
-                                    std.sys.Stdio.write_out("Invalid BLOODMONEY_HTTP_TCP address: $http_tcp_env\n")?
-                                    return 1u8
-                                }
-                                let h_res = try btc.veins.EsploraServer.bind(h_addrs[0u64])
-                                match move h_res {
-                                    .Ok(hs) => {
-                                        let _ = try std.sys.Stdio.write_out("Esplora + mempool.space HTTP/WS listening on $http_tcp_env\n")
-                                        .Some(move hs)
-                                    },
-                                    .Err(_) => {
-                                        std.sys.Stdio.write_out("Failed to bind BLOODMONEY_HTTP_TCP on $http_tcp_env\n")?
-                                        return 1u8
-                                    },
-                                }
-                            } else {
-                                .None
-                            }
-                            defer {
-                                if move esplora_opt is .Some(hs) { hs.close() }
-                            }
-                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum, http=$enable_http)...\n")?
                             let live_arch: Option<btc.bloodbank.BlockArchive> = if live_blocks_dir != "" {
                                 try {
                                     .Some(btc.bloodbank.BlockArchive.open_with_format(live_blocks_dir, params.magic, 0u64, archive_format)?)
@@ -972,6 +915,65 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                     }
                                 }
                             }
+                            // Bind Electrum and Esplora listeners right before entering the live epoll loop
+                            // so clients never connect and hang during archive open or ShIndex catch-up.
+                            let electrum_opt: Option<btc.veins.ElectrumServer> = if enable_electrum {
+                                let el_addrs = Vec.new<std.sys.SocketAddr>()
+                                parse_peer_list(electrum_tcp_env, mut el_addrs)
+                                if el_addrs.is_empty() {
+                                    std.sys.Stdio.write_out("Invalid BLOODMONEY_ELECTRUM_TCP address: $electrum_tcp_env\n")?
+                                    return 1u8
+                                }
+                                let el_srv = btc.veins.ElectrumServer.new()
+                                let el_bound = try {
+                                    el_srv.bind_tcp(el_addrs[0u64])?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                                if !el_bound {
+                                    el_srv.close()
+                                    std.sys.Stdio.write_out("Failed to bind BLOODMONEY_ELECTRUM_TCP on $electrum_tcp_env\n")?
+                                    return 1u8
+                                }
+                                if std.sys.Env.var("BLOODMONEY_ELECTRUM_LOOKUP_LIMIT") is .Some(lim_s) {
+                                    el_srv.lookup_limit = std.num.parse_u64(lim_s) ?? btc.veins.ELECTRUM_DEFAULT_LOOKUP_LIMIT
+                                }
+                                .Some(move el_srv)
+                            } else {
+                                .None
+                            }
+                            defer {
+                                if move electrum_opt is .Some(e) { e.close() }
+                            }
+                            if enable_electrum {
+                                std.sys.Stdio.write_out("Electrum 1.4 JSON-RPC listening on $electrum_tcp_env\n")?
+                            }
+                            let esplora_opt: Option<btc.veins.EsploraServer> = if enable_http {
+                                let h_addrs = Vec.new<std.sys.SocketAddr>()
+                                parse_peer_list(http_tcp_env, mut h_addrs)
+                                if h_addrs.is_empty() {
+                                    std.sys.Stdio.write_out("Invalid BLOODMONEY_HTTP_TCP address: $http_tcp_env\n")?
+                                    return 1u8
+                                }
+                                let h_res = try btc.veins.EsploraServer.bind(h_addrs[0u64])
+                                match move h_res {
+                                    .Ok(hs) => {
+                                        let _ = try std.sys.Stdio.write_out("Esplora + mempool.space HTTP/WS listening on $http_tcp_env\n")
+                                        .Some(move hs)
+                                    },
+                                    .Err(_) => {
+                                        std.sys.Stdio.write_out("Failed to bind BLOODMONEY_HTTP_TCP on $http_tcp_env\n")?
+                                        return 1u8
+                                    },
+                                }
+                            } else {
+                                .None
+                            }
+                            defer {
+                                if move esplora_opt is .Some(hs) { hs.close() }
+                            }
+                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum, http=$enable_http)...\n")?
                             let live_now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                             let live_cfg = btc.veins.LiveConfig {
                                 halving_interval: halving,
