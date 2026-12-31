@@ -283,7 +283,7 @@ priv fn serve_getheaders(
     for loc in req.locators {
         let key = uint.U256.from_le_bytes(loc)
         if header_chain.index.get_view(key) is .Some(nidx) {
-            let h = header_chain.nodes[nidx.to_owned()].height.to_u64()
+            let h = header_chain.nodes[nidx].height.to_u64()
             if h < active_hashes.len() && active_hashes[h] == loc {
                 start_h = h + 1u64
                 break
@@ -295,7 +295,7 @@ priv fn serve_getheaders(
     while h < active_hashes.len() && reply.len() < MAX_HEADERS_PER_MSG {
         let bh = active_hashes[h]
         if header_chain.index.get_view(uint.U256.from_le_bytes(bh)) is .Some(nidx) {
-            reply.push(header_chain.nodes[nidx.to_owned()].header.clone())
+            reply.push(header_chain.nodes[nidx].header.clone())
         }
         if bh == req.stop_hash { break }
         h = h + 1u64

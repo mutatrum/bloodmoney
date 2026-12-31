@@ -1053,7 +1053,7 @@ priv fn handle_electrum_req_obj(
         let hkey = uint.U256.from_le_bytes(active[height_u64])
         match header_chain.index.get_view(hkey) {
             .Some(ni_v) => {
-                let hhex = encode_header_hex(header_chain.nodes[ni_v.to_owned()].header)
+                let hhex = encode_header_hex(header_chain.nodes[ni_v].header)
                 return (.None, .Some(json_ok(id_json, "\"$hhex\"")), false)
             },
             .None => return (.None, .Some(json_err(id_json, 1i32, "header not found")), false),
@@ -1081,7 +1081,7 @@ priv fn handle_electrum_req_obj(
         while count < capped && (start_h + count) < active.len() {
             let hkey = uint.U256.from_le_bytes(active[start_h + count])
             if header_chain.index.get_view(hkey) is .Some(ni_v) {
-                let hh = encode_header_hex(header_chain.nodes[ni_v.to_owned()].header)
+                let hh = encode_header_hex(header_chain.nodes[ni_v].header)
                 out_hex.push_bytes(std.bytes.of_str(hh).view_of())
                 count = count + 1u64
             } else {

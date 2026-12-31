@@ -6,6 +6,7 @@ Package {
     test_caps: [.Fs]
     deps: [
         Dep { name: "wire" }
+        Dep { name: "uint", source: .Blood }
     ]
     ffi: Ffi {
         symbols: [

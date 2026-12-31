@@ -100,7 +100,7 @@ priv fn close_map_quiet(move m: std.ReadMap) {
     let _ = ok
 }
 
-priv fn advise_map_quiet(m: std.ReadMap, advice: std.MmapAdvice) {
+priv fn advise_map_quiet(m: std.ReadMap, advice: std.sys.AccessAdvice) {
     let ok = try {
         m.advise(advice)?
         true
@@ -686,7 +686,7 @@ priv fn ColdSegment.open_internal(
     let (bloom, bloom_mask) = if !prebuilt_bloom.is_empty() {
         (prebuilt_bloom, prebuilt_mask)
     } else if build_bloom && count > 0u64 {
-        advise_map_quiet(map, std.MmapAdvice.Sequential)
+        advise_map_quiet(map, std.sys.AccessAdvice.Sequential)
         let bm_res = if version == 4u8 {
             try build_bloom_v4(map.view_of(), buckets_offset, count)
         } else {
@@ -703,7 +703,7 @@ priv fn ColdSegment.open_internal(
         (Vec.new<u8>(), 0u64)
     }
     // Random-access UTXO hash lookups benefit from disabling 128 KiB sequential read-ahead.
-    advise_map_quiet(map, std.MmapAdvice.Random)
+    advise_map_quiet(map, std.sys.AccessAdvice.Random)
     ColdSegment {
         id, version, count, spent_count, spent_bits, bloom, bloom_mask,
         num_buckets, num_parts, buckets_offset, map,
@@ -875,7 +875,7 @@ priv fn write_cold_segment(
     for i in 0u64..count {
         let tx = items[i].key.txid
         match tx_to_group.get_view(tx) {
-            .Some(gi_v) => groups[gi_v.to_owned()].push(i),
+            .Some(gi_v) => groups[gi_v].push(i),
             .None => {
                 let gi = groups.len()
                 let _ = tx_to_group.insert(tx, gi)
@@ -1511,7 +1511,7 @@ pub fn GenUtxoStore.prime_page_cache(store: GenUtxoStore, budget_bytes: u64) -> 
         let file_len = seg.map.len()
         if file_len == 0u64 { continue }
         if file_len <= remaining {
-            advise_map_quiet(seg.map, std.MmapAdvice.WillNeed)
+            advise_map_quiet(seg.map, std.sys.AccessAdvice.WillNeed)
             remaining = remaining - file_len
             primed = primed + file_len
         } else if seg.version >= 2u8 && seg.buckets_offset > 0u64 && seg.buckets_offset < file_len {
@@ -1939,12 +1939,12 @@ pub fn run_compaction_job(
     }
     for sid in job.source_ids {
         let seg = ColdSegment.open(job.dir, sid, false)?
-        advise_map_quiet(seg.map, std.MmapAdvice.Sequential)
+        advise_map_quiet(seg.map, std.sys.AccessAdvice.Sequential)
         segs.push_linear(move seg)
     }
     let has_output = merge_cold_segments_to_disk(job.dir, job.new_id, segs.view_of(), 0u64)?
     for i in 0u64..segs.len() {
-        advise_map_quiet(segs[i].map, std.MmapAdvice.DontNeed)
+        advise_map_quiet(segs[i].map, std.sys.AccessAdvice.DontNeed)
     }
     CompactionResult {
         new_id: job.new_id,
@@ -2008,7 +2008,7 @@ priv fn GenUtxoStore.compact_from(mut store: GenUtxoStore, start_seg: u64) needs
     if store.segments.is_empty() || start_seg >= store.segments.len() { return }
 
     for i in start_seg..store.segments.len() {
-        advise_map_quiet(store.segments[i].map, std.MmapAdvice.Sequential)
+        advise_map_quiet(store.segments[i].map, std.sys.AccessAdvice.Sequential)
     }
 
     let new_id = store.next_seg_id
@@ -2023,7 +2023,7 @@ priv fn GenUtxoStore.compact_from(mut store: GenUtxoStore, start_seg: u64) needs
         if idx < start_seg {
             kept.push_linear(move seg)
         } else {
-            advise_map_quiet(seg.map, std.MmapAdvice.DontNeed)
+            advise_map_quiet(seg.map, std.sys.AccessAdvice.DontNeed)
             obsolete_ids.push(seg.id)
             seg.close_quiet()
         }

@@ -888,7 +888,7 @@ pub fn Mempool.save_to_file(mp: Mempool, path: str) needs { std.sys.Fs } fails {
             for c in e.children {
                 let ck = uint.U256.from_le_bytes(c)
                 if in_deg.get_view(ck) is .Some(d_v) {
-                    let d = d_v.to_owned()
+                    let d = d_v
                     let nd = if d > 0u64 { d - 1u64 } else { 0u64 }
                     let _ = in_deg.insert(ck, nd)
                     if nd == 0u64 { queue.push(ck) }

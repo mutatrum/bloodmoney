@@ -138,7 +138,7 @@ pub fn build_block_template(
     let bits = if !header_chain.nodes.is_empty() {
         let tip_key = uint.U256.from_le_bytes(chainstate.tip_hash)
         let parent_idx = match header_chain.index.get_view(tip_key) {
-            .Some(idx_v) => idx_v.to_owned(),
+            .Some(idx_v) => idx_v,
             .None => header_chain.best_idx,
         }
         header_chain.expected_bits(parent_idx, cur_time)
@@ -215,7 +215,7 @@ pub fn build_block_template(
                 for p in e.parents {
                     let p_key = uint.U256.from_le_bytes(p)
                     if included.get_view(p_key) is .Some(idx_v) {
-                        deps.push(idx_v.to_owned())
+                        deps.push(idx_v)
                     }
                 }
                 let one_based = txs.len() + 1u64

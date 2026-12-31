@@ -330,7 +330,7 @@ pub fn begin_compact_reconstruct(
         for (_, me) in mempool.entries.entries() {
             let sid = compact_short_id(k0, k1, me.wtxid)
             if sid_to_slot.get_view(sid) is .Some(slot_v) {
-                let slot = slot_v.to_owned()
+                let slot = slot_v
                 if txs[slot] is .Some(_) {
                     // Mempool collision on 48-bit short ID: clear slot so getblocktxn resolves unambiguously.
                     txs[slot] = .None

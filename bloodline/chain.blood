@@ -343,7 +343,7 @@ pub fn HeaderChain.add_header(
     }
 
     let parent_idx: u64 = match c.index.get_view(hash_to_u256(header.prev_block)) {
-        .Some(idx) => idx.to_owned(),
+        .Some(idx) => idx,
         .None => fail HeaderError.UnknownParent,
     }
 
