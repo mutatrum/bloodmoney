@@ -274,14 +274,14 @@ priv fn remove_in_flight(mut in_flight: Vec<u64>, h: u64) {
 struct RawBlockWork {
     frame: RawP2pFrame,
     check_witness: bool,
-    compress_zstd: bool,
+    encode_compact: bool,
     keep_raw_for_archive: bool,
 }
 
 struct DecodedBatchBlock {
     prechecked: btc.pulse.PrecheckedBlock,
     archive_payload: Vec<u8>,
-    is_zstd: bool,
+    archive_format: btc.bloodbank.ArchiveFormat,
     raw_len: u64,
 }
 
@@ -292,24 +292,25 @@ priv enum BatchDecodeErr {
 
 priv fn decode_and_precheck_work(w: RawBlockWork) -> DecodedBatchBlock fails { BatchDecodeErr } {
     let raw_len = w.frame.payload.len()
-    let archive_payload = Vec.new<u8>()
-    let is_zstd = false
-    if w.compress_zstd && raw_len >= 256u64 {
-        let c = std.compress.zstd.compress(w.frame.payload.view_of())
-        if c.len() < raw_len {
-            archive_payload = move c
-            is_zstd = true
-        }
-    }
-    if !is_zstd && w.keep_raw_for_archive {
-        archive_payload = w.frame.payload.clone()
-    }
     let blk = match try decode_raw_block_frame(w.frame) {
         .Ok(b) => b,
         .Err(e) => fail BatchDecodeErr.P2p(e),
     }
     if blk.txs.is_empty() {
         fail BatchDecodeErr.Rule(btc.bloodtest.BlockRuleError.EmptyBlock)
+    }
+    let archive_payload = Vec.new<u8>()
+    let archive_format = btc.bloodbank.ArchiveFormat.Core
+    if w.encode_compact && raw_len >= 256u64 {
+        if btc.bloodbank.encode_compact_block(blk) is .Some(c) {
+            if c.len() < raw_len {
+                archive_payload = move c
+                archive_format = btc.bloodbank.ArchiveFormat.Compact
+            }
+        }
+    }
+    if !(archive_format is btc.bloodbank.ArchiveFormat.Compact) && w.keep_raw_for_archive {
+        archive_payload = w.frame.payload.clone()
     }
     let prechecks = Vec.with_capacity<btc.bloodtest.TxPrecheck>(blk.txs.len())
     for tx in blk.txs {
@@ -325,7 +326,7 @@ priv fn decode_and_precheck_work(w: RawBlockWork) -> DecodedBatchBlock fails { B
     DecodedBatchBlock {
         prechecked: btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks },
         archive_payload: move archive_payload,
-        is_zstd,
+        archive_format,
         raw_len,
     }
 }
@@ -939,7 +940,7 @@ priv fn ibd_sync_multi_core(
     let requeue = Vec.new<u64>()
     let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
         try {
-            .Some(btc.bloodbank.BlockArchive.open_with_zstd(cfg.archive_dir, magic, 0u64, cfg.archive_zstd)?)
+            .Some(btc.bloodbank.BlockArchive.open_with_format(cfg.archive_dir, magic, 0u64, cfg.archive_format)?)
         } catch {
             std.sys.IoError { .. } => .None,
             btc.bloodbank.ArchiveError.CorruptIndex => .None,
@@ -1452,7 +1453,7 @@ priv fn ibd_sync_multi_core(
                 mut reorder_bytes,
                 mut avg_blk_bytes,
                 chain_id,
-                cfg.archive_zstd && archive_enabled,
+                (cfg.archive_format is btc.bloodbank.ArchiveFormat.Compact) && archive_enabled,
                 archive_enabled,
             )
             if !raw_batch.is_empty() {
@@ -1492,7 +1493,7 @@ priv fn ibd_sync_multi_core(
                     mut reorder_bytes,
                     mut avg_blk_bytes,
                     chain_id,
-                    cfg.archive_zstd && archive_enabled,
+                    (cfg.archive_format is btc.bloodbank.ArchiveFormat.Compact) && archive_enabled,
                     archive_enabled,
                 )
                 if !next_batch.is_empty() {
@@ -1510,13 +1511,13 @@ priv fn ibd_sync_multi_core(
             }
 
             let prechecked_blocks = Vec.with_capacity<btc.pulse.PrecheckedBlock>(dec_res.len())
-            let batch_archive = Vec.with_capacity<(Vec<u8>, bool)>(dec_res.len())
+            let batch_archive = Vec.with_capacity<(Vec<u8>, btc.bloodbank.ArchiveFormat)>(dec_res.len())
             let batch_raw_lens = Vec.with_capacity<u64>(dec_res.len())
             for dr in move dec_res {
                 match move dr {
                     .Ok(db) => {
                         prechecked_blocks.push(move db.prechecked)
-                        batch_archive.push((move db.archive_payload, db.is_zstd))
+                        batch_archive.push((move db.archive_payload, db.archive_format))
                         batch_raw_lens.push(db.raw_len)
                     },
                     .Err(err) => match err {
@@ -1571,8 +1572,8 @@ priv fn ibd_sync_multi_core(
                     let h_u32 = (target_connect + bi).to_u32()
                     let bh = active_path[target_connect + bi]
                     if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
-                        let (apayload, use_z) = batch_archive[bi]
-                        let ares = try arch.put_precompressed_block(bh, apayload.view_of(), use_z)
+                        let (apayload, afmt) = batch_archive[bi]
+                        let ares = try arch.put_encoded_block(bh, apayload.view_of(), afmt)
                         archive_opt = .Some(move arch)
                         if ares is .Err(e) { fail e }
                     }
@@ -2020,7 +2021,7 @@ priv fn pop_decode_batch(
     mut reorder_bytes: u64,
     mut avg_blk_bytes: u64,
     chain_id: btc.bloodline.ChainId,
-    compress_zstd: bool,
+    encode_compact: bool,
     keep_raw_for_archive: bool,
 ) -> Vec<RawBlockWork> {
     let raw_batch = Vec.with_capacity<RawBlockWork>(8u64)
@@ -2034,7 +2035,7 @@ priv fn pop_decode_batch(
             raw_batch.push(RawBlockWork {
                 frame: move rf,
                 check_witness: bf.script.witness,
-                compress_zstd,
+                encode_compact,
                 keep_raw_for_archive,
             })
             target_decode = target_decode + 1u64
@@ -2303,7 +2304,7 @@ pub fn ibd_sync_multi_addrs(
             headers_path: cfg.headers_path.clone(),
             peers_path: cfg.peers_path.clone(),
             archive_dir: cfg.archive_dir.clone(),
-            archive_zstd: cfg.archive_zstd,
+            archive_format: cfg.archive_format,
             shindex_dir: cfg.shindex_dir.clone(),
             shindex_hot_limit: cfg.shindex_hot_limit,
             max_peers_cap: cfg.max_peers_cap,

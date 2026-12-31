@@ -1,0 +1,631 @@
+/// `"BMB1"` (BloodMoney Block v1): lossless per-block columnar + compact encoding with
+/// selective Zstd compression.
+///
+/// Layout:
+///   `[80B raw Bitcoin block header]`
+///   `[4B LE meta_hdr]`  (bit 31 = 1 => meta stored uncompressed; bits 0..30 = byte length)
+///   `[meta_bytes]`      (Zstd-compressed structured metadata + large scripts/inscriptions)
+///   `[raw_payload]`     (uncompressed high-entropy bytes: 32B prevout txids, 20/32B script
+///                        hashes/pubkeys, <=160B scriptSigs, <=128B witness items)
+///
+/// Because the first 80 bytes are always the raw Bitcoin block header, `reindex_from_blk_files`
+/// can compute `block_hash = sha256d(payload[0..80])` without decompressing the block.
+namespace btc.bloodbank;
+
+pub const BMB1_BLK_MAGIC: [u8; 4] = [0x42u8, 0x4du8, 0x42u8, 0x31u8] // "BMB1"
+priv const BMB1_META_RAW_FLAG: u32 = 0x8000_0000u32
+priv const BMB1_META_LEN_MASK: u32 = 0x7fff_ffffu32
+priv const BMB1_MAX_META_BYTES: u64 = 16_777_216u64 // 16 MiB safety cap
+priv const BMB1_RAW_SCRIPTSIG_MAX: u64 = 160u64
+priv const BMB1_RAW_WITNESS_MAX: u64 = 128u64
+
+/// Classifies standard scriptPubKey templates so fixed opcodes are replaced by a 1-byte tag
+/// and the 20- or 32-byte hash/key goes straight to the uncompressed high-entropy stream.
+/// Returns: 0=P2PKH, 1=P2SH, 2=P2WPKH, 3=P2WSH, 4=P2TR, 5=Other.
+priv fn classify_spk(s: [u8]) -> u8 {
+    if s.len == 25u64
+        && s[0u64] == 0x76u8 && s[1u64] == 0xa9u8 && s[2u64] == 0x14u8
+        && s[23u64] == 0x88u8 && s[24u64] == 0xacu8
+    {
+        return 0u8
+    }
+    if s.len == 23u64
+        && s[0u64] == 0xa9u8 && s[1u64] == 0x14u8 && s[22u64] == 0x87u8
+    {
+        return 1u8
+    }
+    if s.len == 22u64 && s[0u64] == 0x00u8 && s[1u64] == 0x14u8 {
+        return 2u8
+    }
+    if s.len == 34u64 && s[0u64] == 0x00u8 && s[1u64] == 0x20u8 {
+        return 3u8
+    }
+    if s.len == 34u64 && s[0u64] == 0x51u8 && s[1u64] == 0x20u8 {
+        return 4u8
+    }
+    5u8
+}
+
+/// Encodes a decoded `wire.Block` into a self-contained `"BMB1"` payload.
+/// Returns `.None` if any output has a negative value (synthetic test fixture), allowing the
+/// caller to fall back cleanly to raw Bitcoin Core encoding.
+pub fn encode_compact_block(blk: btc.wire.Block) -> Option<Vec<u8>> {
+    let tx_count = blk.txs.len()
+    let total_ins = 0u64
+    let total_outs = 0u64
+    for tx in blk.txs {
+        total_ins = total_ins + tx.inputs.len()
+        total_outs = total_outs + tx.outputs.len()
+        for outp in tx.outputs {
+            if outp.value < 0i64 {
+                return .None
+            }
+        }
+    }
+
+    let meta = std.bytes.Bytes.with_capacity(tx_count * 12u64 + total_ins * 4u64 + total_outs * 6u64 + 64u64)
+    let raw = std.bytes.Bytes.with_capacity(total_ins * 64u64 + total_outs * 24u64)
+
+    // 1. Transaction count
+    btc.wire.write_compact_size(mut meta, tx_count)
+
+    // 2. Per-tx flags + extra versions + nonzero locktimes
+    let has_wit_flags = Vec.with_capacity<bool>(tx_count)
+    let extra_versions = Vec.new<i32>()
+    let nonzero_locktimes = Vec.new<u32>()
+    for tx in blk.txs {
+        let ver_code: u8 = if tx.version == 1i32 {
+            0u8
+        } else if tx.version == 2i32 {
+            1u8
+        } else {
+            extra_versions.push(tx.version)
+            2u8
+        }
+        let lt_bit: u8 = if tx.lock_time == 0u32 {
+            0u8
+        } else {
+            nonzero_locktimes.push(tx.lock_time)
+            4u8
+        }
+        let hw = tx.has_witness()
+        has_wit_flags.push(hw)
+        let hw_bit: u8 = if hw { 8u8 } else { 0u8 }
+        meta.push_byte(ver_code | lt_bit | hw_bit)
+    }
+    for v in extra_versions {
+        btc.wire.write_i32_le(mut meta, v)
+    }
+    for lt in nonzero_locktimes {
+        meta.push_u32_le(lt)
+    }
+
+    // 3. Input and output counts (grouped)
+    for tx in blk.txs {
+        btc.wire.write_compact_size(mut meta, tx.inputs.len())
+    }
+    for tx in blk.txs {
+        btc.wire.write_compact_size(mut meta, tx.outputs.len())
+    }
+
+    // 4. Input vouts (CompactSize) + prevout txids (raw uncompressed)
+    for tx in blk.txs {
+        for inp in tx.inputs {
+            btc.wire.write_compact_size(mut meta, inp.prevout.vout.to_u64())
+            btc.wire.write_hash32(mut raw, inp.prevout.txid)
+        }
+    }
+
+    // 5. Input sequences (1-byte tag + extra u32 LE)
+    let extra_seqs = Vec.new<u32>()
+    for tx in blk.txs {
+        for inp in tx.inputs {
+            let tag: u8 = if inp.sequence == 0xffff_ffffu32 {
+                0u8
+            } else if inp.sequence == 0xffff_fffeu32 {
+                1u8
+            } else if inp.sequence == 0xffff_fffdu32 {
+                2u8
+            } else if inp.sequence == 0u32 {
+                3u8
+            } else {
+                extra_seqs.push(inp.sequence)
+                4u8
+            }
+            meta.push_byte(tag)
+        }
+    }
+    for sq in extra_seqs {
+        meta.push_u32_le(sq)
+    }
+
+    // 6. Input script_sig lengths + bytes (<=160B -> raw, >160B -> meta for Zstd)
+    for tx in blk.txs {
+        for inp in tx.inputs {
+            let sl = inp.script_sig.len()
+            btc.wire.write_compact_size(mut meta, sl)
+            if sl <= BMB1_RAW_SCRIPTSIG_MAX {
+                raw.push_bytes(inp.script_sig.view_of())
+            }
+        }
+    }
+    for tx in blk.txs {
+        for inp in tx.inputs {
+            if inp.script_sig.len() > BMB1_RAW_SCRIPTSIG_MAX {
+                meta.push_bytes(inp.script_sig.view_of())
+            }
+        }
+    }
+
+    // 7. Output values (CompressAmount as CompactSize)
+    for tx in blk.txs {
+        for outp in tx.outputs {
+            btc.wire.write_compact_size(mut meta, compress_amount(outp.value.to_u64()))
+        }
+    }
+
+    // 8. Output script_pubkeys (type tag + raw 20/32B hash vs meta other scripts)
+    for tx in blk.txs {
+        for outp in tx.outputs {
+            let sv = outp.script_pubkey.view_of()
+            let t = classify_spk(sv)
+            meta.push_byte(t)
+            if t == 0u8 {
+                raw.push_bytes(sv[3u64..23u64])
+            } else if t == 1u8 || t == 2u8 {
+                raw.push_bytes(sv[2u64..22u64])
+            } else if t == 3u8 || t == 4u8 {
+                raw.push_bytes(sv[2u64..34u64])
+            }
+        }
+    }
+    for tx in blk.txs {
+        for outp in tx.outputs {
+            let sv = outp.script_pubkey.view_of()
+            if classify_spk(sv) == 5u8 {
+                btc.wire.write_var_bytes(mut meta, sv)
+            }
+        }
+    }
+
+    // 9. Witness stacks (only for txs with has_witness == true)
+    //    <=128B items (sigs, pubkeys, hashes, control blocks) -> raw (bypass Zstd)
+    //    >128B items (Taproot inscriptions, large scripts)    -> meta (Zstd-compressed)
+    for ti in 0u64..tx_count {
+        if has_wit_flags[ti] {
+            for inp in blk.txs[ti].inputs {
+                btc.wire.write_compact_size(mut meta, inp.witness.len())
+            }
+        }
+    }
+    for ti in 0u64..tx_count {
+        if has_wit_flags[ti] {
+            for inp in blk.txs[ti].inputs {
+                let wc = inp.witness.len()
+                for wi in 0u64..wc {
+                    let item = inp.witness.item(wi)
+                    btc.wire.write_compact_size(mut meta, item.len)
+                    if item.len <= BMB1_RAW_WITNESS_MAX {
+                        raw.push_bytes(item)
+                    }
+                }
+            }
+        }
+    }
+    for ti in 0u64..tx_count {
+        if has_wit_flags[ti] {
+            for inp in blk.txs[ti].inputs {
+                let wc = inp.witness.len()
+                for wi in 0u64..wc {
+                    let item = inp.witness.item(wi)
+                    if item.len > BMB1_RAW_WITNESS_MAX {
+                        meta.push_bytes(item)
+                    }
+                }
+            }
+        }
+    }
+
+    // Compress only `meta` with Zstd; store uncompressed if Zstd doesn't shrink it.
+    let meta_view = meta.view_of()
+    let zstd_meta = if meta_view.len >= 64u64 {
+        std.compress.zstd.compress(meta_view)
+    } else {
+        Vec.new<u8>()
+    }
+    let use_zstd_meta = !zstd_meta.is_empty() && zstd_meta.len() < meta_view.len
+    let meta_out_len = if use_zstd_meta { zstd_meta.len() } else { meta_view.len }
+    if meta_out_len > BMB1_META_LEN_MASK.to_u64() {
+        return .None
+    }
+
+    let raw_view = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(84u64 + meta_out_len + raw_view.len)
+    blk.header.encode(mut out)
+    let hdr_word: u32 = if use_zstd_meta {
+        meta_out_len.to_u32()
+    } else {
+        meta_out_len.to_u32() | BMB1_META_RAW_FLAG
+    }
+    out.push_u32_le(hdr_word)
+    if use_zstd_meta {
+        out.push_bytes(zstd_meta.view_of())
+    } else {
+        out.push_bytes(meta_view)
+    }
+    out.push_bytes(raw_view)
+    .Some(out.into_vec())
+}
+
+/// Decodes a `"BMB1"` payload back into the exact canonical Bitcoin wire block bytes.
+pub fn decode_compact_block_to_wire(payload: [u8]) -> Vec<u8> fails { ArchiveError } {
+    if payload.len < 84u64 {
+        fail ArchiveError.CorruptBlockFile
+    }
+    let hdr_word = read_u32_at(payload, 80u64)
+    let meta_is_raw = (hdr_word & BMB1_META_RAW_FLAG) != 0u32
+    let meta_len = (hdr_word & BMB1_META_LEN_MASK).to_u64()
+    if 84u64 + meta_len > payload.len {
+        fail ArchiveError.CorruptBlockFile
+    }
+    let meta_slice = payload[84u64..(84u64 + meta_len)]
+    let meta_dec_buf: Vec<u8> = if meta_is_raw {
+        Vec.new<u8>()
+    } else {
+        match try std.compress.zstd.decompress(meta_slice, BMB1_MAX_META_BYTES) {
+            .Ok(d) => d,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+    }
+    let meta: [u8] = if meta_is_raw { meta_slice } else { meta_dec_buf.view_of() }
+    let raw: [u8] = payload[(84u64 + meta_len)..payload.len]
+
+    let mc = btc.wire.Cursor.new()
+    let rc = btc.wire.Cursor.new()
+
+    let tx_count = match try btc.wire.read_compact_size(meta, mut mc) {
+        .Ok(n) => n,
+        .Err(_) => fail ArchiveError.CorruptBlockFile,
+    }
+    if tx_count > btc.wire.MAX_VECTOR_COUNT {
+        fail ArchiveError.CorruptBlockFile
+    }
+    if mc.remaining(meta) < tx_count {
+        fail ArchiveError.CorruptBlockFile
+    }
+
+    // 2. Per-tx flags, versions, locktimes
+    let tx_flags = Vec.with_capacity<u8>(tx_count)
+    let extra_ver_n = 0u64
+    let nonzero_lt_n = 0u64
+    for _ in 0u64..tx_count {
+        let f = meta[mc.offset]
+        mc.offset = mc.offset + 1u64
+        tx_flags.push(f)
+        if (f & 3u8) == 2u8 { extra_ver_n = extra_ver_n + 1u64 }
+        if (f & 4u8) != 0u8 { nonzero_lt_n = nonzero_lt_n + 1u64 }
+    }
+    let versions = Vec.with_capacity<i32>(tx_count)
+    for ti in 0u64..tx_count {
+        let vc = tx_flags[ti] & 3u8
+        if vc == 0u8 {
+            versions.push(1i32)
+        } else if vc == 1u8 {
+            versions.push(2i32)
+        } else if vc == 2u8 {
+            match try btc.wire.read_i32_le(meta, mut mc) {
+                .Ok(v) => versions.push(v),
+                .Err(_) => fail ArchiveError.CorruptBlockFile,
+            }
+        } else {
+            fail ArchiveError.CorruptBlockFile
+        }
+    }
+    let locktimes = Vec.with_capacity<u32>(tx_count)
+    for ti in 0u64..tx_count {
+        if (tx_flags[ti] & 4u8) == 0u8 {
+            locktimes.push(0u32)
+        } else {
+            match try btc.wire.read_u32_le(meta, mut mc) {
+                .Ok(lt) => locktimes.push(lt),
+                .Err(_) => fail ArchiveError.CorruptBlockFile,
+            }
+        }
+    }
+
+    // 3. Input and output counts
+    let vin_counts = Vec.with_capacity<u64>(tx_count)
+    let total_ins = 0u64
+    for _ in 0u64..tx_count {
+        let n = match try btc.wire.read_compact_size(meta, mut mc) {
+            .Ok(v) => v,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+        if n > btc.wire.MAX_VECTOR_COUNT { fail ArchiveError.CorruptBlockFile }
+        vin_counts.push(n)
+        total_ins = total_ins + n
+    }
+    let vout_counts = Vec.with_capacity<u64>(tx_count)
+    let total_outs = 0u64
+    for _ in 0u64..tx_count {
+        let n = match try btc.wire.read_compact_size(meta, mut mc) {
+            .Ok(v) => v,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+        if n > btc.wire.MAX_VECTOR_COUNT { fail ArchiveError.CorruptBlockFile }
+        vout_counts.push(n)
+        total_outs = total_outs + n
+    }
+
+    // 4. Input vouts
+    let vouts = Vec.with_capacity<u32>(total_ins)
+    for _ in 0u64..total_ins {
+        let v = match try btc.wire.read_compact_size(meta, mut mc) {
+            .Ok(x) => x,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+        if v > 0xffff_ffffu64 { fail ArchiveError.CorruptBlockFile }
+        vouts.push(v.to_u32())
+    }
+
+    // 5. Input sequences
+    if mc.remaining(meta) < total_ins { fail ArchiveError.CorruptBlockFile }
+    let seq_tags = Vec.with_capacity<u8>(total_ins)
+    for _ in 0u64..total_ins {
+        seq_tags.push(meta[mc.offset])
+        mc.offset = mc.offset + 1u64
+    }
+    let seqs = Vec.with_capacity<u32>(total_ins)
+    for ii in 0u64..total_ins {
+        let st = seq_tags[ii]
+        if st == 0u8 {
+            seqs.push(0xffff_ffffu32)
+        } else if st == 1u8 {
+            seqs.push(0xffff_fffeu32)
+        } else if st == 2u8 {
+            seqs.push(0xffff_fffdu32)
+        } else if st == 3u8 {
+            seqs.push(0u32)
+        } else if st == 4u8 {
+            match try btc.wire.read_u32_le(meta, mut mc) {
+                .Ok(sq) => seqs.push(sq),
+                .Err(_) => fail ArchiveError.CorruptBlockFile,
+            }
+        } else {
+            fail ArchiveError.CorruptBlockFile
+        }
+    }
+
+    // 6. Input script_sig lengths + large script_sigs (record meta offset for large ones)
+    let ss_lens = Vec.with_capacity<u64>(total_ins)
+    for _ in 0u64..total_ins {
+        let l = match try btc.wire.read_compact_size(meta, mut mc) {
+            .Ok(x) => x,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+        if l > btc.wire.MAX_BLOCK_SERIALIZED_SIZE { fail ArchiveError.CorruptBlockFile }
+        ss_lens.push(l)
+    }
+    let large_ss_pos = mc.offset
+    for ii in 0u64..total_ins {
+        if ss_lens[ii] > BMB1_RAW_SCRIPTSIG_MAX {
+            if mc.remaining(meta) < ss_lens[ii] { fail ArchiveError.CorruptBlockFile }
+            mc.offset = mc.offset + ss_lens[ii]
+        }
+    }
+
+    // 7. Output values
+    let out_values = Vec.with_capacity<u64>(total_outs)
+    for _ in 0u64..total_outs {
+        let cv = match try btc.wire.read_compact_size(meta, mut mc) {
+            .Ok(x) => x,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+        out_values.push(decompress_amount(cv))
+    }
+
+    // 8. Output spk types + other spks offset
+    if mc.remaining(meta) < total_outs { fail ArchiveError.CorruptBlockFile }
+    let spk_types = Vec.with_capacity<u8>(total_outs)
+    for _ in 0u64..total_outs {
+        spk_types.push(meta[mc.offset])
+        mc.offset = mc.offset + 1u64
+    }
+    let other_spk_pos = mc.offset
+    for oi in 0u64..total_outs {
+        if spk_types[oi] == 5u8 {
+            let sl = match try btc.wire.read_compact_size(meta, mut mc) {
+                .Ok(x) => x,
+                .Err(_) => fail ArchiveError.CorruptBlockFile,
+            }
+            if mc.remaining(meta) < sl { fail ArchiveError.CorruptBlockFile }
+            mc.offset = mc.offset + sl
+        } else if spk_types[oi] > 5u8 {
+            fail ArchiveError.CorruptBlockFile
+        }
+    }
+
+    // 9. Witness counts + item lengths + large witness items offset
+    let wit_counts = Vec.new<u64>()
+    let total_wit_items = 0u64
+    for ti in 0u64..tx_count {
+        if (tx_flags[ti] & 8u8) != 0u8 {
+            for _ in 0u64..vin_counts[ti] {
+                let wc = match try btc.wire.read_compact_size(meta, mut mc) {
+                    .Ok(x) => x,
+                    .Err(_) => fail ArchiveError.CorruptBlockFile,
+                }
+                if wc > btc.wire.MAX_VECTOR_COUNT { fail ArchiveError.CorruptBlockFile }
+                wit_counts.push(wc)
+                total_wit_items = total_wit_items + wc
+            }
+        }
+    }
+    let wit_item_lens = Vec.with_capacity<u64>(total_wit_items)
+    for _ in 0u64..total_wit_items {
+        let wl = match try btc.wire.read_compact_size(meta, mut mc) {
+            .Ok(x) => x,
+            .Err(_) => fail ArchiveError.CorruptBlockFile,
+        }
+        if wl > btc.wire.MAX_BLOCK_SERIALIZED_SIZE { fail ArchiveError.CorruptBlockFile }
+        wit_item_lens.push(wl)
+    }
+    let large_wit_pos = mc.offset
+    for wi in 0u64..total_wit_items {
+        if wit_item_lens[wi] > BMB1_RAW_WITNESS_MAX {
+            if mc.remaining(meta) < wit_item_lens[wi] { fail ArchiveError.CorruptBlockFile }
+            mc.offset = mc.offset + wit_item_lens[wi]
+        }
+    }
+    if mc.offset != meta.len {
+        fail ArchiveError.CorruptBlockFile
+    }
+
+    // Locate the 4 sequential raw_payload cursors (txids, small script_sigs, spk hashes, small witnesses).
+    let raw_txid_pos = 0u64
+    let raw_txid_bytes = total_ins * 32u64
+    if raw_txid_bytes > raw.len { fail ArchiveError.CorruptBlockFile }
+    let raw_ss_pos = raw_txid_bytes
+    let raw_ss_bytes = 0u64
+    for ii in 0u64..total_ins {
+        if ss_lens[ii] <= BMB1_RAW_SCRIPTSIG_MAX {
+            raw_ss_bytes = raw_ss_bytes + ss_lens[ii]
+        }
+    }
+    if raw_ss_pos + raw_ss_bytes > raw.len { fail ArchiveError.CorruptBlockFile }
+    let raw_spk_pos = raw_ss_pos + raw_ss_bytes
+    let raw_spk_bytes = 0u64
+    for oi in 0u64..total_outs {
+        let t = spk_types[oi]
+        if t == 0u8 || t == 1u8 || t == 2u8 {
+            raw_spk_bytes = raw_spk_bytes + 20u64
+        } else if t == 3u8 || t == 4u8 {
+            raw_spk_bytes = raw_spk_bytes + 32u64
+        }
+    }
+    if raw_spk_pos + raw_spk_bytes > raw.len { fail ArchiveError.CorruptBlockFile }
+    let raw_wit_pos = raw_spk_pos + raw_spk_bytes
+    let raw_wit_bytes = 0u64
+    for wi in 0u64..total_wit_items {
+        if wit_item_lens[wi] <= BMB1_RAW_WITNESS_MAX {
+            raw_wit_bytes = raw_wit_bytes + wit_item_lens[wi]
+        }
+    }
+    if raw_wit_pos + raw_wit_bytes != raw.len {
+        fail ArchiveError.CorruptBlockFile
+    }
+
+    // Reconstruct canonical Bitcoin wire block bytes directly into `out`.
+    let out = std.bytes.Bytes.with_capacity(80u64 + raw.len + meta.len)
+    out.push_bytes(payload[0u64..80u64])
+    btc.wire.write_compact_size(mut out, tx_count)
+
+    let cur_in = 0u64
+    let cur_out = 0u64
+    let cur_wit_in = 0u64
+    let cur_wit_item = 0u64
+    let other_spk_cur = btc.wire.Cursor { offset: other_spk_pos }
+    let _ = rc
+
+    for ti in 0u64..tx_count {
+        btc.wire.write_i32_le(mut out, versions[ti])
+        let has_wit = (tx_flags[ti] & 8u8) != 0u8
+        if has_wit {
+            out.push_byte(0x00u8)
+            out.push_byte(0x01u8)
+        }
+        let n_in = vin_counts[ti]
+        btc.wire.write_compact_size(mut out, n_in)
+        for _ in 0u64..n_in {
+            out.push_bytes(raw[raw_txid_pos..(raw_txid_pos + 32u64)])
+            raw_txid_pos = raw_txid_pos + 32u64
+            out.push_u32_le(vouts[cur_in])
+            let sl = ss_lens[cur_in]
+            btc.wire.write_compact_size(mut out, sl)
+            if sl <= BMB1_RAW_SCRIPTSIG_MAX {
+                out.push_bytes(raw[raw_ss_pos..(raw_ss_pos + sl)])
+                raw_ss_pos = raw_ss_pos + sl
+            } else {
+                out.push_bytes(meta[large_ss_pos..(large_ss_pos + sl)])
+                large_ss_pos = large_ss_pos + sl
+            }
+            out.push_u32_le(seqs[cur_in])
+            cur_in = cur_in + 1u64
+        }
+
+        let n_out = vout_counts[ti]
+        btc.wire.write_compact_size(mut out, n_out)
+        for _ in 0u64..n_out {
+            out.push_u64_le(out_values[cur_out])
+            let t = spk_types[cur_out]
+            if t == 0u8 {
+                out.push_byte(25u8)
+                out.push_byte(0x76u8)
+                out.push_byte(0xa9u8)
+                out.push_byte(0x14u8)
+                out.push_bytes(raw[raw_spk_pos..(raw_spk_pos + 20u64)])
+                raw_spk_pos = raw_spk_pos + 20u64
+                out.push_byte(0x88u8)
+                out.push_byte(0xacu8)
+            } else if t == 1u8 {
+                out.push_byte(23u8)
+                out.push_byte(0xa9u8)
+                out.push_byte(0x14u8)
+                out.push_bytes(raw[raw_spk_pos..(raw_spk_pos + 20u64)])
+                raw_spk_pos = raw_spk_pos + 20u64
+                out.push_byte(0x87u8)
+            } else if t == 2u8 {
+                out.push_byte(22u8)
+                out.push_byte(0x00u8)
+                out.push_byte(0x14u8)
+                out.push_bytes(raw[raw_spk_pos..(raw_spk_pos + 20u64)])
+                raw_spk_pos = raw_spk_pos + 20u64
+            } else if t == 3u8 {
+                out.push_byte(34u8)
+                out.push_byte(0x00u8)
+                out.push_byte(0x20u8)
+                out.push_bytes(raw[raw_spk_pos..(raw_spk_pos + 32u64)])
+                raw_spk_pos = raw_spk_pos + 32u64
+            } else if t == 4u8 {
+                out.push_byte(34u8)
+                out.push_byte(0x51u8)
+                out.push_byte(0x20u8)
+                out.push_bytes(raw[raw_spk_pos..(raw_spk_pos + 32u64)])
+                raw_spk_pos = raw_spk_pos + 32u64
+            } else {
+                let sl = match try btc.wire.read_compact_size(meta, mut other_spk_cur) {
+                    .Ok(x) => x,
+                    .Err(_) => fail ArchiveError.CorruptBlockFile,
+                }
+                btc.wire.write_compact_size(mut out, sl)
+                out.push_bytes(meta[other_spk_cur.offset..(other_spk_cur.offset + sl)])
+                other_spk_cur.offset = other_spk_cur.offset + sl
+            }
+            cur_out = cur_out + 1u64
+        }
+
+        if has_wit {
+            for _ in 0u64..n_in {
+                let wc = wit_counts[cur_wit_in]
+                cur_wit_in = cur_wit_in + 1u64
+                btc.wire.write_compact_size(mut out, wc)
+                for _ in 0u64..wc {
+                    let wl = wit_item_lens[cur_wit_item]
+                    cur_wit_item = cur_wit_item + 1u64
+                    btc.wire.write_compact_size(mut out, wl)
+                    if wl <= BMB1_RAW_WITNESS_MAX {
+                        out.push_bytes(raw[raw_wit_pos..(raw_wit_pos + wl)])
+                        raw_wit_pos = raw_wit_pos + wl
+                    } else {
+                        out.push_bytes(meta[large_wit_pos..(large_wit_pos + wl)])
+                        large_wit_pos = large_wit_pos + wl
+                    }
+                }
+            }
+        }
+
+        out.push_u32_le(locktimes[ti])
+    }
+
+    out.into_vec()
+}

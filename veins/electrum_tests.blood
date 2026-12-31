@@ -51,7 +51,7 @@ test "ShIndex persists, reloads, reads raw tx in O(1), and rewinds cleanly on re
         std.sys.MemFs,
         std.sys.SystemStdio,
     } {
-        let arch = btc.bloodbank.BlockArchive.open_with_zstd("sh_blocks", magic, 0u64, true)?
+        let arch = btc.bloodbank.BlockArchive.open_with_format("sh_blocks", magic, 0u64, btc.bloodbank.ArchiveFormat.Compact)?
         let b1_raw = std.bytes.Bytes.new()
         blk1.encode(mut b1_raw)
         let _ = arch.put_raw_block(blk1.header.block_hash(), b1_raw.view_of())?
@@ -179,7 +179,7 @@ test "Electrum 1.4 server handles Sparrow Wallet JSON-RPC methods, broadcast, an
         spend_tx.encode(mut spend_raw)
         let spend_hex = std.enc.hex_str(spend_raw.view_of())
 
-        let arch = btc.bloodbank.BlockArchive.open_with_zstd("el_blocks", magic, 0u64, true)?
+        let arch = btc.bloodbank.BlockArchive.open_with_format("el_blocks", magic, 0u64, btc.bloodbank.ArchiveFormat.Compact)?
         let b1_raw = std.bytes.Bytes.new()
         blk1.encode(mut b1_raw)
         let _ = arch.put_raw_block(blk1.header.block_hash(), b1_raw.view_of())?
@@ -390,7 +390,7 @@ test "Pruned + indexed Electrum defers missing blocks, fetches over P2P with dec
         let _ = si.index_block(blk3.clone(), 3u32, empty_spent.view_of())?
         let _ = si.index_block(blk4.clone(), 4u32, empty_spent.view_of())?
 
-        let sparse_arch = btc.bloodbank.BlockArchive.open_with_zstd("pruned_el_blocks", magic, 0u64, true)?
+        let sparse_arch = btc.bloodbank.BlockArchive.open_with_format("pruned_el_blocks", magic, 0u64, btc.bloodbank.ArchiveFormat.Compact)?
         assert sparse_arch.len() == 0u64
 
         let mp = btc.newblood.Mempool.new(10_000_000u64, 1_000u64)
@@ -565,7 +565,7 @@ test "Electrum 1.4 JSON-RPC batch arrays and off-loop scripthash worker dispatch
         let bflags = block_flags_for_height(btc.bloodline.ChainId.Regtest, 1u32)
         cs.connect_block(blk1.clone(), 1u32, 150u32, bflags, true)?
 
-        let arch = btc.bloodbank.BlockArchive.open_with_zstd("batch_el_blocks", magic, 0u64, true)?
+        let arch = btc.bloodbank.BlockArchive.open_with_format("batch_el_blocks", magic, 0u64, btc.bloodbank.ArchiveFormat.Compact)?
         let _ = arch.put_raw_block(b1_hash, b1_raw.view_of())?
         let si = btc.bloodbank.ShIndex.open("batch_el_shindex")?
         let empty_spent = Vec.new<Vec<Vec<u8>>>()

@@ -6,8 +6,14 @@ namespace btc.bloodbank;
 
 pub const DEFAULT_MAX_BLK_FILE_SIZE: u64 = 134_217_728u64 // 128 MiB
 priv const BLK_INDEX_REC_LEN: u64 = 48u64 // 32 hash + 4 file_num + 8 data_offset + 4 data_len
-priv const ZSTD_BLK_MAGIC: [u8; 4] = [0x5au8, 0x53u8, 0x54u8, 0x44u8] // "ZSTD"
+priv const ZSTD_BLK_MAGIC: [u8; 4] = [0x5au8, 0x53u8, 0x54u8, 0x44u8] // legacy "ZSTD" read-only support
 priv const MAX_DECOMPRESSED_BLOCK_BYTES: u64 = 8_388_608u64 // 8 MiB safety cap
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ArchiveFormat {
+    Core,
+    Compact,
+}
 
 @derive(Copy, std.Eq, std.Show)
 pub struct BlockLoc {
@@ -44,7 +50,7 @@ pub struct BlockArchive {
     pub max_file_size: u64,
     pub cur_file_num: u32,
     pub cur_file_size: u64,
-    pub compress_zstd: bool,
+    pub format: ArchiveFormat,
     pub index: Map<uint.U256, BlockLoc>,
 }
 
@@ -54,17 +60,17 @@ pub fn BlockArchive.open(
     magic: [u8; 4],
     max_file_size: u64,
 ) -> BlockArchive needs { std.sys.Fs } fails { std.sys.IoError, ArchiveError } {
-    BlockArchive.open_with_zstd(dir, magic, max_file_size, false)?
+    BlockArchive.open_with_format(dir, magic, max_file_size, ArchiveFormat.Core)?
 }
 
-/// Opens an existing block archive with optional per-block `std.compress.zstd` compression.
-/// Both raw Core-format blocks (`a.magic`) and Zstd-compressed blocks (`"ZSTD"`) are read
-/// transparently from the same `blkNNNNN.dat` files.
-pub fn BlockArchive.open_with_zstd(
+/// Opens an existing block archive with the chosen write format (`ArchiveFormat.Core` or
+/// `ArchiveFormat.Compact`). Raw Core (`a.magic`), compact (`"BMB1"`), and legacy `"ZSTD"`
+/// records are all read transparently from the same `blkNNNNN.dat` files.
+pub fn BlockArchive.open_with_format(
     dir: str,
     magic: [u8; 4],
     max_file_size: u64,
-    compress_zstd: bool,
+    format: ArchiveFormat,
 ) -> BlockArchive needs { std.sys.Fs } fails { std.sys.IoError, ArchiveError } {
     create_dir_if_missing(dir)
     let eff_max = if max_file_size == 0u64 { DEFAULT_MAX_BLK_FILE_SIZE } else { max_file_size }
@@ -131,7 +137,7 @@ pub fn BlockArchive.open_with_zstd(
         max_file_size: eff_max,
         cur_file_num,
         cur_file_size,
-        compress_zstd,
+        format,
         index,
     }
 }
@@ -144,13 +150,13 @@ pub fn BlockArchive.len(a: BlockArchive) -> u64 {
     a.index.len()
 }
 
-/// Appends a pre-compressed (or raw) block payload directly to `blkNNNNN.dat` without
-/// re-running Zstd compression on the caller thread.
-pub fn BlockArchive.put_precompressed_block(
+/// Appends a pre-encoded (`ArchiveFormat.Compact` `"BMB1"` or raw `ArchiveFormat.Core`) block
+/// payload directly to `blkNNNNN.dat` without re-encoding on the caller thread.
+pub fn BlockArchive.put_encoded_block(
     mut a: BlockArchive,
     block_hash: [u8; 32],
     payload: [u8],
-    use_zstd: bool,
+    format: ArchiveFormat,
 ) -> BlockLoc needs { std.sys.Fs } fails { std.sys.IoError } {
     let key = uint.U256.from_le_bytes(block_hash)
     if a.index.get_view(key) is .Some(existing) {
@@ -172,9 +178,9 @@ pub fn BlockArchive.put_precompressed_block(
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
         let framed = std.bytes.Bytes.with_capacity(rec_total)
-        if use_zstd {
-            let zmag: [u8] = ZSTD_BLK_MAGIC
-            framed.push_bytes(zmag)
+        if format is ArchiveFormat.Compact {
+            let cmag: [u8] = BMB1_BLK_MAGIC
+            framed.push_bytes(cmag)
         } else {
             let mag: [u8] = a.magic
             framed.push_bytes(mag)
@@ -216,13 +222,17 @@ pub fn BlockArchive.put_raw_block(
     if a.index.get_view(key) is .Some(existing) {
         return existing.to_owned()
     }
-    if a.compress_zstd && raw_block.len >= 256u64 {
-        let c = std.compress.zstd.compress(raw_block)
-        if c.len() < raw_block.len {
-            return a.put_precompressed_block(block_hash, c.view_of(), true)?
+    if a.format is ArchiveFormat.Compact && raw_block.len >= 256u64 {
+        let dec_res = try btc.wire.Block.decode_exact(raw_block)
+        if dec_res is .Ok(blk) {
+            if encode_compact_block(blk) is .Some(c) {
+                if c.len() < raw_block.len {
+                    return a.put_encoded_block(block_hash, c.view_of(), ArchiveFormat.Compact)?
+                }
+            }
         }
     }
-    a.put_precompressed_block(block_hash, raw_block, false)?
+    a.put_encoded_block(block_hash, raw_block, ArchiveFormat.Core)?
 }
 
 /// Reads the raw serialized block bytes for `block_hash` using O(1) `pread` (`read_at`).
@@ -244,6 +254,13 @@ pub fn BlockArchive.get_raw_block(
             fail ArchiveError.CorruptBlockFile
         }
         let raw_all = out.view_of()
+        let is_bmb1 = raw_all[0u64] == BMB1_BLK_MAGIC[0u64]
+            && raw_all[1u64] == BMB1_BLK_MAGIC[1u64]
+            && raw_all[2u64] == BMB1_BLK_MAGIC[2u64]
+            && raw_all[3u64] == BMB1_BLK_MAGIC[3u64]
+        if is_bmb1 {
+            return .Some(decode_compact_block_to_wire(raw_all[8u64..raw_all.len])?)
+        }
         let is_zstd = raw_all[0u64] == ZSTD_BLK_MAGIC[0u64]
             && raw_all[1u64] == ZSTD_BLK_MAGIC[1u64]
             && raw_all[2u64] == ZSTD_BLK_MAGIC[2u64]
@@ -303,7 +320,9 @@ pub fn BlockArchive.reindex_from_blk_files(
             if hb[0u64] == 0u8 && hb[1u64] == 0u8 && hb[2u64] == 0u8 && hb[3u64] == 0u8 {
                 break
             }
-            if hb[0u64] != magic[0u64] || hb[1u64] != magic[1u64] || hb[2u64] != magic[2u64] || hb[3u64] != magic[3u64] {
+            let is_core_mag = hb[0u64] == magic[0u64] && hb[1u64] == magic[1u64] && hb[2u64] == magic[2u64] && hb[3u64] == magic[3u64]
+            let is_bmb1_mag = hb[0u64] == BMB1_BLK_MAGIC[0u64] && hb[1u64] == BMB1_BLK_MAGIC[1u64] && hb[2u64] == BMB1_BLK_MAGIC[2u64] && hb[3u64] == BMB1_BLK_MAGIC[3u64]
+            if !is_core_mag && !is_bmb1_mag {
                 fail ArchiveError.CorruptBlockFile
             }
             let dlen = read_u32_at(hb, 4u64)
@@ -338,7 +357,7 @@ pub fn BlockArchive.reindex_from_blk_files(
         max_file_size: eff_max,
         cur_file_num,
         cur_file_size,
-        compress_zstd: false,
+        format: ArchiveFormat.Core,
         index,
     }
 }

@@ -538,9 +538,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .None => false,
             }
             let enable_sparse_cache = enable_electrum && !enable_archive
-            let enable_archive_zstd = (enable_archive || enable_sparse_cache) && match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
-                .Some(v) => v != "0" && v != "false",
-                .None => true,
+            let archive_format = if enable_archive || enable_sparse_cache {
+                match std.sys.Env.var("BLOODMONEY_ARCHIVE_FORMAT") {
+                    .Some(v) => if v == "core" || v == "raw" {
+                        btc.bloodbank.ArchiveFormat.Core
+                    } else {
+                        btc.bloodbank.ArchiveFormat.Compact
+                    },
+                    .None => match std.sys.Env.var("BLOODMONEY_ARCHIVE_ZSTD") {
+                        .Some(v) => if v == "0" || v == "false" {
+                            btc.bloodbank.ArchiveFormat.Core
+                        } else {
+                            btc.bloodbank.ArchiveFormat.Compact
+                        },
+                        .None => btc.bloodbank.ArchiveFormat.Compact,
+                    },
+                }
+            } else {
+                btc.bloodbank.ArchiveFormat.Core
             }
             let electrum_decoys = match std.sys.Env.var("BLOODMONEY_ELECTRUM_DECOYS") {
                 .Some(s) => std.num.parse_u64(s) ?? 0u64,
@@ -569,7 +584,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 headers_path: headers_path.clone(),
                 peers_path: peers_path.clone(),
                 archive_dir: archive_dir.clone(),
-                archive_zstd: enable_archive_zstd,
+                archive_format,
                 shindex_dir: shindex_dir.clone(),
                 shindex_hot_limit,
                 max_peers_cap,
@@ -900,7 +915,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum)...\n")?
                             let live_arch: Option<btc.bloodbank.BlockArchive> = if live_blocks_dir != "" {
                                 try {
-                                    .Some(btc.bloodbank.BlockArchive.open_with_zstd(live_blocks_dir, params.magic, 0u64, enable_archive_zstd)?)
+                                    .Some(btc.bloodbank.BlockArchive.open_with_format(live_blocks_dir, params.magic, 0u64, archive_format)?)
                                 } catch {
                                     std.sys.IoError { .. } => .None,
                                     btc.bloodbank.ArchiveError.CorruptIndex => .None,

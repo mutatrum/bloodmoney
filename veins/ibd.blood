@@ -18,7 +18,7 @@ pub struct IbdConfig {
     pub headers_path: str,
     pub peers_path: str = "",
     pub archive_dir: str = "",
-    pub archive_zstd: bool = false,
+    pub archive_format: btc.bloodbank.ArchiveFormat = btc.bloodbank.ArchiveFormat.Core,
     pub shindex_dir: str = "",
     pub shindex_hot_limit: u64 = 0u64,
     pub max_peers_cap: u64 = 0u64, // > target_peers enables raw_reorder-driven peer auto-scaling
@@ -289,7 +289,7 @@ pub fn ibd_sync_on_fd(
     let total_txs = 0u64
     let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
         try {
-            .Some(btc.bloodbank.BlockArchive.open_with_zstd(cfg.archive_dir, magic, 0u64, cfg.archive_zstd)?)
+            .Some(btc.bloodbank.BlockArchive.open_with_format(cfg.archive_dir, magic, 0u64, cfg.archive_format)?)
         } catch {
             btc.bloodbank.ArchiveError.CorruptIndex => .None,
             btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
@@ -488,7 +488,7 @@ pub fn ibd_sync_from_addr(
             headers_path: cfg.headers_path.clone(),
             peers_path: cfg.peers_path.clone(),
             archive_dir: cfg.archive_dir.clone(),
-            archive_zstd: cfg.archive_zstd,
+            archive_format: cfg.archive_format,
             shindex_dir: cfg.shindex_dir.clone(),
             shindex_hot_limit: cfg.shindex_hot_limit,
             max_reconnects: cfg.max_reconnects,

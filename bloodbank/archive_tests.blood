@@ -60,3 +60,177 @@ test "BlockArchive writes Core-format blkNNNNN.dat with rollover, pread lookup, 
         assert reindexed.get_raw_block(h3)? == .Some(b3)
     }
 }
+
+priv fn make_p2pkh(tag: u8) -> btc.wire.ScriptBuf {
+    let v = Vec.with_capacity<u8>(25u64)
+    v.push(0x76u8)
+    v.push(0xa9u8)
+    v.push(0x14u8)
+    for i in 0u64..20u64 { v.push(tag ^ i.to_u8()) }
+    v.push(0x88u8)
+    v.push(0xacu8)
+    btc.wire.ScriptBuf.from_vec(move v)
+}
+
+priv fn make_p2sh(tag: u8) -> btc.wire.ScriptBuf {
+    let v = Vec.with_capacity<u8>(23u64)
+    v.push(0xa9u8)
+    v.push(0x14u8)
+    for i in 0u64..20u64 { v.push(tag ^ i.to_u8()) }
+    v.push(0x87u8)
+    btc.wire.ScriptBuf.from_vec(move v)
+}
+
+priv fn make_p2wpkh(tag: u8) -> btc.wire.ScriptBuf {
+    let v = Vec.with_capacity<u8>(22u64)
+    v.push(0x00u8)
+    v.push(0x14u8)
+    for i in 0u64..20u64 { v.push(tag ^ i.to_u8()) }
+    btc.wire.ScriptBuf.from_vec(move v)
+}
+
+priv fn make_p2wsh(tag: u8) -> btc.wire.ScriptBuf {
+    let v = Vec.with_capacity<u8>(34u64)
+    v.push(0x00u8)
+    v.push(0x20u8)
+    for i in 0u64..32u64 { v.push(tag ^ i.to_u8()) }
+    btc.wire.ScriptBuf.from_vec(move v)
+}
+
+priv fn make_p2tr(tag: u8) -> btc.wire.ScriptBuf {
+    let v = Vec.with_capacity<u8>(34u64)
+    v.push(0x51u8)
+    v.push(0x20u8)
+    for i in 0u64..32u64 { v.push(tag ^ i.to_u8()) }
+    btc.wire.ScriptBuf.from_vec(move v)
+}
+
+test "BMB1 compact block codec round-trips byte-for-byte across all script/witness types and reindexes" {
+    let txs = Vec.new<btc.wire.Tx>()
+
+    // Tx 0: Coinbase (version 1, lock_time 0, witness commitment + OP_RETURN)
+    let cb_in = btc.wire.TxIn {
+        prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: btc.wire.NULL_OUTPOINT_VOUT },
+        script_sig: [0x03u8, 0x01u8, 0x02u8, 0x03u8].to_vec(),
+        sequence: 0xffff_ffffu32,
+        witness: btc.wire.WitnessStack.new(),
+    }
+    let cb_wit = btc.wire.WitnessStack.new()
+    let cb_nonce = [0u8; 32]
+    cb_wit.push_slice(cb_nonce)
+    cb_in.witness = move cb_wit
+    let op_ret = [0x6au8, 0x0bu8, 0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x6du8, 0x6fu8, 0x6eu8, 0x65u8, 0x79u8, 0x21u8].to_vec()
+    txs.push(btc.wire.Tx {
+        version: 1i32,
+        inputs: [move cb_in].to_vec(),
+        outputs: [
+            btc.wire.TxOut { value: 312_500_000i64, script_pubkey: make_p2wpkh(0x10u8) },
+            btc.wire.TxOut { value: 0i64, script_pubkey: btc.wire.ScriptBuf.from_vec(move op_ret) },
+        ].to_vec(),
+        lock_time: 0u32,
+    })
+
+    // Tx 1..40: mix of legacy (custom version/seq/large script_sig) and SegWit/Taproot (small sigs + large inscription)
+    for k in 0u64..40u64 {
+        let is_segwit = (k % 3u64) != 0u64
+        let ver: i32 = if k == 0u64 { 3i32 } else if is_segwit { 2i32 } else { 1i32 }
+        let lt: u32 = if (k % 2u64) == 0u64 { 0u32 } else { 850_000u32 + k.to_u32() }
+        let seq: u32 = if (k % 5u64) == 0u64 {
+            0xffff_ffffu32
+        } else if (k % 5u64) == 1u64 {
+            0xffff_fffeu32
+        } else if (k % 5u64) == 2u64 {
+            0xffff_fffdu32
+        } else if (k % 5u64) == 3u64 {
+            0u32
+        } else {
+            144u32 + k.to_u32()
+        }
+        let ss = Vec.new<u8>()
+        if !is_segwit {
+            let ss_len: u64 = if k == 3u64 { 200u64 } else { 106u64 }
+            for i in 0u64..ss_len { ss.push(((i * 7u64 + k) & 0xffu64).to_u8()) }
+        }
+        let wit = btc.wire.WitnessStack.new()
+        if is_segwit {
+            let sig = Vec.with_capacity<u8>(64u64)
+            for i in 0u64..64u64 { sig.push(((i * 13u64 + k) & 0xffu64).to_u8()) }
+            wit.push(move sig)
+            if k == 4u64 {
+                // Large >128B Taproot inscription payload (compressible by Zstd)
+                let insc = Vec.with_capacity<u8>(320u64)
+                for i in 0u64..320u64 { insc.push(0x41u8 + (i % 4u64).to_u8()) }
+                wit.push(move insc)
+            } else {
+                let pk = Vec.with_capacity<u8>(33u64)
+                for i in 0u64..33u64 { pk.push(((i * 5u64 + k) & 0xffu64).to_u8()) }
+                wit.push(move pk)
+            }
+        }
+        let prev_txid = [0u8; 32]
+        for b in 0u64..32u64 { prev_txid[b] = ((b * 11u64 + k * 3u64 + 1u64) & 0xffu64).to_u8() }
+        let inp = btc.wire.TxIn {
+            prevout: btc.wire.OutPoint { txid: prev_txid, vout: (k % 4u64).to_u32() },
+            script_sig: move ss,
+            sequence: seq,
+            witness: move wit,
+        }
+        let spk0 = if (k % 5u64) == 0u64 {
+            make_p2pkh(k.to_u8())
+        } else if (k % 5u64) == 1u64 {
+            make_p2sh(k.to_u8())
+        } else if (k % 5u64) == 2u64 {
+            make_p2wpkh(k.to_u8())
+        } else if (k % 5u64) == 3u64 {
+            make_p2wsh(k.to_u8())
+        } else {
+            make_p2tr(k.to_u8())
+        }
+        let outs = [
+            btc.wire.TxOut { value: 100_000i64 * (k.to_i64() + 1i64), script_pubkey: move spk0 },
+            btc.wire.TxOut { value: 546i64 + k.to_i64(), script_pubkey: make_p2tr((k + 99u64).to_u8()) },
+        ].to_vec()
+        txs.push(btc.wire.Tx {
+            version: ver,
+            inputs: [move inp].to_vec(),
+            outputs: move outs,
+            lock_time: lt,
+        })
+    }
+
+    let blk = btc.wire.Block {
+        header: btc.wire.Header {
+            version: 0x2000_0000i32,
+            prev_block: [0x33u8; 32],
+            merkle_root: [0x44u8; 32],
+            time: 1_730_000_000u32,
+            bits: 0x1703_4219u32,
+            nonce: 123456u32,
+        },
+        txs: move txs,
+    }
+    let bhash = blk.header.block_hash()
+    let raw_wire = std.bytes.Bytes.new()
+    blk.encode(mut raw_wire)
+    let raw_vec = raw_wire.into_vec()
+
+    let .Some(encoded) = encode_compact_block(blk) else { assert false }
+    assert encoded.len() < raw_vec.len()
+    let decoded = decode_compact_block_to_wire(encoded.view_of())?
+    assert decoded == raw_vec
+
+    // Verify BlockArchive compact write, read, and offline reindex_from_blk_files!
+    let magic: [u8; 4] = [0xf9u8, 0xbeu8, 0xb4u8, 0xd9u8]
+    provide { std.sys.MemFs } {
+        let arch = BlockArchive.open_with_format("compact_blocks", magic, 0u64, ArchiveFormat.Compact)?
+        let loc = arch.put_raw_block(bhash, raw_vec.view_of())?
+        assert loc.data_len.to_u64() == encoded.len()
+        assert arch.get_raw_block(bhash)? == .Some(raw_vec.clone())
+
+        // Rebuild block_index.bin directly from BMB1 blk00000.dat without decompressing!
+        std.sys.Fs.remove("compact_blocks/block_index.bin")?
+        let reindexed = BlockArchive.reindex_from_blk_files("compact_blocks", magic, 0u64)?
+        assert reindexed.len() == 1u64
+        assert reindexed.get_raw_block(bhash)? == .Some(raw_vec)
+    }
+}
