@@ -236,6 +236,21 @@ priv fn deregister_quiet(mut p: std.sys.Poller, fd: std.os.Fd) needs { std.sys.P
     }
 }
 
+priv fn retire_ibd_peer(
+    mut peer: PeerSlot,
+    use_poller: bool,
+    mut poller: std.sys.Poller,
+    mut requeue: Vec<u64>,
+) needs { std.sys.Poll } {
+    peer.alive = false
+    if use_poller { deregister_quiet(mut poller, peer.fd) }
+    peer.buf = PeerBuf.new()
+    for h in peer.in_flight {
+        requeue.push(h)
+    }
+    peer.in_flight.clear()
+}
+
 priv fn remove_in_flight(mut in_flight: Vec<u64>, h: u64) {
     let idx = 0u64
     let found = false
@@ -424,11 +439,13 @@ priv fn maybe_throttle_hot_limit(
     for seg in chainstate.utxo.segments {
         cold_bytes = cold_bytes + seg.map.len()
     }
-    let cap_from_ram = ((total_mb * 35u64) / 100u64) * 1_048_576u64
-    let boost_limit = if base_limit * 3u64 < cap_from_ram { base_limit * 3u64 } else { cap_from_ram }
+    let cap_from_ram = ((total_mb * 25u64) / 100u64) * 1_048_576u64
+    let max_boost_abs = 3u64 * 1_073_741_824u64 // 3 GiB hard ceiling (safe inside 22G containers on 64G hosts)
+    let ram_capped = if cap_from_ram < max_boost_abs { cap_from_ram } else { max_boost_abs }
+    let boost_limit = if base_limit * 2u64 < ram_capped { base_limit * 2u64 } else { ram_capped }
     let cur = chainstate.utxo.hot_bytes_limit
-    if cold_bytes < 2u64 * 1_073_741_824u64
-        && avail_mb * 100u64 >= total_mb * 40u64
+    if cold_bytes < 1_073_741_824u64
+        && avail_mb * 100u64 >= total_mb * 50u64
         && boost_limit > cur
     {
         chainstate.utxo.hot_bytes_limit = boost_limit
@@ -437,7 +454,7 @@ priv fn maybe_throttle_hot_limit(
         std.sys.Stdio.write_out(
             "[ibd] adaptive RAM boost (cold=${cold_mb} MiB, avail=${avail_mb}/${total_mb} MiB): hot_bytes_limit -> ${mb} MiB\n"
         )?
-    } else if cold_bytes >= 4u64 * 1_073_741_824u64 && cur > base_limit {
+    } else if cold_bytes >= 2u64 * 1_073_741_824u64 && cur > base_limit {
         chainstate.utxo.hot_bytes_limit = base_limit
         let mb = base_limit / 1_048_576u64
         let cold_mb = cold_bytes / 1_048_576u64
@@ -1110,12 +1127,7 @@ priv fn ibd_sync_multi_core(
                 && now_ns > peers[i].last_recv_ns
                 && (now_ns - peers[i].last_recv_ns) > stall_limit
             {
-                peers[i].alive = false
-                if use_poller { deregister_quiet(mut poller, peers[i].fd) }
-                for h in peers[i].in_flight {
-                    requeue.push(h)
-                }
-                peers[i].in_flight.clear()
+                retire_ibd_peer(mut peers[i], use_poller, mut poller, mut requeue)
                 continue
             }
             alive_count = alive_count + 1u64
@@ -1175,12 +1187,7 @@ priv fn ibd_sync_multi_core(
             let avg_del = sum_del / alive_count
             if avg_del >= 4u64 && min_del * 5u64 < avg_del * 2u64 {
                 if slow_idx is .Some(si) {
-                    peers[si].alive = false
-                    if use_poller { deregister_quiet(mut poller, peers[si].fd) }
-                    for h in peers[si].in_flight {
-                        requeue.push(h)
-                    }
-                    peers[si].in_flight.clear()
+                    retire_ibd_peer(mut peers[si], use_poller, mut poller, mut requeue)
                     alive_count = alive_count - 1u64
                     force_topup = true
                     if cfg.progress_every > 0u64 {
@@ -1260,7 +1267,19 @@ priv fn ibd_sync_multi_core(
                             std.sys.Net.close_quiet(move new_fd)
                             continue
                         }
-                        let new_idx = peers.len()
+                        // Reuse the first dead slot (closing its old FD immediately) so `peers`
+                        // never grows unboundedly or leaks FDs/PeerBufs across peer rotations.
+                        let reuse_slot: Option<u64> = .None
+                        for ri in 0u64..peers.len() {
+                            if !peers[ri].alive {
+                                reuse_slot = .Some(ri)
+                                break
+                            }
+                        }
+                        let new_idx = match reuse_slot {
+                            .Some(ri) => ri,
+                            .None => peers.len(),
+                        }
                         let reg_ok = if use_poller {
                             try {
                                 std.sys.Poll.register_fd(mut poller, new_fd.borrow(), std.sys.Token { raw: new_idx }, interest)?
@@ -1272,7 +1291,7 @@ priv fn ibd_sync_multi_core(
                             true
                         }
                         if reg_ok {
-                            peers.push_linear(PeerSlot {
+                            let new_slot = PeerSlot {
                                 fd: move new_fd,
                                 buf: move new_buf,
                                 addr: .Some(candidate_addrs[idx]),
@@ -1282,7 +1301,16 @@ priv fn ibd_sync_multi_core(
                                 start_height: ver.start_height,
                                 services: ver.services,
                                 blocks_delivered: 0u64,
-                            })
+                            }
+                            if reuse_slot is .Some(ri) {
+                                let old_slot = std.mem.replace(mut peers[ri], move new_slot)
+                                close_peer_slot(move old_slot)
+                                if ri < peer_prev_delivered.len() { peer_prev_delivered[ri] = 0u64 }
+                                if ri < peer_hedge_strikes.len() { peer_hedge_strikes[ri] = 0u64 }
+                                if ri < peer_strike_reset_at.len() { peer_strike_reset_at[ri] = 0u64 }
+                            } else {
+                                peers.push_linear(move new_slot)
+                            }
                             added = added + 1u64
                             alive_count = alive_count + 1u64
                         } else {
@@ -1400,10 +1428,7 @@ priv fn ibd_sync_multi_core(
                     let _ = hash_to_height.insert(uint.U256.from_le_bytes(active_path[h]), h)
                 }
             } else {
-                peers[i].alive = false
-                if use_poller { deregister_quiet(mut poller, peers[i].fd) }
-                for h in peers[i].in_flight { requeue.push(h) }
-                peers[i].in_flight.clear()
+                retire_ibd_peer(mut peers[i], use_poller, mut poller, mut requeue)
                 for h in batch { requeue.push(h) }
             }
         }
@@ -1826,12 +1851,7 @@ priv fn ibd_sync_multi_core(
                     peer_hedge_strikes[oi] = peer_hedge_strikes[oi] + 1u64
                     peer_strike_reset_at[oi] = peers[oi].blocks_delivered + 100u64
                     if peer_hedge_strikes[oi] >= 3u64 && alive_count > 1u64 {
-                        peers[oi].alive = false
-                        if use_poller { deregister_quiet(mut poller, peers[oi].fd) }
-                        for h in peers[oi].in_flight {
-                            requeue.push(h)
-                        }
-                        peers[oi].in_flight.clear()
+                        retire_ibd_peer(mut peers[oi], use_poller, mut poller, mut requeue)
                         alive_count = alive_count - 1u64
                         if cfg.progress_every > 0u64 {
                             std.sys.Stdio.write_out(
@@ -2005,10 +2025,7 @@ priv fn ibd_sync_multi_core(
                 }
             }
             if !still_open || parse_failed {
-                peers[pi].alive = false
-                if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
-                for h in peers[pi].in_flight { requeue.push(h) }
-                peers[pi].in_flight.clear()
+                retire_ibd_peer(mut peers[pi], use_poller, mut poller, mut requeue)
             }
         }
         }

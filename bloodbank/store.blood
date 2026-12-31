@@ -2216,11 +2216,16 @@ pub fn GenUtxoStore.flush_defer_compact(
     let has_bg = !store.compacting_ids.is_empty()
     let new_puts = Vec.new<KeyedEntry>()
     let prev_hot_len = store.hot.len()
-    let next_hot_cap = if prev_hot_len > 1024u64 { (prev_hot_len * 5u64) / 4u64 } else { 0u64 }
-    let old_hot = std.mem.replace(mut store.hot, ShardedHotMap.with_capacity(next_hot_cap))
+    let raw_next_cap = if prev_hot_len > 1024u64 { (prev_hot_len * 5u64) / 4u64 } else { 0u64 }
+    let limit_cap = if store.hot_bytes_limit > 0u64 { store.hot_bytes_limit / 160u64 } else { raw_next_cap }
+    let next_hot_cap = if raw_next_cap > limit_cap { limit_cap } else { raw_next_cap }
     store.hot_bytes = 0u64
-    for shard in move old_hot.shards {
-    for (key, delta) in move shard.into_entries() {
+    {
+        // Swap in an empty ShardedHotMap first so `old_hot` is completely drained and freed
+        // before `write_cold_segment` or pre-sizing the next `store.hot` (eliminates 2.25x flush spike).
+        let old_hot = std.mem.replace(mut store.hot, ShardedHotMap.new())
+        for shard in move old_hot.shards {
+        for (key, delta) in move shard.into_entries() {
         match move delta {
             HotDelta.Spent { seg_id, slot } => {
                 // Fast O(1) path: flip bit directly in the known segment/slot (zero binary searches).
@@ -2288,24 +2293,34 @@ pub fn GenUtxoStore.flush_defer_compact(
                 }
             },
         }
-    }
+        }
+        }
     }
 
-    for i in 0u64..store.segments.len() {
+    // Crash safety: write the new cold segment (`seg_new.bin` + `seg_new.bits`) FIRST,
+    // before mutating any existing segment's `.bits` file on disk. If the process is killed
+    // (e.g. OOM SIGKILL) during `write_cold_segment`, `MANIFEST` and all existing `.bits`
+    // files remain 100% consistent at the previous flushed tip!
+    let prev_seg_count = store.segments.len()
+    if !new_puts.is_empty() {
+        let seg_id = store.next_seg_id
+        store.next_seg_id = store.next_seg_id + 1u64
+        let build_bloom = prev_seg_count > 0u64
+        let seg = write_cold_segment(store.dir, seg_id, mut new_puts, build_bloom)?
+        store.segments.push_linear(move seg)
+    }
+    new_puts.clear()
+    if next_hot_cap > 0u64 {
+        store.hot = ShardedHotMap.with_capacity(next_hot_cap)
+    }
+
+    for i in 0u64..prev_seg_count {
         if dirty_seg[i] {
             std.sys.Fs.write_atomic(
                 seg_bits_path(store.dir, store.segments[i].id),
                 store.segments[i].spent_bits.view_of(),
             )?
         }
-    }
-
-    if !new_puts.is_empty() {
-        let seg_id = store.next_seg_id
-        store.next_seg_id = store.next_seg_id + 1u64
-        let build_bloom = !store.segments.is_empty()
-        let seg = write_cold_segment(store.dir, seg_id, mut new_puts, build_bloom)?
-        store.segments.push_linear(move seg)
     }
 
     store.tip_hash = tip_hash
