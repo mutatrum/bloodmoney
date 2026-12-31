@@ -1004,6 +1004,264 @@ pub fn run_sh_compaction_job(
     run_sh_compaction_job_cancellable(job, never)?
 }
 
+priv fn merge_tx_partition_v4(
+    dir: str,
+    merge_segs: [ShColdSeg],
+    p: u64,
+    orphaned: [(u32, u32)],
+    out_fd: std.os.Fd,
+    cursor: u64,
+) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = merge_segs.len
+    let src_bufs = Vec.with_capacity<Vec<u8>>(n)
+    let src_lens = Vec.with_capacity<u64>(n)
+    let total_est = 0u64
+    for si in 0u64..n {
+        let sfd = std.sys.Fs.open(sh_seg_path(dir, merge_segs[si].id), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move sfd)
+        let (poff, count) = read_part_dir_entry(sfd, p, false)
+        if count == 0u64 { continue }
+        let bb_buf = std.bytes.Bytes.with_capacity(4u64)
+        let _ = std.sys.Fs.read_at(sfd, poff, 4u64, mut bb_buf)?
+        let bbits = read_u32_at(bb_buf.view_of(), 0u64).to_u64()
+        let dir_bytes = 4u64 + ((1u64 << bbits) + 1u64) * 4u64
+        let pbytes = count * TX_SLOT_LEN
+        let buf = std.bytes.Bytes.with_capacity(pbytes)
+        let got = std.sys.Fs.read_at(sfd, poff + dir_bytes, pbytes, mut buf)?
+        let got_recs = got / TX_SLOT_LEN
+        if got_recs > 0u64 {
+            src_bufs.push(buf.into_vec())
+            src_lens.push(got_recs)
+            total_est = total_est + got_recs
+        }
+    }
+    if total_est == 0u64 { return (0u64, 0u64, cursor) }
+
+    let ns = src_bufs.len()
+    let cursors = Vec.with_capacity<u64>(ns)
+    for _ in 0u64..ns { cursors.push(0u64) }
+
+    let out_recs = std.bytes.Bytes.with_capacity(total_est * TX_SLOT_LEN)
+    let written = 0u64
+    loop {
+        let best_si = ns
+        let best_p8 = 0u64
+        let best_tn = 0u32
+        for si in 0u64..ns {
+            let ci = cursors[si]
+            if ci >= src_lens[si] { continue }
+            let base = ci * TX_SLOT_LEN
+            let sb = src_bufs[si].view_of()
+            let p8 = read_u64_at(sb, base)
+            let tn = read_u32_at(sb, base + 8u64)
+            if best_si == ns || p8 < best_p8 || (p8 == best_p8 && tn < best_tn) {
+                best_si = si
+                best_p8 = p8
+                best_tn = tn
+            }
+        }
+        if best_si == ns { break }
+        cursors[best_si] = cursors[best_si] + 1u64
+        if !is_orphaned(orphaned, best_tn) {
+            out_recs.push_u64_le(best_p8)
+            out_recs.push_u32_le(best_tn)
+            written = written + 1u64
+        }
+    }
+    if written == 0u64 { return (0u64, 0u64, cursor) }
+
+    let bbits = choose_sh_bucket_bits(written)
+    let nbuckets = 1u64 << bbits
+    let counts = Vec.with_capacity<u32>(nbuckets)
+    for _ in 0u64..nbuckets { counts.push(0u32) }
+    let rv = out_recs.view_of()
+    for i in 0u64..written {
+        let b = bucket_of_lo64(read_u64_at(rv, i * TX_SLOT_LEN), bbits)
+        counts[b] = counts[b] + 1u32
+    }
+    let dir_bytes = 4u64 + (nbuckets + 1u64) * 4u64
+    let dir_buf = std.bytes.Bytes.with_capacity(dir_bytes)
+    dir_buf.push_u32_le(bbits.to_u32())
+    let acc = 0u32
+    for b in 0u64..nbuckets {
+        dir_buf.push_u32_le(acc)
+        acc = acc + counts[b]
+    }
+    dir_buf.push_u32_le(acc)
+    std.sys.Fs.write_all(out_fd, dir_buf.view_of())?
+    std.sys.Fs.write_all(out_fd, rv)?
+    (cursor, written, cursor + dir_bytes + rv.len)
+}
+
+priv fn merge_sh_partition_v4(
+    dir: str,
+    merge_segs: [ShColdSeg],
+    p: u64,
+    orphaned: [(u32, u32)],
+    out_fd: std.os.Fd,
+    cursor: u64,
+) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = merge_segs.len
+    let rec_bufs = Vec.with_capacity<Vec<u8>>(n)
+    let post_bufs = Vec.with_capacity<Vec<u8>>(n)
+    let src_lens = Vec.with_capacity<u64>(n)
+    let total_est = 0u64
+    for si in 0u64..n {
+        let sfd = std.sys.Fs.open(sh_seg_path(dir, merge_segs[si].id), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move sfd)
+        let (poff, count) = read_part_dir_entry(sfd, p, true)
+        if count == 0u64 { continue }
+        let bb_buf = std.bytes.Bytes.with_capacity(4u64)
+        let _ = std.sys.Fs.read_at(sfd, poff, 4u64, mut bb_buf)?
+        let bbits = read_u32_at(bb_buf.view_of(), 0u64).to_u64()
+        let dir_bytes = 4u64 + ((1u64 << bbits) + 1u64) * 4u64
+        let pbytes = count * SH_V4_REC_LEN
+        let buf = std.bytes.Bytes.with_capacity(pbytes)
+        let got = std.sys.Fs.read_at(sfd, poff + dir_bytes, pbytes, mut buf)?
+        let got_recs = got / SH_V4_REC_LEN
+        if got_recs == 0u64 { continue }
+        let bv = buf.view_of()
+        let postings_base = poff + dir_bytes + pbytes
+        let max_rel_end = 0u64
+        for sl in 0u64..got_recs {
+            let payload = read_u64_at(bv, sl * SH_V4_REC_LEN + 12u64)
+            if (payload & SH_V4_EXT_FLAG) != 0u64 {
+                let rel_off = (payload >> 24u64) & 0x0000_007f_ffff_ffffu64
+                let blen = payload & 0x00ff_ffffu64
+                if rel_off + blen > max_rel_end { max_rel_end = rel_off + blen }
+            }
+        }
+        let pslab = std.bytes.Bytes.with_capacity(max_rel_end)
+        if max_rel_end > 0u64 {
+            let _ = std.sys.Fs.read_at(sfd, postings_base, max_rel_end, mut pslab)?
+        }
+        rec_bufs.push(buf.into_vec())
+        post_bufs.push(pslab.into_vec())
+        src_lens.push(got_recs)
+        total_est = total_est + got_recs
+    }
+    if total_est == 0u64 { return (0u64, 0u64, cursor) }
+
+    let ns = rec_bufs.len()
+    let cursors = Vec.with_capacity<u64>(ns)
+    for _ in 0u64..ns { cursors.push(0u64) }
+
+    let out_recs = std.bytes.Bytes.with_capacity(total_est * SH_V4_REC_LEN)
+    let out_postings = std.bytes.Bytes.new()
+    let merged_tnums = Vec.with_capacity<u32>(16u64)
+    let dec = Vec.with_capacity<u32>(16u64)
+    let written = 0u64
+
+    loop {
+        let has_any = false
+        let min_lo = 0u64
+        let min_hi = 0u32
+        for si in 0u64..ns {
+            let ci = cursors[si]
+            if ci >= src_lens[si] { continue }
+            let base = ci * SH_V4_REC_LEN
+            let rb = rec_bufs[si].view_of()
+            let lo = read_u64_at(rb, base)
+            let hi = read_u32_at(rb, base + 8u64)
+            if !has_any || lo < min_lo || (lo == min_lo && hi < min_hi) {
+                has_any = true
+                min_lo = lo
+                min_hi = hi
+            }
+        }
+        if !has_any { break }
+
+        merged_tnums.clear()
+        for si in 0u64..ns {
+            let ci = cursors[si]
+            if ci >= src_lens[si] { continue }
+            let base = ci * SH_V4_REC_LEN
+            let rb = rec_bufs[si].view_of()
+            if read_u64_at(rb, base) != min_lo || read_u32_at(rb, base + 8u64) != min_hi {
+                continue
+            }
+            cursors[si] = ci + 1u64
+            let payload = read_u64_at(rb, base + 12u64)
+            match decode_sh_v4_payload(payload, 0u64) {
+                ShHit.Inline1(t1) => {
+                    if !is_orphaned(orphaned, t1) {
+                        if merged_tnums.is_empty() || merged_tnums[merged_tnums.len() - 1u64] != t1 {
+                            merged_tnums.push(t1)
+                        }
+                    }
+                },
+                ShHit.Inline2(t1, t2) => {
+                    if !is_orphaned(orphaned, t1) {
+                        if merged_tnums.is_empty() || merged_tnums[merged_tnums.len() - 1u64] != t1 {
+                            merged_tnums.push(t1)
+                        }
+                    }
+                    if !is_orphaned(orphaned, t2) {
+                        if merged_tnums.is_empty() || merged_tnums[merged_tnums.len() - 1u64] != t2 {
+                            merged_tnums.push(t2)
+                        }
+                    }
+                },
+                ShHit.External { list_off, byte_len } => {
+                    let pv = post_bufs[si].view_of()
+                    let blen_u = byte_len.to_u64()
+                    if list_off + blen_u <= pv.len {
+                        dec.clear()
+                        decode_delta_postings(pv[list_off..(list_off + blen_u)], orphaned, mut dec)
+                        for tn in dec {
+                            if merged_tnums.is_empty() || merged_tnums[merged_tnums.len() - 1u64] != tn {
+                                merged_tnums.push(tn)
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if merged_tnums.is_empty() { continue }
+
+        let out_payload: u64 = if merged_tnums.len() == 1u64 && merged_tnums[0u64] <= SH_V4_MAX_INLINE_TX {
+            merged_tnums[0u64].to_u64()
+        } else if merged_tnums.len() == 2u64 && merged_tnums[0u64] <= SH_V4_MAX_INLINE_TX && merged_tnums[1u64] < 0xffff_ffffu32 {
+            merged_tnums[0u64].to_u64() | ((merged_tnums[1u64].to_u64() + 1u64) << 31u64)
+        } else {
+            let rel_off = out_postings.len()
+            encode_delta_postings(mut out_postings, merged_tnums.view_of())
+            let blen = out_postings.len() - rel_off
+            SH_V4_EXT_FLAG | ((rel_off & 0x0000_007f_ffff_ffffu64) << 24u64) | (blen & 0x00ff_ffffu64)
+        }
+        out_recs.push_u64_le(min_lo)
+        out_recs.push_u32_le(min_hi)
+        out_recs.push_u64_le(out_payload)
+        written = written + 1u64
+    }
+    if written == 0u64 { return (0u64, 0u64, cursor) }
+
+    let bbits = choose_sh_bucket_bits(written)
+    let nbuckets = 1u64 << bbits
+    let counts = Vec.with_capacity<u32>(nbuckets)
+    for _ in 0u64..nbuckets { counts.push(0u32) }
+    let rv = out_recs.view_of()
+    for i in 0u64..written {
+        let b = bucket_of_lo64(read_u64_at(rv, i * SH_V4_REC_LEN), bbits)
+        counts[b] = counts[b] + 1u32
+    }
+    let dir_bytes = 4u64 + (nbuckets + 1u64) * 4u64
+    let dir_buf = std.bytes.Bytes.with_capacity(dir_bytes)
+    dir_buf.push_u32_le(bbits.to_u32())
+    let acc = 0u32
+    for b in 0u64..nbuckets {
+        dir_buf.push_u32_le(acc)
+        acc = acc + counts[b]
+    }
+    dir_buf.push_u32_le(acc)
+    std.sys.Fs.write_all(out_fd, dir_buf.view_of())?
+    std.sys.Fs.write_all(out_fd, rv)?
+    if !out_postings.is_empty() {
+        std.sys.Fs.write_all(out_fd, out_postings.view_of())?
+    }
+    (cursor, written, cursor + dir_bytes + rv.len + out_postings.len())
+}
+
 /// Cancellable variant of `run_sh_compaction_job`: checks `cancel_flag.load(Acquire) != 0`
 /// between partitions so `SIGTERM` exits in < 2s cleanly with no orphaned `.tmp` file.
 pub fn run_sh_compaction_job_cancellable(
@@ -1019,6 +1277,16 @@ pub fn run_sh_compaction_job_cancellable(
     let sh_dir = Vec.with_capacity<(u64, u64)>(SH_NUM_PARTS)
     let cancelled = false
 
+    let all_v4 = true
+    for si in 0u64..n {
+        let sfd = std.sys.Fs.open(sh_seg_path(job.dir, job.merge_segs[si].id), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move sfd)
+        if !is_seg_v4(sfd) {
+            all_v4 = false
+            break
+        }
+    }
+
     {
         let out_fd = std.sys.Fs.open(tmp_p, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move out_fd)
@@ -1028,15 +1296,27 @@ pub fn run_sh_compaction_job_cancellable(
         let cursor = SH_SEG_FULL_HDR
 
         let total_txs = if max_tn > min_tn { (max_tn - min_tn).to_u64() } else { 0u64 }
-        let raw_tx_part = (total_txs / SH_NUM_PARTS) + 64u64
-        let est_tx_part = if raw_tx_part > 1_000_000u64 { 1_000_000u64 } else { raw_tx_part }
-        let est_sh_part = est_tx_part
+        let est_tx_part = (total_txs / SH_NUM_PARTS) + 64u64
+        let est_sh_part = ((total_txs * 5u64) / 4u64) / SH_NUM_PARTS + 64u64
 
         // Pass 1: Stream-merge tx_by_id one 1/64th partition at a time.
         for p in 0u64..SH_NUM_PARTS {
             if cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
                 cancelled = true
                 break
+            }
+            if all_v4 {
+                let (off, count, next_c) = merge_tx_partition_v4(
+                    job.dir,
+                    job.merge_segs.view_of(),
+                    p,
+                    job.orphaned_ranges.view_of(),
+                    out_fd,
+                    cursor,
+                )?
+                tx_dir.push((off, count))
+                cursor = next_c
+                continue
             }
             let part_tx = Map.with_capacity<u64, Vec<u32>>(est_tx_part)
             for si in 0u64..n {
@@ -1110,6 +1390,19 @@ pub fn run_sh_compaction_job_cancellable(
             if cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
                 cancelled = true
                 break
+            }
+            if all_v4 {
+                let (off, count, next_c) = merge_sh_partition_v4(
+                    job.dir,
+                    job.merge_segs.view_of(),
+                    p,
+                    job.orphaned_ranges.view_of(),
+                    out_fd,
+                    cursor,
+                )?
+                sh_dir.push((off, count))
+                cursor = next_c
+                continue
             }
             let part_sh = Map.with_capacity<uint.U256, Vec<u32>>(est_sh_part)
             for si in 0u64..n {
