@@ -1584,22 +1584,45 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
-            // Stage C: pipeline `ShIndex` onto a background worker when `batch_jobs.is_empty()`
-            // (below assumevalid, zero-copy move of `prechecked_blocks`), or index synchronously
-            // with precomputed txids right before handing `prechecked_blocks` to script workers.
-            if batch_jobs.is_empty() {
-                if shindex_enabled {
-                    let prev_sh_cjob = await_inflight_sh_index(
-                        sh_idx_res_ch,
-                        mut inflight_sh_index,
-                        mut pending_sh_index,
-                        mut shindex_opt,
-                    )?
-                    if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
-                        await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
-                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
+            // Stage C: run `ShIndex.index_block_ibd` (reusing precomputed txids, zero touched_seen)
+            // on the main thread so `ShIndex` hot-map allocations and `flush_hot_only()` frees stay
+            // in the same `std.rt` slab thread cache (avoiding cross-thread 1 MiB slab retention).
+            if shindex_enabled {
+                if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
+                    await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
+                    sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                }
+                if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                    let sync_err: Option<std.sys.IoError> = .None
+                    for bi in 0u64..prechecked_blocks.len() {
+                        let txids = Vec.with_capacity<[u8; 32]>(prechecked_blocks[bi].prechecks.len())
+                        for p in prechecked_blocks[bi].prechecks {
+                            txids.push(p.txid)
+                        }
+                        match try si.index_block_ibd(
+                            prechecked_blocks[bi].block,
+                            txids.view_of(),
+                            sh_heights[bi],
+                            sh_spent[bi].view_of(),
+                        ) {
+                            .Ok(_) => {},
+                            .Err(e) => {
+                                sync_err = .Some(e)
+                                break
+                            },
+                        }
                     }
-                    if move prev_sh_cjob is .Some(sjob) {
+                    let sh_job_opt: Option<btc.bloodbank.ShCompactionJob> = if (sync_err is .None) && pending_sh_compact.is_empty() {
+                        match try si.prepare_compaction_job() {
+                            .Ok(j) => j,
+                            .Err(_) => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    shindex_opt = .Some(move si)
+                    if sync_err is .Some(e) { fail e }
+                    if move sh_job_opt is .Some(sjob) {
                         sh_compact_done.store(0u64, std.sync.Ordering.Release)
                         let _ = sh_compact_work_ch.send(move sjob)
                         let shtask = fork {
@@ -1615,101 +1638,9 @@ priv fn ibd_sync_multi_core(
                         }
                         pending_sh_compact.push_linear(move shtask)
                     }
-                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-                        let can_compact = pending_sh_compact.is_empty()
-                        let _ = sh_idx_work_ch.send(ShIndexBatchJob {
-                            si: move si,
-                            blocks: move prechecked_blocks,
-                            heights: move sh_heights,
-                            spent: move sh_spent,
-                            can_prepare_compact: can_compact,
-                        })
-                        let sit = fork {
-                            if (try sh_idx_work_ch.recv()) is .Ok(job) {
-                                let res = run_sh_index_batch_job(move job)
-                                let _ = sh_idx_res_ch.send(move res)
-                            }
-                        }
-                        pending_sh_index.push_linear(move sit)
-                        inflight_sh_index = true
-                    }
                 }
-            } else {
-                if shindex_enabled {
-                    let prev_sh_cjob = await_inflight_sh_index(
-                        sh_idx_res_ch,
-                        mut inflight_sh_index,
-                        mut pending_sh_index,
-                        mut shindex_opt,
-                    )?
-                    if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
-                        await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
-                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
-                    }
-                    if move prev_sh_cjob is .Some(sjob) {
-                        sh_compact_done.store(0u64, std.sync.Ordering.Release)
-                        let _ = sh_compact_work_ch.send(move sjob)
-                        let shtask = fork {
-                            let r: Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>> = match try sh_compact_work_ch.recv() {
-                                .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job_cancellable(
-                                    sj,
-                                    sh_compact_cancel,
-                                )),
-                                .Err(_) => .None,
-                            }
-                            sh_compact_done.store(1u64, std.sync.Ordering.Release)
-                            r
-                        }
-                        pending_sh_compact.push_linear(move shtask)
-                    }
-                    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-                        let sync_err: Option<std.sys.IoError> = .None
-                        for bi in 0u64..prechecked_blocks.len() {
-                            let txids = Vec.with_capacity<[u8; 32]>(prechecked_blocks[bi].prechecks.len())
-                            for p in prechecked_blocks[bi].prechecks {
-                                txids.push(p.txid)
-                            }
-                            match try si.index_block_ibd(
-                                prechecked_blocks[bi].block,
-                                txids.view_of(),
-                                sh_heights[bi],
-                                sh_spent[bi].view_of(),
-                            ) {
-                                .Ok(_) => {},
-                                .Err(e) => {
-                                    sync_err = .Some(e)
-                                    break
-                                },
-                            }
-                        }
-                        let sh_job_opt: Option<btc.bloodbank.ShCompactionJob> = if (sync_err is .None) && pending_sh_compact.is_empty() {
-                            match try si.prepare_compaction_job() {
-                                .Ok(j) => j,
-                                .Err(_) => .None,
-                            }
-                        } else {
-                            .None
-                        }
-                        shindex_opt = .Some(move si)
-                        if sync_err is .Some(e) { fail e }
-                        if move sh_job_opt is .Some(sjob) {
-                            sh_compact_done.store(0u64, std.sync.Ordering.Release)
-                            let _ = sh_compact_work_ch.send(move sjob)
-                            let shtask = fork {
-                                let r: Option<Result<btc.bloodbank.ShCompactionResult, std.sys.IoError>> = match try sh_compact_work_ch.recv() {
-                                    .Ok(sj) => .Some(try btc.bloodbank.run_sh_compaction_job_cancellable(
-                                        sj,
-                                        sh_compact_cancel,
-                                    )),
-                                    .Err(_) => .None,
-                                }
-                                sh_compact_done.store(1u64, std.sync.Ordering.Release)
-                                r
-                            }
-                            pending_sh_compact.push_linear(move shtask)
-                        }
-                    }
-                }
+            }
+            if !batch_jobs.is_empty() {
                 // Keep up to `max_inflight_scripts` batches overlapping continuously in the
                 // work-stealing pool; `script_res_ch.recv()` unblocks as soon as ANY batch finishes
                 // (out-of-order completion, zero 8-block sync barrier).

@@ -1170,86 +1170,23 @@ priv fn apply_shard_chunk(move work: ShardChunkWork) -> ShardChunkResult {
     }
 }
 
-/// Applies per-shard hot UTXO mutations (`ops_by_shard.len() == 64`) in parallel across
-/// 4 worker threads (16 disjoint shards per worker, zero locks, zero `Map` cloning).
+/// Applies per-shard hot UTXO mutations (`ops_by_shard.len() == 64`) on the owning thread
+/// so `store.hot` allocations and `flush()` frees stay in the same `std.rt` slab thread cache
+/// (avoiding cross-thread `1 MiB` slab retention in Blood `0.0.25`).
 pub fn GenUtxoStore.apply_shard_ops_parallel(
     mut store: GenUtxoStore,
     move ops_by_shard: Vec<Vec<ShardOp>>,
 ) needs { std.tasks.Tasks } {
     if ops_by_shard.len() != HOT_SHARDS { return }
     let all_shards = std.mem.replace(mut store.hot.shards, Vec.new<Map<OutPointKey, HotDelta>>())
-    let work_ch = std.sync.Channel.new<ShardChunkWork>(4u64)
-    defer std.sync.Channel.release<ShardChunkWork>(move work_ch)
-    let res_ch = std.sync.Channel.new<ShardChunkResult>(4u64)
-    defer std.sync.Channel.release<ShardChunkResult>(move res_ch)
-
-    // Partition 64 shards + ops into 4 chunks of 16 and enqueue BEFORE forking
-    // (required for deadlock-free `Tasks.Deterministic`).
-    let s_chunks = Vec.with_capacity<Vec<Map<OutPointKey, HotDelta>>>(4u64)
-    let o_chunks = Vec.with_capacity<Vec<Vec<ShardOp>>>(4u64)
-    for _ in 0u64..4u64 {
-        s_chunks.push(Vec.with_capacity<Map<OutPointKey, HotDelta>>(16u64))
-        o_chunks.push(Vec.with_capacity<Vec<ShardOp>>(16u64))
-    }
-    let idx = 0u64
-    for m in move all_shards {
-        s_chunks[idx / 16u64].push(move m)
-        idx = idx + 1u64
-    }
-    let oidx = 0u64
-    for ov in move ops_by_shard {
-        o_chunks[oidx / 16u64].push(move ov)
-        oidx = oidx + 1u64
-    }
-    for ci in 0u64..4u64 {
-        let sc = std.mem.replace(mut s_chunks[ci], Vec.new<Map<OutPointKey, HotDelta>>())
-        let oc = std.mem.replace(mut o_chunks[ci], Vec.new<Vec<ShardOp>>())
-        let _ = work_ch.send(ShardChunkWork { chunk_idx: ci, shards: move sc, ops: move oc })
-    }
-
-    let done_chunks = Vec.with_capacity<Option<Vec<Map<OutPointKey, HotDelta>>>>(4u64)
-    for _ in 0u64..4u64 { done_chunks.push(.None) }
-    let tot_add_len = 0u64
-    let tot_sub_len = 0u64
-    let tot_add_bytes = 0u64
-    let tot_sub_bytes = 0u64
-
-    scope {
-        let tasks = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(4u64)
-        for _ in 0u64..4u64 {
-            let t = fork {
-                if (try work_ch.recv()) is .Ok(w) {
-                    let r = apply_shard_chunk(move w)
-                    let _ = res_ch.send(move r)
-                }
-            }
-            tasks.push_linear(move t)
-        }
-        for _ in 0u64..4u64 {
-            if (try res_ch.recv()) is .Ok(res) {
-                tot_add_len = tot_add_len + res.add_len
-                tot_sub_len = tot_sub_len + res.sub_len
-                tot_add_bytes = tot_add_bytes + res.add_bytes
-                tot_sub_bytes = tot_sub_bytes + res.sub_bytes
-                done_chunks[res.chunk_idx] = .Some(move res.shards)
-            }
-        }
-        for t in move tasks {
-            let _ = std.tasks.Task.join_ok(move t)
-        }
-    }
-
-    let rebuilt = Vec.with_capacity<Map<OutPointKey, HotDelta>>(HOT_SHARDS)
-    for ci in 0u64..4u64 {
-        if std.mem.replace(mut done_chunks[ci], .None) is .Some(cs_vec) {
-            for m in move cs_vec {
-                rebuilt.push(move m)
-            }
-        }
-    }
-    store.hot.shards = move rebuilt
-    store.hot.total_len = (store.hot.total_len + tot_add_len).saturating_sub(tot_sub_len)
-    store.hot_bytes = (store.hot_bytes + tot_add_bytes).saturating_sub(tot_sub_bytes)
+    let res = apply_shard_chunk(ShardChunkWork {
+        chunk_idx: 0u64,
+        shards: move all_shards,
+        ops: move ops_by_shard,
+    })
+    store.hot.shards = move res.shards
+    store.hot.total_len = (store.hot.total_len + res.add_len).saturating_sub(res.sub_len)
+    store.hot_bytes = (store.hot_bytes + res.add_bytes).saturating_sub(res.sub_bytes)
 }
 
 /// 64-way sharded hot UTXO map (partitioned by `txid.w0 & 63`).
