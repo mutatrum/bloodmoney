@@ -259,7 +259,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
     }
     let max_peers_cap = match max_peers_env {
         .Some(_) => max_peers, // respect explicit user bound
-        .None => 16u64,        // opinionated IBD auto-scaling up to 16 peers
+        .None => 24u64,        // opinionated IBD auto-scaling up to 24 peers
     }
     let live_max_peers = match max_peers_env {
         .Some(_) => max_peers,

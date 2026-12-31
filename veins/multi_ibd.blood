@@ -515,6 +515,753 @@ priv fn log_multi_ibd_progress(
 /// Handshakes all peers, syncs headers from the best peer, then downloads disjoint block
 /// windows across all alive peers in parallel (using `std.sys.Poll` on live OS sockets and
 /// direct non-blocking drains on `SimNet`).
+priv linear struct P2pDownloaderInit {
+    peers: Vec<PeerSlot>,
+    candidate_addrs: Vec<std.sys.SocketAddr>,
+    active_path: Vec<[u8; 32]>,
+    magic: [u8; 4],
+    chain_id: btc.bloodline.ChainId,
+    hdr_tip_height: i32,
+    nonce_base: u64,
+    peer_seq: u64,
+    need_full_history: bool,
+    target_peers: u64,
+    start_height: u64,
+    target_end: u64,
+    encode_compact: bool,
+    keep_raw_for_archive: bool,
+    cfg: IbdConfig,
+}
+
+priv fn close_downloader_init(move init: P2pDownloaderInit) needs { std.sys.Net } {
+    let P2pDownloaderInit {
+        peers,
+        candidate_addrs,
+        active_path,
+        magic,
+        chain_id,
+        hdr_tip_height,
+        nonce_base,
+        peer_seq,
+        need_full_history,
+        target_peers,
+        start_height,
+        target_end,
+        encode_compact,
+        keep_raw_for_archive,
+        cfg,
+    } = move init
+    let _ = candidate_addrs
+    let _ = active_path
+    let _ = magic
+    let _ = chain_id
+    let _ = hdr_tip_height
+    let _ = nonce_base
+    let _ = peer_seq
+    let _ = need_full_history
+    let _ = target_peers
+    let _ = start_height
+    let _ = target_end
+    let _ = encode_compact
+    let _ = keep_raw_for_archive
+    let _ = cfg
+    close_all_peers(move peers)
+}
+
+/// Dedicated P2P downloader thread: owns all peer sockets, `epoll`, `raw_reorder`, slow-peer
+/// rotation, peer auto-scaling, and adaptive hedging, continuously streaming contiguous
+/// 8-block `Vec<RawBlockWork>` batches into `ready_ch` so peer sockets stay 100% saturated
+/// even while the main thread is connecting blocks or flushing `utxo.hot`.
+priv fn run_p2p_downloader(
+    move init: P2pDownloaderInit,
+    ready_ch: std.sync.Channel<Vec<RawBlockWork>>,
+    err_ch: std.sync.Channel<Option<P2pError>>,
+    stop_flag: std.sync.Atomic<u64>,
+    alive_out: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let P2pDownloaderInit {
+        peers,
+        candidate_addrs,
+        active_path,
+        magic,
+        chain_id,
+        hdr_tip_height,
+        nonce_base,
+        peer_seq,
+        need_full_history,
+        target_peers,
+        start_height,
+        target_end,
+        encode_compact,
+        keep_raw_for_archive,
+        cfg,
+    } = move init
+    defer close_all_peers(move peers)
+
+    let use_poller = false
+    for i in 0u64..peers.len() {
+        if !peers[i].alive { continue }
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(peers[i].fd, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !nb_ok {
+            peers[i].alive = false
+            continue
+        }
+        if std.sys.Net.native_fd(peers[i].fd) is .Some(_) {
+            use_poller = true
+        }
+    }
+
+    let poller_res = try std.sys.Poll.open()
+    let poller = match move poller_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            let _ = err_ch.send(.Some(P2pError.UnexpectedEof))
+            ready_ch.close()
+            return
+        },
+    }
+    defer close_poller_quiet(mut poller)
+    if use_poller {
+        let interest = std.sys.Interest.of(.Readable)
+        for i in 0u64..peers.len() {
+            if peers[i].alive {
+                let reg_ok = try {
+                    std.sys.Poll.register_fd(mut poller, peers[i].fd.borrow(), std.sys.Token { raw: i }, interest)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !reg_ok { peers[i].alive = false }
+            }
+        }
+    }
+
+    let hash_to_height = Map.new<uint.U256, u64>()
+    let base_per_peer_win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
+    let max_reorder = base_per_peer_win * peers.len() * 2u64 + 64u64
+    let raw_reorder = Map.new<uint.U256, RawP2pFrame>()
+    let reorder_bytes = 0u64
+    let avg_blk_bytes = 1_048_576u64
+    let requeue = Vec.new<u64>()
+    let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
+
+    let target_emit = start_height
+    let next_assign = start_height
+    let start_ns = std.sys.Clock.now()
+    let head_wait_since_ns = start_ns
+    let ema_blk_wait_ns = 300_000_000u64
+    let hedge_cursor = 0u64
+    let dyn_target_peers = target_peers
+    let topup_cursor = target_peers
+    let last_topup_ns = start_ns
+    let last_rotate_ns = start_ns
+    let last_scale_ns = start_ns
+    let last_persist_ns = start_ns
+    let peer_prev_delivered = Vec.with_capacity<u64>(peers.len())
+    let peer_hedge_strikes = Vec.with_capacity<u64>(peers.len())
+    let peer_strike_reset_at = Vec.with_capacity<u64>(peers.len())
+    for _ in 0u64..peers.len() {
+        peer_prev_delivered.push(0u64)
+        peer_hedge_strikes.push(0u64)
+        peer_strike_reset_at.push(0u64)
+    }
+    let topup_dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let pending_emit: Option<Vec<RawBlockWork>> = .None
+    let exit_err: Option<P2pError> = .None
+
+    while stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+        if target_emit >= target_end && (pending_emit is .None) {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+
+        // 0. Flush any pending ready batch into `ready_ch` without blocking.
+        let emitted_any = false
+        loop {
+            if pending_emit is .None && target_emit < target_end {
+                let b = pop_decode_batch(
+                    mut raw_reorder,
+                    active_path.view_of(),
+                    mut target_emit,
+                    target_end,
+                    mut reorder_bytes,
+                    mut avg_blk_bytes,
+                    chain_id,
+                    encode_compact,
+                    keep_raw_for_archive,
+                )
+                if !b.is_empty() {
+                    let wait_ns = if now_ns > head_wait_since_ns { now_ns - head_wait_since_ns } else { 0u64 }
+                    if wait_ns < 5_000_000_000u64 {
+                        ema_blk_wait_ns = (ema_blk_wait_ns * 7u64 + wait_ns) / 8u64
+                    }
+                    head_wait_since_ns = now_ns
+                    pending_emit = .Some(move b)
+                }
+            }
+            if std.mem.replace(mut pending_emit, .None) is .Some(batch) {
+                match ready_ch.try_send(move batch) {
+                    .Ok(_) => {
+                        emitted_any = true
+                    },
+                    .Err(std.sync.SendError.Full(returned)) => {
+                        pending_emit = .Some(move returned)
+                        break
+                    },
+                    .Err(std.sync.SendError.Closed(_)) => {
+                        stop_flag.store(1u64, std.sync.Ordering.Release)
+                        break
+                    },
+                }
+            } else {
+                break
+            }
+        }
+        if stop_flag.load(std.sync.Ordering.Acquire) != 0u64 { break }
+        if target_emit >= target_end && (pending_emit is .None) { break }
+
+        // 1. Check for stalled peers and count alive peers.
+        let alive_count = 0u64
+        for i in 0u64..peers.len() {
+            if !peers[i].alive { continue }
+            let stall_limit = if peers[i].blocks_delivered == 0u64 {
+                10_000_000_000u64 // 10s fast eviction for unproven probe peers
+            } else {
+                PEER_STALL_TIMEOUT_NS
+            }
+            if !peers[i].in_flight.is_empty()
+                && now_ns > peers[i].last_recv_ns
+                && (now_ns - peers[i].last_recv_ns) > stall_limit
+            {
+                retire_ibd_peer(mut peers[i], use_poller, mut poller, mut requeue)
+                continue
+            }
+            alive_count = alive_count + 1u64
+        }
+        alive_out.store(alive_count, std.sync.Ordering.Release)
+
+        // 1a-pre. Opinionated IBD peer auto-scaling.
+        let force_topup = false
+        if cfg.max_peers_cap > dyn_target_peers
+            && candidate_addrs.len() > dyn_target_peers
+            && now_ns > last_scale_ns
+            && (now_ns - last_scale_ns) >= 30_000_000_000u64
+        {
+            let bytes_low = if cfg.reorder_budget_bytes > 0u64 {
+                reorder_bytes * 4u64 < cfg.reorder_budget_bytes
+            } else {
+                true
+            }
+            let count_low = raw_reorder.len() * 4u64 < max_reorder
+            if bytes_low && count_low && alive_count >= dyn_target_peers.saturating_sub(1u64) {
+                let next_tp = dyn_target_peers + 2u64
+                dyn_target_peers = if next_tp > cfg.max_peers_cap { cfg.max_peers_cap } else { next_tp }
+                force_topup = true
+                if cfg.progress_every > 0u64 {
+                    let _ = try {
+                        std.sys.Stdio.write_out(
+                            "[ibd] auto-scaling target peers to $dyn_target_peers (reorder=${raw_reorder.len()}/$max_reorder)\n"
+                        )?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                }
+            }
+            last_scale_ns = now_ns
+        }
+
+        // 1a. Adaptive slow-peer rotation.
+        if candidate_addrs.len() > dyn_target_peers
+            && alive_count >= 4u64
+            && now_ns > last_rotate_ns
+            && (now_ns - last_rotate_ns) >= 30_000_000_000u64
+        {
+            while peer_prev_delivered.len() < peers.len() {
+                peer_prev_delivered.push(0u64)
+            }
+            let sum_del = 0u64
+            let slow_idx: Option<u64> = .None
+            let min_del = 0xffff_ffff_ffff_ffffu64
+            for i in 0u64..peers.len() {
+                if !peers[i].alive { continue }
+                let cur_d = peers[i].blocks_delivered
+                let win_d = if cur_d >= peer_prev_delivered[i] { cur_d - peer_prev_delivered[i] } else { 0u64 }
+                peer_prev_delivered[i] = cur_d
+                sum_del = sum_del + win_d
+                if win_d < min_del {
+                    min_del = win_d
+                    slow_idx = .Some(i)
+                }
+            }
+            let avg_del = sum_del / alive_count
+            if avg_del >= 4u64 && min_del * 5u64 < avg_del * 2u64 {
+                if slow_idx is .Some(si) {
+                    retire_ibd_peer(mut peers[si], use_poller, mut poller, mut requeue)
+                    alive_count = alive_count - 1u64
+                    force_topup = true
+                    if cfg.progress_every > 0u64 {
+                        let _ = try {
+                            std.sys.Stdio.write_out(
+                                "[ibd] rotating slow peer #$si ($min_del blks vs avg $avg_del in 30s)\n"
+                            )?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+            }
+            last_rotate_ns = now_ns
+        }
+
+        // 1b. In-place peer top-up.
+        let topup_threshold = if dyn_target_peers >= 4u64 { dyn_target_peers - 2u64 } else { 1u64 }
+        let want_topup = candidate_addrs.len() > 0u64
+            && dyn_target_peers > 0u64
+            && (alive_count == 0u64
+                || force_topup
+                || (alive_count <= topup_threshold
+                    && now_ns > last_topup_ns
+                    && (now_ns - last_topup_ns) >= 15_000_000_000u64))
+        if want_topup {
+            let need_n = if dyn_target_peers > alive_count { dyn_target_peers - alive_count } else { 0u64 }
+            let added = 0u64
+            let tried = 0u64
+            let max_tries = if candidate_addrs.len() < need_n * 3u64 { candidate_addrs.len() } else { need_n * 3u64 }
+            let interest = std.sys.Interest.of(.Readable)
+            while added < need_n && tried < max_tries && stop_flag.load(std.sync.Ordering.Acquire) == 0u64 {
+                let idx = (topup_cursor + tried) % candidate_addrs.len()
+                tried = tried + 1u64
+                let already_conn = false
+                for pi in 0u64..peers.len() {
+                    if peers[pi].alive {
+                        if peers[pi].addr is .Some(pa) {
+                            if pa == candidate_addrs[idx] {
+                                already_conn = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if already_conn { continue }
+                let conn: Option<std.os.Fd> = try {
+                    let fd = std.sys.Net.connect(candidate_addrs[idx], .Some(topup_dial_timeout))?
+                    .Some(move fd)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let .Some(new_fd) = move conn else { continue }
+                let new_buf = PeerBuf.new()
+                let hs: Option<VersionPayload> = try {
+                    let v = handshake_timeout(
+                        new_fd,
+                        magic,
+                        mut new_buf,
+                        hdr_tip_height,
+                        nonce_base + peer_seq,
+                        cfg.now_unix.to_i64(),
+                        3_000_000_000u64,
+                    )?
+                    .Some(v)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                    P2pError.UnexpectedEof => .None,
+                    P2pError.BadMagic => .None,
+                    P2pError.BadChecksum => .None,
+                    P2pError.MalformedPayload => .None,
+                    P2pError.PayloadTooLarge { .. } => .None,
+                    P2pError.ProtocolViolation => .None,
+                }
+                peer_seq = peer_seq + 1u64
+                match hs {
+                    .Some(ver) => {
+                        if need_full_history && (ver.services & NODE_NETWORK_BIT) == 0u64 {
+                            std.sys.Net.close_quiet(move new_fd)
+                            continue
+                        }
+                        let reuse_slot: Option<u64> = .None
+                        for ri in 0u64..peers.len() {
+                            if !peers[ri].alive {
+                                reuse_slot = .Some(ri)
+                                break
+                            }
+                        }
+                        let new_idx = match reuse_slot {
+                            .Some(ri) => ri,
+                            .None => peers.len(),
+                        }
+                        let reg_ok = if use_poller {
+                            try {
+                                std.sys.Poll.register_fd(mut poller, new_fd.borrow(), std.sys.Token { raw: new_idx }, interest)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        } else {
+                            true
+                        }
+                        if reg_ok {
+                            let new_slot = PeerSlot {
+                                fd: move new_fd,
+                                buf: move new_buf,
+                                addr: .Some(candidate_addrs[idx]),
+                                alive: true,
+                                in_flight: Vec.new<u64>(),
+                                last_recv_ns: std.sys.Clock.now(),
+                                start_height: ver.start_height,
+                                services: ver.services,
+                                blocks_delivered: 0u64,
+                            }
+                            if reuse_slot is .Some(ri) {
+                                let old_slot = std.mem.replace(mut peers[ri], move new_slot)
+                                close_peer_slot(move old_slot)
+                                if ri < peer_prev_delivered.len() { peer_prev_delivered[ri] = 0u64 }
+                                if ri < peer_hedge_strikes.len() { peer_hedge_strikes[ri] = 0u64 }
+                                if ri < peer_strike_reset_at.len() { peer_strike_reset_at[ri] = 0u64 }
+                            } else {
+                                peers.push_linear(move new_slot)
+                            }
+                            added = added + 1u64
+                            alive_count = alive_count + 1u64
+                        } else {
+                            std.sys.Net.close_quiet(move new_fd)
+                        }
+                    },
+                    .None => {
+                        std.sys.Net.close_quiet(move new_fd)
+                    },
+                }
+            }
+            topup_cursor = (topup_cursor + tried) % candidate_addrs.len()
+            let post_topup_ns = std.sys.Clock.now()
+            last_topup_ns = post_topup_ns
+            for p_i in 0u64..peers.len() {
+                if peers[p_i].alive {
+                    peers[p_i].last_recv_ns = post_topup_ns
+                }
+            }
+            alive_out.store(alive_count, std.sync.Ordering.Release)
+            if added > 0u64 && cfg.progress_every > 0u64 {
+                let _ = try {
+                    std.sys.Stdio.write_out(
+                        "[ibd] topped up +$added peer(s) in-place (alive=$alive_count at height=$target_emit)\n"
+                    )?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+        }
+
+        if alive_count == 0u64 {
+            exit_err = .Some(P2pError.UnexpectedEof)
+            break
+        }
+
+        if now_ns > last_persist_ns && (now_ns - last_persist_ns) >= 60_000_000_000u64 {
+            persist_good_peers(cfg.peers_path, peers.view_of())
+            last_persist_ns = now_ns
+        }
+
+        // 2. Assign disjoint block windows to hungry peers.
+        let per_peer_win = if cfg.batch_window > 0u64 {
+            cfg.batch_window
+        } else if cfg.reorder_budget_bytes > 0u64 {
+            let eff_peers = if alive_count > 0u64 { alive_count } else { 1u64 }
+            let eff_blk = if avg_blk_bytes < 65_536u64 { 65_536u64 } else { avg_blk_bytes }
+            let w = cfg.reorder_budget_bytes / (eff_peers * 2u64 * eff_blk)
+            if w < 4u64 { 4u64 } else if w > 32u64 { 32u64 } else { w }
+        } else {
+            32u64
+        }
+        let refill_at = per_peer_win / 2u64
+        for i in 0u64..peers.len() {
+            if !peers[i].alive { continue }
+            let probe_mode = cfg.batch_window == 0u64 && peers.len() >= 4u64 && peers[i].blocks_delivered == 0u64
+            let peer_win = if probe_mode { 1u64 } else { per_peer_win }
+            let peer_refill = if probe_mode { 0u64 } else { refill_at }
+            if peers[i].in_flight.len() > peer_refill { continue }
+            if raw_reorder.len() >= max_reorder { break }
+            if cfg.reorder_budget_bytes > 0u64 && reorder_bytes >= cfg.reorder_budget_bytes { break }
+
+            let want_n = if peer_win > peers[i].in_flight.len() {
+                peer_win - peers[i].in_flight.len()
+            } else {
+                0u64
+            }
+            if want_n == 0u64 { continue }
+            let batch = Vec.with_capacity<u64>(want_n)
+            while batch.len() < want_n && !requeue.is_empty() {
+                match try requeue.pop() {
+                    .Ok(rh) => {
+                        if rh >= target_emit && rh < target_end {
+                            batch.push(rh)
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            while batch.len() < want_n
+                && next_assign < target_end
+                && next_assign < target_emit + max_reorder
+            {
+                batch.push(next_assign)
+                next_assign = next_assign + 1u64
+            }
+            if batch.is_empty() { continue }
+
+            let invs = Vec.with_capacity<InvVector>(batch.len())
+            for h in batch {
+                invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: active_path[h] })
+            }
+            let sent_ok = try {
+                send_msg(peers[i].fd, magic, P2pMessage.GetData(move invs))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if sent_ok {
+                if peers[i].in_flight.is_empty() {
+                    peers[i].last_recv_ns = now_ns
+                }
+                for h in batch {
+                    peers[i].in_flight.push(h)
+                    let _ = hash_to_height.insert(uint.U256.from_le_bytes(active_path[h]), h)
+                }
+            } else {
+                retire_ibd_peer(mut peers[i], use_poller, mut poller, mut requeue)
+                for h in batch { requeue.push(h) }
+            }
+        }
+
+        // 3. Adaptive head-of-line hedging at `target_emit` (only when not backpressured on `pending_emit`).
+        if !emitted_any && (pending_emit is .None) && target_emit < target_end {
+            let now_hedge = std.sys.Clock.now()
+            let adaptive_ns = ema_blk_wait_ns * 4u64
+            let clamped_ns = if adaptive_ns < HEAD_HEDGE_MIN_NS {
+                HEAD_HEDGE_MIN_NS
+            } else if adaptive_ns > HEAD_HEDGE_NS {
+                HEAD_HEDGE_NS
+            } else {
+                adaptive_ns
+            }
+            let eff_hedge_ns = if raw_reorder.len() >= 16u64 { clamped_ns } else { HEAD_HEDGE_NS }
+            let stall_dur_ns = if now_hedge > head_wait_since_ns { now_hedge - head_wait_since_ns } else { 0u64 }
+            if stall_dur_ns >= eff_hedge_ns {
+                while peer_hedge_strikes.len() < peers.len() {
+                    peer_hedge_strikes.push(0u64)
+                }
+                while peer_strike_reset_at.len() < peers.len() {
+                    peer_strike_reset_at.push(0u64)
+                }
+                let n_peers = peers.len()
+                let owner_idx: Option<u64> = .None
+                for oi in 0u64..n_peers {
+                    if !peers[oi].alive { continue }
+                    let owns = for fh in peers[oi].in_flight {
+                        if fh == target_emit { break true }
+                    } else {
+                        false
+                    }
+                    if owns {
+                        owner_idx = .Some(oi)
+                        break
+                    }
+                }
+                if stall_dur_ns >= HEAD_STRIKE_MIN_NS {
+                    if owner_idx is .Some(oi) {
+                        if peer_hedge_strikes[oi] > 0u64 && peers[oi].blocks_delivered >= peer_strike_reset_at[oi] {
+                            peer_hedge_strikes[oi] = 0u64
+                        }
+                        peer_hedge_strikes[oi] = peer_hedge_strikes[oi] + 1u64
+                        peer_strike_reset_at[oi] = peers[oi].blocks_delivered + 100u64
+                        if peer_hedge_strikes[oi] >= 3u64 && alive_count > 1u64 {
+                            retire_ibd_peer(mut peers[oi], use_poller, mut poller, mut requeue)
+                            alive_count = alive_count - 1u64
+                            if cfg.progress_every > 0u64 {
+                                let _ = try {
+                                    std.sys.Stdio.write_out(
+                                        "[ibd] evicting head-of-line stalling peer #$oi (${peer_hedge_strikes[oi]} hedge strikes)\n"
+                                    )?
+                                    true
+                                } catch { std.sys.IoError { .. } => false }
+                            }
+                        }
+                    }
+                }
+                for step in 0u64..n_peers {
+                    let pi = (hedge_cursor + step) % n_peers
+                    if !peers[pi].alive { continue }
+                    if owner_idx is .Some(oi) {
+                        if pi == oi && alive_count > 1u64 { continue }
+                    }
+                    let h_invs = Vec.with_capacity<InvVector>(1u64)
+                    h_invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: active_path[target_emit] })
+                    let ok_hedge = try {
+                        send_msg(peers[pi].fd, magic, P2pMessage.GetData(move h_invs))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if ok_hedge {
+                        let _ = hash_to_height.insert(uint.U256.from_le_bytes(active_path[target_emit]), target_emit)
+                        hedge_cursor = (pi + 1u64) % n_peers
+                        head_wait_since_ns = now_hedge
+                        break
+                    }
+                }
+            }
+        }
+
+        // 4. Wait for readable peers (10ms epoll timeout so pending_emit flushes promptly).
+        let to_poll = Vec.new<u64>()
+        if use_poller {
+            let _ = try {
+                std.sys.Poll.wait(mut poller, mut poll_events, .Some(10_000_000u64))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            for ev in poll_events {
+                if ev.token.raw < peers.len() {
+                    to_poll.push(ev.token.raw)
+                }
+            }
+        } else {
+            for i in 0u64..peers.len() {
+                if peers[i].alive { to_poll.push(i) }
+            }
+        }
+
+        for pi in to_poll {
+            if !peers[pi].alive { continue }
+            let still_open = fill_peer_nonblocking(mut peers[pi])
+            let parse_failed = false
+            loop {
+                let frame_opt = try {
+                    try_pop_raw_frame(magic, mut peers[pi].buf)?
+                } catch {
+                    P2pError.BadMagic => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.BadChecksum => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.MalformedPayload => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.PayloadTooLarge { .. } => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.UnexpectedEof => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.ProtocolViolation => {
+                        parse_failed = true
+                        .None
+                    },
+                }
+                let .Some(frame) = frame_opt else { break }
+                if frame.command == "block" {
+                    if frame.payload.len() < 80u64 {
+                        parse_failed = true
+                        break
+                    }
+                    let csum = btc.wire.sha256d(frame.payload.view_of())
+                    if csum[0u64] != frame.checksum[0u64]
+                        || csum[1u64] != frame.checksum[1u64]
+                        || csum[2u64] != frame.checksum[2u64]
+                        || csum[3u64] != frame.checksum[3u64]
+                    {
+                        parse_failed = true
+                        break
+                    }
+                    let hdr_hash = btc.wire.sha256d(frame.payload.view_of()[0u64..80u64])
+                    let bkey = uint.U256.from_le_bytes(hdr_hash)
+                    if hash_to_height.remove(bkey) is .Some(bh) {
+                        peers[pi].last_recv_ns = std.sys.Clock.now()
+                        peers[pi].blocks_delivered = peers[pi].blocks_delivered + 1u64
+                        remove_in_flight(mut peers[pi].in_flight, bh)
+                        if bh >= target_emit {
+                            let add_len = frame.payload.len()
+                            if raw_reorder.get_view(bkey) is .Some(old_f) {
+                                reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
+                            }
+                            let _ = raw_reorder.insert(bkey, move frame)
+                            reorder_bytes = reorder_bytes + add_len
+                        }
+                    }
+                    continue
+                }
+                let msg_opt: Option<P2pMessage> = try {
+                    let m = decode_raw_frame(frame)?
+                    .Some(m)
+                } catch {
+                    P2pError.BadMagic => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.BadChecksum => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.MalformedPayload => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.PayloadTooLarge { .. } => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.UnexpectedEof => {
+                        parse_failed = true
+                        .None
+                    },
+                    P2pError.ProtocolViolation => {
+                        parse_failed = true
+                        .None
+                    },
+                }
+                let .Some(msg) = msg_opt else { break }
+                match msg {
+                    P2pMessage.Ping(nonce) => {
+                        let _ = try {
+                            send_msg(peers[pi].fd, magic, P2pMessage.Pong(nonce))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    },
+                    P2pMessage.NotFound(invs) => {
+                        for inv in invs {
+                            let bkey = uint.U256.from_le_bytes(inv.hash)
+                            if hash_to_height.remove(bkey) is .Some(bh) {
+                                remove_in_flight(mut peers[pi].in_flight, bh)
+                                if bh >= target_emit {
+                                    requeue.push(bh)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if !still_open || parse_failed {
+                retire_ibd_peer(mut peers[pi], use_poller, mut poller, mut requeue)
+            }
+        }
+    }
+
+    persist_good_peers(cfg.peers_path, peers.view_of())
+    let _ = err_ch.send(exit_err)
+    ready_ch.close()
+}
+
 pub fn ibd_sync_multi_fds(
     move fds: Vec<std.os.Fd>,
     mut header_chain: btc.bloodline.HeaderChain,
@@ -893,51 +1640,6 @@ priv fn ibd_sync_multi_core(
         }
     }
 
-    // Switch all alive peers to non-blocking mode and optionally register them on epoll.
-    let use_poller = false
-    for i in 0u64..peers.len() {
-        if !peers[i].alive { continue }
-        let nb_ok = try {
-            std.sys.Net.set_nonblocking(peers[i].fd, true)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !nb_ok {
-            peers[i].alive = false
-            continue
-        }
-        if std.sys.Net.native_fd(peers[i].fd) is .Some(_) {
-            use_poller = true
-        }
-    }
-
-    let poller = std.sys.Poll.open()?
-    defer close_poller_quiet(mut poller)
-    if use_poller {
-        let interest = std.sys.Interest.of(.Readable)
-        for i in 0u64..peers.len() {
-            if peers[i].alive {
-                let reg_ok = try {
-                    std.sys.Poll.register_fd(mut poller, peers[i].fd.borrow(), std.sys.Token { raw: i }, interest)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if !reg_ok { peers[i].alive = false }
-            }
-        }
-    }
-
-    // Reverse hash -> height index for ONLY the active in-flight window (~10 KB instead of ~80 MiB).
-    let hash_to_height = Map.new<uint.U256, u64>()
-
-    let base_per_peer_win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
-    let max_reorder = base_per_peer_win * peers.len() * 2u64 + 64u64
-    let raw_reorder = Map.new<uint.U256, RawP2pFrame>()
-    let reorder_bytes = 0u64
-    let avg_blk_bytes = 1_048_576u64
-    let requeue = Vec.new<u64>()
     let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
         try {
             .Some(btc.bloodbank.BlockArchive.open_with_format(cfg.archive_dir, magic, 0u64, cfg.archive_format)?)
@@ -966,8 +1668,6 @@ priv fn ibd_sync_multi_core(
     } else {
         .None
     }
-    let poll_events = Vec.with_capacity<std.sys.PollEvent>(peers.len() + 4u64)
-
     let initial_alive = 0u64
     for i in 0u64..peers.len() {
         if peers[i].alive { initial_alive = initial_alive + 1u64 }
@@ -996,7 +1696,6 @@ priv fn ibd_sync_multi_core(
             std.sys.IoError { .. } => false,
         }
     }
-    let next_assign = next_height
     let blocks_connected = 0u64
     let total_txs = 0u64
     let total_ins = 0u64
@@ -1009,23 +1708,42 @@ priv fn ibd_sync_multi_core(
     let last_log_bytes = 0u64
     let base_hot_bytes_limit = chainstate.utxo.hot_bytes_limit
     let mem_throttled = false
-    let head_wait_since_ns = start_ns
-    let ema_blk_wait_ns = 300_000_000u64 // initial 300ms EMA -> 4x = 1.2s hedge
-    let hedge_cursor = 0u64
-    let dyn_target_peers = target_peers
-    let topup_cursor = target_peers
-    let last_topup_ns = start_ns
-    let last_rotate_ns = start_ns
-    let last_scale_ns = start_ns
-    let peer_prev_delivered = Vec.with_capacity<u64>(peers.len())
-    let peer_hedge_strikes = Vec.with_capacity<u64>(peers.len())
-    let peer_strike_reset_at = Vec.with_capacity<u64>(peers.len())
-    for _ in 0u64..peers.len() {
-        peer_prev_delivered.push(0u64)
-        peer_hedge_strikes.push(0u64)
-        peer_strike_reset_at.push(0u64)
+
+    // Dedicated P2P downloader thread channels (up to 4 pre-buffered 8-block batches = 32 blocks).
+    let archive_enabled = archive_opt is .Some(_)
+    let dl_init_ch = std.sync.Channel.new<P2pDownloaderInit>(1u64)
+    defer dl_init_ch.close_drain { move init => close_downloader_init(move init) }
+    let dl_ready_ch = std.sync.Channel.new<Vec<RawBlockWork>>(4u64)
+    defer std.sync.Channel.release<Vec<RawBlockWork>>(move dl_ready_ch)
+    let dl_err_ch = std.sync.Channel.new<Option<P2pError>>(1u64)
+    defer std.sync.Channel.release<Option<P2pError>>(move dl_err_ch)
+    let dl_stop = std.sync.Atomic.new<u64>(0u64)
+    let dl_alive = std.sync.Atomic.new<u64>(initial_alive)
+
+    let cand_vec = Vec.with_capacity<std.sys.SocketAddr>(candidate_addrs.len)
+    for ca in candidate_addrs { cand_vec.push(ca) }
+    let moved_peers = std.mem.replace(mut peers, Vec.new_linear<PeerSlot>())
+    match dl_init_ch.send(P2pDownloaderInit {
+        peers: move moved_peers,
+        candidate_addrs: move cand_vec,
+        active_path: active_path.clone(),
+        magic,
+        chain_id,
+        hdr_tip_height: header_chain.tip_height().to_i32(),
+        nonce_base,
+        peer_seq,
+        need_full_history,
+        target_peers,
+        start_height: target_connect,
+        target_end,
+        encode_compact: (cfg.archive_format is btc.bloodbank.ArchiveFormat.Compact) && archive_enabled,
+        keep_raw_for_archive: archive_enabled,
+        cfg: cfg.clone(),
+    }) {
+        .Ok(_) => {},
+        .Err(std.sync.SendError.Full(x)) => close_downloader_init(move x),
+        .Err(std.sync.SendError.Closed(x)) => close_downloader_init(move x),
     }
-    let topup_dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
 
     // Allow up to 4 overlapping script-verification batches in the work-stealing pool so
     // workers steal from Batch N+1 while Batch N's straggler finishes (eliminating 8-block
@@ -1057,7 +1775,6 @@ priv fn ibd_sync_multi_core(
     let decode_res_ch = std.sync.Channel.new<Vec<Result<DecodedBatchBlock, BatchDecodeErr>>>(1u64)
     defer std.sync.Channel.release<Vec<Result<DecodedBatchBlock, BatchDecodeErr>>>(move decode_res_ch)
     let inflight_decode = false
-    let target_decode = target_connect
 
     // Stage C: 1-batch overlapped `ShIndex` indexing worker so Batch N's Electrum scripthash
     // hashing + hot-map writes + `flush_hot_only` overlap with Batch N+1's `connect_block`.
@@ -1069,6 +1786,19 @@ priv fn ibd_sync_multi_core(
     let inflight_sh_index = false
 
     scope {
+        let dl_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        defer {
+            dl_stop.store(1u64, std.sync.Ordering.Release)
+            dl_ready_ch.close()
+            drain_unit_tasks(move dl_tasks)
+        }
+        let dl_t = fork {
+            if (try dl_init_ch.recv()) is .Ok(init) {
+                run_p2p_downloader(move init, dl_ready_ch, dl_err_ch, dl_stop, dl_alive)
+            }
+        }
+        dl_tasks.push_linear(move dl_t)
+
         let pending_decode = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
         defer drain_unit_tasks(move pending_decode)
         let pending_sh_index = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
@@ -1083,6 +1813,8 @@ priv fn ibd_sync_multi_core(
         while target_connect < target_end {
             // Check cooperative shutdown signal (SIGINT / SIGTERM).
             if ShutdownSignal.requested() is .Some(sig) {
+                dl_stop.store(1u64, std.sync.Ordering.Release)
+                dl_ready_ch.close()
                 sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
                 std.sys.Stdio.write_out("[ibd] received $sig; awaiting in-flight work and flushing UTXO state...\n")?
                 await_discard_decode(decode_res_ch, mut inflight_decode, mut pending_decode)
@@ -1098,7 +1830,6 @@ priv fn ibd_sync_multi_core(
                 await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
                 sh_compact_done.store(0u64, std.sync.Ordering.Release)
                 let _ = chainstate.flush_defer_compact()?
-                persist_good_peers(cfg.peers_path, peers.view_of())
                 break
             }
             // Non-blocking check: if a background compaction finished, install it atomically now.
@@ -1113,350 +1844,33 @@ priv fn ibd_sync_multi_core(
                 await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
                 sh_compact_done.store(0u64, std.sync.Ordering.Release)
             }
-        let now_ns = std.sys.Clock.now()
 
-        // 1. Check for stalled peers and count alive peers.
-        let alive_count = 0u64
-        for i in 0u64..peers.len() {
-            if !peers[i].alive { continue }
-            let stall_limit = if peers[i].blocks_delivered == 0u64 {
-                10_000_000_000u64 // 10s fast eviction for unproven probe peers
-            } else {
-                PEER_STALL_TIMEOUT_NS
-            }
-            if !peers[i].in_flight.is_empty()
-                && now_ns > peers[i].last_recv_ns
-                && (now_ns - peers[i].last_recv_ns) > stall_limit
-            {
-                retire_ibd_peer(mut peers[i], use_poller, mut poller, mut requeue)
-                continue
-            }
-            alive_count = alive_count + 1u64
-        }
-
-        // 1a-pre. Opinionated IBD peer auto-scaling: when `cfg.max_peers_cap > dyn_target_peers`
-        // and `raw_reorder` is < 25% full for 30s, scale `dyn_target_peers` up by +2.
-        let force_topup = false
-        if cfg.max_peers_cap > dyn_target_peers
-            && candidate_addrs.len > dyn_target_peers
-            && now_ns > last_scale_ns
-            && (now_ns - last_scale_ns) >= 30_000_000_000u64
-        {
-            let bytes_low = if cfg.reorder_budget_bytes > 0u64 {
-                reorder_bytes * 4u64 < cfg.reorder_budget_bytes
-            } else {
-                true
-            }
-            let count_low = raw_reorder.len() * 4u64 < max_reorder
-            if bytes_low && count_low && alive_count >= dyn_target_peers.saturating_sub(1u64) {
-                let next_tp = dyn_target_peers + 2u64
-                dyn_target_peers = if next_tp > cfg.max_peers_cap { cfg.max_peers_cap } else { next_tp }
-                force_topup = true
-                if cfg.progress_every > 0u64 {
-                    std.sys.Stdio.write_out(
-                        "[ibd] auto-scaling target peers to $dyn_target_peers (reorder=${raw_reorder.len()}/$max_reorder)\n"
-                    )?
+            // Stage A: pull the next contiguous 8-block batch from the dedicated P2P downloader
+            // thread and decode + BMB1-encode in a background `par_map` overlapping with Stage B.
+            if !inflight_decode {
+                let dl_closed = false
+                let raw_batch = dl_ready_ch.recv_timeout(50_000_000u64).unwrap_or_else { move e =>
+                    if e is std.sync.RecvTimeoutError.Closed { dl_closed = true }
+                    Vec.new<RawBlockWork>()
                 }
-            }
-            last_scale_ns = now_ns
-        }
-
-        // 1a. Adaptive slow-peer rotation: every 30s, if untried candidates exist and the
-        // slowest alive peer delivered < 40% of the pool average, evict it so 1b replaces it.
-        if candidate_addrs.len > dyn_target_peers
-            && alive_count >= 4u64
-            && now_ns > last_rotate_ns
-            && (now_ns - last_rotate_ns) >= 30_000_000_000u64
-        {
-            while peer_prev_delivered.len() < peers.len() {
-                peer_prev_delivered.push(0u64)
-            }
-            let sum_del = 0u64
-            let slow_idx: Option<u64> = .None
-            let min_del = 0xffff_ffff_ffff_ffffu64
-            for i in 0u64..peers.len() {
-                if !peers[i].alive { continue }
-                let cur_d = peers[i].blocks_delivered
-                let win_d = if cur_d >= peer_prev_delivered[i] { cur_d - peer_prev_delivered[i] } else { 0u64 }
-                peer_prev_delivered[i] = cur_d
-                sum_del = sum_del + win_d
-                if win_d < min_del {
-                    min_del = win_d
-                    slow_idx = .Some(i)
-                }
-            }
-            let avg_del = sum_del / alive_count
-            if avg_del >= 4u64 && min_del * 5u64 < avg_del * 2u64 {
-                if slow_idx is .Some(si) {
-                    retire_ibd_peer(mut peers[si], use_poller, mut poller, mut requeue)
-                    alive_count = alive_count - 1u64
-                    force_topup = true
-                    if cfg.progress_every > 0u64 {
-                        std.sys.Stdio.write_out(
-                            "[ibd] rotating slow peer #$si ($min_del blks vs avg $avg_del in 30s)\n"
-                        )?
+                if dl_closed {
+                    await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
+                    await_and_apply_compact(mut pending_compact, mut chainstate)?
+                    compact_done.store(0u64, std.sync.Ordering.Release)
+                    await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
+                    sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                    if blocks_connected > 0u64 {
+                        let _ = chainstate.flush_defer_compact()?
                     }
-                }
-            }
-            last_rotate_ns = now_ns
-        }
-
-        // 1b. In-place peer top-up: when alive peers drop to <= target_peers-2 (or 0, or after rotation),
-        // dial replacement peers and register them on the existing `poller` WITHOUT closing
-        // healthy peers or discarding `raw_reorder`.
-        let topup_threshold = if dyn_target_peers >= 4u64 { dyn_target_peers - 2u64 } else { 1u64 }
-        let want_topup = candidate_addrs.len > 0u64
-            && dyn_target_peers > 0u64
-            && (alive_count == 0u64
-                || force_topup
-                || (alive_count <= topup_threshold
-                    && now_ns > last_topup_ns
-                    && (now_ns - last_topup_ns) >= 15_000_000_000u64))
-        if want_topup {
-            let need_n = if dyn_target_peers > alive_count { dyn_target_peers - alive_count } else { 0u64 }
-            let added = 0u64
-            let tried = 0u64
-            let max_tries = if candidate_addrs.len < need_n * 3u64 { candidate_addrs.len } else { need_n * 3u64 }
-            let interest = std.sys.Interest.of(.Readable)
-            while added < need_n && tried < max_tries {
-                let idx = (topup_cursor + tried) % candidate_addrs.len
-                tried = tried + 1u64
-                let already_conn = false
-                for pi in 0u64..peers.len() {
-                    if peers[pi].alive {
-                        if peers[pi].addr is .Some(pa) {
-                            if pa == candidate_addrs[idx] {
-                                already_conn = true
-                                break
-                            }
-                        }
+                    if dl_err_ch.try_recv() is .Ok(.Some(e)) {
+                        fail e
                     }
+                    if target_connect < target_end {
+                        fail P2pError.UnexpectedEof
+                    }
+                    break
                 }
-                if already_conn { continue }
-                let conn: Option<std.os.Fd> = try {
-                    let fd = std.sys.Net.connect(candidate_addrs[idx], .Some(topup_dial_timeout))?
-                    .Some(move fd)
-                } catch {
-                    std.sys.IoError { .. } => .None,
-                }
-                let .Some(new_fd) = move conn else { continue }
-                let new_buf = PeerBuf.new()
-                let hs: Option<VersionPayload> = try {
-                    let v = handshake_timeout(
-                        new_fd,
-                        magic,
-                        mut new_buf,
-                        header_chain.tip_height().to_i32(),
-                        nonce_base + peer_seq,
-                        cfg.now_unix.to_i64(),
-                        3_000_000_000u64,
-                    )?
-                    .Some(v)
-                } catch {
-                    std.sys.IoError { .. } => .None,
-                    P2pError.UnexpectedEof => .None,
-                    P2pError.BadMagic => .None,
-                    P2pError.BadChecksum => .None,
-                    P2pError.MalformedPayload => .None,
-                    P2pError.PayloadTooLarge { .. } => .None,
-                    P2pError.ProtocolViolation => .None,
-                }
-                peer_seq = peer_seq + 1u64
-                match hs {
-                    .Some(ver) => {
-                        if need_full_history && (ver.services & NODE_NETWORK_BIT) == 0u64 {
-                            std.sys.Net.close_quiet(move new_fd)
-                            continue
-                        }
-                        // Reuse the first dead slot (closing its old FD immediately) so `peers`
-                        // never grows unboundedly or leaks FDs/PeerBufs across peer rotations.
-                        let reuse_slot: Option<u64> = .None
-                        for ri in 0u64..peers.len() {
-                            if !peers[ri].alive {
-                                reuse_slot = .Some(ri)
-                                break
-                            }
-                        }
-                        let new_idx = match reuse_slot {
-                            .Some(ri) => ri,
-                            .None => peers.len(),
-                        }
-                        let reg_ok = if use_poller {
-                            try {
-                                std.sys.Poll.register_fd(mut poller, new_fd.borrow(), std.sys.Token { raw: new_idx }, interest)?
-                                true
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                            }
-                        } else {
-                            true
-                        }
-                        if reg_ok {
-                            let new_slot = PeerSlot {
-                                fd: move new_fd,
-                                buf: move new_buf,
-                                addr: .Some(candidate_addrs[idx]),
-                                alive: true,
-                                in_flight: Vec.new<u64>(),
-                                last_recv_ns: std.sys.Clock.now(),
-                                start_height: ver.start_height,
-                                services: ver.services,
-                                blocks_delivered: 0u64,
-                            }
-                            if reuse_slot is .Some(ri) {
-                                let old_slot = std.mem.replace(mut peers[ri], move new_slot)
-                                close_peer_slot(move old_slot)
-                                if ri < peer_prev_delivered.len() { peer_prev_delivered[ri] = 0u64 }
-                                if ri < peer_hedge_strikes.len() { peer_hedge_strikes[ri] = 0u64 }
-                                if ri < peer_strike_reset_at.len() { peer_strike_reset_at[ri] = 0u64 }
-                            } else {
-                                peers.push_linear(move new_slot)
-                            }
-                            added = added + 1u64
-                            alive_count = alive_count + 1u64
-                        } else {
-                            std.sys.Net.close_quiet(move new_fd)
-                        }
-                    },
-                    .None => {
-                        std.sys.Net.close_quiet(move new_fd)
-                    },
-                }
-            }
-            topup_cursor = (topup_cursor + tried) % candidate_addrs.len
-            let post_topup_ns = std.sys.Clock.now()
-            last_topup_ns = post_topup_ns
-            // Reset stall timers on all alive peers so our own synchronous dial time never counts against them.
-            for p_i in 0u64..peers.len() {
-                if peers[p_i].alive {
-                    peers[p_i].last_recv_ns = post_topup_ns
-                }
-            }
-            if added > 0u64 && cfg.progress_every > 0u64 {
-                std.sys.Stdio.write_out(
-                    "[ibd] topped up +$added peer(s) in-place (alive=$alive_count at height=${chainstate.tip_height})\n"
-                )?
-            }
-        }
-
-        if alive_count == 0u64 {
-            await_discard_decode(decode_res_ch, mut inflight_decode, mut pending_decode)
-            await_inflight_sh_index(
-                sh_idx_res_ch,
-                mut inflight_sh_index,
-                mut pending_sh_index,
-                mut shindex_opt,
-            )?
-            await_inflight_scripts(script_res_ch, mut inflight_scripts, mut script_tasks)?
-            await_and_apply_compact(mut pending_compact, mut chainstate)?
-            compact_done.store(0u64, std.sync.Ordering.Release)
-            await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
-            sh_compact_done.store(0u64, std.sync.Ordering.Release)
-            if blocks_connected > 0u64 {
-                chainstate.flush()?
-            }
-            fail P2pError.UnexpectedEof
-        }
-
-        // 2. Assign disjoint block windows to hungry peers (prioritizing requeued heights).
-        //    When `reorder_budget_bytes > 0` and `batch_window == 0`, size per-peer window
-        //    adaptively from the byte budget and observed average block size.
-        let per_peer_win = if cfg.batch_window > 0u64 {
-            cfg.batch_window
-        } else if cfg.reorder_budget_bytes > 0u64 {
-            let eff_peers = if alive_count > 0u64 { alive_count } else { 1u64 }
-            let eff_blk = if avg_blk_bytes < 65_536u64 { 65_536u64 } else { avg_blk_bytes }
-            let w = cfg.reorder_budget_bytes / (eff_peers * 2u64 * eff_blk)
-            if w < 4u64 { 4u64 } else if w > 32u64 { 32u64 } else { w }
-        } else {
-            32u64
-        }
-        let refill_at = per_peer_win / 2u64
-        for i in 0u64..peers.len() {
-            if !peers[i].alive { continue }
-            // Cap unproven newly connected peers (`blocks_delivered == 0`) to 1 probe block
-            // in adaptive multi-peer mode so a deadbeat/maxuploadtarget/spy peer can stall
-            // at most 1 block (hedged in 3s).
-            let probe_mode = cfg.batch_window == 0u64 && peers.len() >= 4u64 && peers[i].blocks_delivered == 0u64
-            let peer_win = if probe_mode { 1u64 } else { per_peer_win }
-            let peer_refill = if probe_mode { 0u64 } else { refill_at }
-            if peers[i].in_flight.len() > peer_refill { continue }
-            if raw_reorder.len() >= max_reorder { break }
-            if cfg.reorder_budget_bytes > 0u64 && reorder_bytes >= cfg.reorder_budget_bytes { break }
-
-            let want_n = if peer_win > peers[i].in_flight.len() {
-                peer_win - peers[i].in_flight.len()
-            } else {
-                0u64
-            }
-            if want_n == 0u64 { continue }
-            let batch = Vec.with_capacity<u64>(want_n)
-            while batch.len() < want_n && !requeue.is_empty() {
-                match try requeue.pop() {
-                    .Ok(rh) => {
-                        if rh >= target_connect && rh < target_end {
-                            batch.push(rh)
-                        }
-                    },
-                    .Err(_) => break,
-                }
-            }
-            while batch.len() < want_n
-                && next_assign < target_end
-                && next_assign < target_connect + max_reorder
-            {
-                batch.push(next_assign)
-                next_assign = next_assign + 1u64
-            }
-            if batch.is_empty() { continue }
-
-            let invs = Vec.with_capacity<InvVector>(batch.len())
-            for h in batch {
-                invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: active_path[h] })
-            }
-            let sent_ok = try {
-                send_msg(peers[i].fd, magic, P2pMessage.GetData(move invs))?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if sent_ok {
-                if peers[i].in_flight.is_empty() {
-                    peers[i].last_recv_ns = now_ns
-                }
-                for h in batch {
-                    peers[i].in_flight.push(h)
-                    let _ = hash_to_height.insert(uint.U256.from_le_bytes(active_path[h]), h)
-                }
-            } else {
-                retire_ibd_peer(mut peers[i], use_poller, mut poller, mut requeue)
-                for h in batch { requeue.push(h) }
-            }
-        }
-
-        // 3. 3-stage overlapped batch pipeline at `target_connect`:
-        //    (a) Stage A: pop up to 8 contiguous raw blocks at `target_decode` and decode +
-        //        Zstd-compress in a background `par_map` overlapping with Stage B,
-        //    (b) Stage B: resolve cold UTXOs + apply UTXO mutations + archive write on Batch N
-        //        (while Batch N+1 is already decoding in Stage A),
-        //    (c) Stage C: pipeline `ShIndex.index_block_ibd` onto a background worker (below
-        //        assumevalid) and verify scripts in overlapped `verify_script_batch_owned`
-        //        (above assumevalid).
-        let connected_any = false
-        let archive_enabled = archive_opt is .Some(_)
-        if !inflight_decode && target_decode < target_end {
-            let raw_batch = pop_decode_batch(
-                mut raw_reorder,
-                active_path.view_of(),
-                mut target_decode,
-                target_end,
-                mut reorder_bytes,
-                mut avg_blk_bytes,
-                chain_id,
-                (cfg.archive_format is btc.bloodbank.ArchiveFormat.Compact) && archive_enabled,
-                archive_enabled,
-            )
-            if !raw_batch.is_empty() {
+                if raw_batch.is_empty() { continue }
                 let _ = decode_work_ch.send(move raw_batch)
                 let dt = fork {
                     let res = match try decode_work_ch.recv() {
@@ -1468,47 +1882,33 @@ priv fn ibd_sync_multi_core(
                 pending_decode.push_linear(move dt)
                 inflight_decode = true
             }
-        }
-        if inflight_decode {
-            let before_batch_ns = std.sys.Clock.now()
-            let dec_res = match try decode_res_ch.recv() {
-                .Ok(v) => v,
-                .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
-            }
-            while !pending_decode.is_empty() {
-                match try pending_decode.pop_linear() {
-                    .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
-                    .Err(_) => break,
+            if inflight_decode {
+                let dec_res = match try decode_res_ch.recv() {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
                 }
-            }
-            inflight_decode = false
-
-            // Immediately kick off Batch N+1 decode + Zstd BEFORE connecting Batch N!
-            if target_decode < target_end {
-                let next_batch = pop_decode_batch(
-                    mut raw_reorder,
-                    active_path.view_of(),
-                    mut target_decode,
-                    target_end,
-                    mut reorder_bytes,
-                    mut avg_blk_bytes,
-                    chain_id,
-                    (cfg.archive_format is btc.bloodbank.ArchiveFormat.Compact) && archive_enabled,
-                    archive_enabled,
-                )
-                if !next_batch.is_empty() {
-                    let _ = decode_work_ch.send(move next_batch)
-                    let dt2 = fork {
-                        let res = match try decode_work_ch.recv() {
-                            .Ok(batch) => decode_batch_work(batch.view_of()),
-                            .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
-                        }
-                        let _ = decode_res_ch.send(move res)
+                while !pending_decode.is_empty() {
+                    match try pending_decode.pop_linear() {
+                        .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
+                        .Err(_) => break,
                     }
-                    pending_decode.push_linear(move dt2)
-                    inflight_decode = true
                 }
-            }
+                inflight_decode = false
+
+                // Immediately kick off Batch N+1 decode + BMB1 BEFORE connecting Batch N!
+                let next_batch = dl_ready_ch.try_recv().unwrap_or(Vec.new<RawBlockWork>())
+                if !next_batch.is_empty() {
+                        let _ = decode_work_ch.send(move next_batch)
+                        let dt2 = fork {
+                            let res = match try decode_work_ch.recv() {
+                                .Ok(batch) => decode_batch_work(batch.view_of()),
+                                .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
+                            }
+                            let _ = decode_res_ch.send(move res)
+                        }
+                        pending_decode.push_linear(move dt2)
+                        inflight_decode = true
+                }
 
             let prechecked_blocks = Vec.with_capacity<btc.pulse.PrecheckedBlock>(dec_res.len())
             let batch_archive = Vec.with_capacity<(Vec<u8>, btc.bloodbank.ArchiveFormat)>(dec_res.len())
@@ -1685,24 +2085,10 @@ priv fn ibd_sync_multi_core(
                     }
                     pending_compact.push_linear(move ctask)
                 }
-                persist_good_peers(cfg.peers_path, peers.view_of())
             }
 
             let after_batch_ns = std.sys.Clock.now()
-            if before_batch_ns > head_wait_since_ns {
-                let wait_ns = before_batch_ns - head_wait_since_ns
-                if wait_ns < 5_000_000_000u64 {
-                    ema_blk_wait_ns = (ema_blk_wait_ns * 7u64 + wait_ns) / 8u64
-                }
-            }
-            if after_batch_ns > before_batch_ns && (after_batch_ns - before_batch_ns) >= 1_000_000_000u64 {
-                for p_i in 0u64..peers.len() {
-                    if peers[p_i].alive {
-                        peers[p_i].last_recv_ns = after_batch_ns
-                    }
-                }
-            }
-
+            let alive_now = dl_alive.load(std.sync.Ordering.Acquire)
             for bi in 0u64..batch_stats.len() {
                 let (b_txs, b_ins, b_raw) = batch_stats[bi]
                 blocks_connected = blocks_connected + 1u64
@@ -1710,8 +2096,6 @@ priv fn ibd_sync_multi_core(
                 total_ins = total_ins + b_ins
                 total_raw_bytes = total_raw_bytes + b_raw
                 target_connect = target_connect + 1u64
-                head_wait_since_ns = after_batch_ns
-                connected_any = true
                 let dt_log = if after_batch_ns > last_log_ns { after_batch_ns - last_log_ns } else { 0u64 }
                 if cfg.progress_every > 0u64
                     && (blocks_connected - last_log_blocks) >= cfg.progress_every
@@ -1723,7 +2107,7 @@ priv fn ibd_sync_multi_core(
                         total_txs,
                         total_ins,
                         total_raw_bytes,
-                        alive_count,
+                        alive_now,
                         start_ns,
                         mut last_log_ns,
                         mut last_log_blocks,
@@ -1735,233 +2119,10 @@ priv fn ibd_sync_multi_core(
                 }
             }
         }
-        if target_connect >= target_end { break }
-        if connected_any { continue }
-
-        // 3b. Adaptive head-of-line hedging: `4x` EMA block wait (clamped to 1.0s..3.0s) when
-        // >= 16 blocks are already queued behind `target_connect` in `raw_reorder` (or 3s
-        // otherwise). Only count a `hedge_strike` (evict at 3 strikes, reset after 100 clean
-        // blocks) when the stall exceeds `HEAD_STRIKE_MIN_NS` (2.5s) so a fast localhost/LAN
-        // peer never causes healthy WAN peers to be evicted.
-        let now_hedge = std.sys.Clock.now()
-        let adaptive_ns = ema_blk_wait_ns * 4u64
-        let clamped_ns = if adaptive_ns < HEAD_HEDGE_MIN_NS {
-            HEAD_HEDGE_MIN_NS
-        } else if adaptive_ns > HEAD_HEDGE_NS {
-            HEAD_HEDGE_NS
-        } else {
-            adaptive_ns
-        }
-        let eff_hedge_ns = if raw_reorder.len() >= 16u64 { clamped_ns } else { HEAD_HEDGE_NS }
-        let stall_dur_ns = if now_hedge > head_wait_since_ns { now_hedge - head_wait_since_ns } else { 0u64 }
-        if stall_dur_ns >= eff_hedge_ns {
-            while peer_hedge_strikes.len() < peers.len() {
-                peer_hedge_strikes.push(0u64)
-            }
-            while peer_strike_reset_at.len() < peers.len() {
-                peer_strike_reset_at.push(0u64)
-            }
-            let n_peers = peers.len()
-            let owner_idx: Option<u64> = .None
-            for oi in 0u64..n_peers {
-                if !peers[oi].alive { continue }
-                let owns = for fh in peers[oi].in_flight {
-                    if fh == target_connect { break true }
-                } else {
-                    false
-                }
-                if owns {
-                    owner_idx = .Some(oi)
-                    break
-                }
-            }
-            if stall_dur_ns >= HEAD_STRIKE_MIN_NS {
-                if owner_idx is .Some(oi) {
-                    if peer_hedge_strikes[oi] > 0u64 && peers[oi].blocks_delivered >= peer_strike_reset_at[oi] {
-                        peer_hedge_strikes[oi] = 0u64
-                    }
-                    peer_hedge_strikes[oi] = peer_hedge_strikes[oi] + 1u64
-                    peer_strike_reset_at[oi] = peers[oi].blocks_delivered + 100u64
-                    if peer_hedge_strikes[oi] >= 3u64 && alive_count > 1u64 {
-                        retire_ibd_peer(mut peers[oi], use_poller, mut poller, mut requeue)
-                        alive_count = alive_count - 1u64
-                        if cfg.progress_every > 0u64 {
-                            std.sys.Stdio.write_out(
-                                "[ibd] evicting head-of-line stalling peer #$oi (${peer_hedge_strikes[oi]} hedge strikes)\n"
-                            )?
-                        }
-                    }
-                }
-            }
-            for step in 0u64..n_peers {
-                let pi = (hedge_cursor + step) % n_peers
-                if !peers[pi].alive { continue }
-                if owner_idx is .Some(oi) {
-                    if pi == oi && alive_count > 1u64 { continue }
-                }
-                let h_invs = Vec.with_capacity<InvVector>(1u64)
-                h_invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: active_path[target_connect] })
-                let ok_hedge = try {
-                    send_msg(peers[pi].fd, magic, P2pMessage.GetData(move h_invs))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if ok_hedge {
-                    let _ = hash_to_height.insert(uint.U256.from_le_bytes(active_path[target_connect]), target_connect)
-                    hedge_cursor = (pi + 1u64) % n_peers
-                    head_wait_since_ns = now_hedge
-                    break
-                }
-            }
         }
 
-        // 4. Wait for readable peers (via epoll on live OS sockets, direct non-blocking on SimNet).
-        let to_poll = Vec.new<u64>()
-        if use_poller {
-            let _ = try {
-                std.sys.Poll.wait(mut poller, mut poll_events, .Some(50_000_000u64))?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            for ev in poll_events {
-                if ev.token.raw < peers.len() {
-                    to_poll.push(ev.token.raw)
-                }
-            }
-        } else {
-            for i in 0u64..peers.len() {
-                if peers[i].alive { to_poll.push(i) }
-            }
-        }
-
-        for pi in to_poll {
-            if !peers[pi].alive { continue }
-            let still_open = fill_peer_nonblocking(mut peers[pi])
-            let parse_failed = false
-            loop {
-                let frame_opt = try {
-                    try_pop_raw_frame(magic, mut peers[pi].buf)?
-                } catch {
-                    P2pError.BadMagic => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.BadChecksum => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.MalformedPayload => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.PayloadTooLarge { .. } => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.UnexpectedEof => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.ProtocolViolation => {
-                        parse_failed = true
-                        .None
-                    },
-                }
-                let .Some(frame) = frame_opt else { break }
-                if frame.command == "block" {
-                    if frame.payload.len() < 80u64 {
-                        parse_failed = true
-                        break
-                    }
-                    // Verify 4-byte P2P checksum BEFORE removing from `hash_to_height` so a
-                    // poisoned frame from a malicious peer cannot crash IBD or block honest retries.
-                    let csum = btc.wire.sha256d(frame.payload.view_of())
-                    if csum[0u64] != frame.checksum[0u64]
-                        || csum[1u64] != frame.checksum[1u64]
-                        || csum[2u64] != frame.checksum[2u64]
-                        || csum[3u64] != frame.checksum[3u64]
-                    {
-                        parse_failed = true
-                        break
-                    }
-                    let hdr_hash = btc.wire.sha256d(frame.payload.view_of()[0u64..80u64])
-                    let bkey = uint.U256.from_le_bytes(hdr_hash)
-                    if hash_to_height.remove(bkey) is .Some(bh) {
-                        peers[pi].last_recv_ns = std.sys.Clock.now()
-                        peers[pi].blocks_delivered = peers[pi].blocks_delivered + 1u64
-                        remove_in_flight(mut peers[pi].in_flight, bh)
-                        if bh >= target_connect {
-                            let add_len = frame.payload.len()
-                            if raw_reorder.get_view(bkey) is .Some(old_f) {
-                                reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
-                            }
-                            let _ = raw_reorder.insert(bkey, move frame)
-                            reorder_bytes = reorder_bytes + add_len
-                        }
-                    }
-                    continue
-                }
-                let msg_opt: Option<P2pMessage> = try {
-                    let m = decode_raw_frame(frame)?
-                    .Some(m)
-                } catch {
-                    P2pError.BadMagic => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.BadChecksum => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.MalformedPayload => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.PayloadTooLarge { .. } => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.UnexpectedEof => {
-                        parse_failed = true
-                        .None
-                    },
-                    P2pError.ProtocolViolation => {
-                        parse_failed = true
-                        .None
-                    },
-                }
-                let .Some(msg) = msg_opt else { break }
-                match msg {
-                    P2pMessage.Ping(nonce) => {
-                        let _ = try {
-                            send_msg(peers[pi].fd, magic, P2pMessage.Pong(nonce))?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false,
-                        }
-                    },
-                    P2pMessage.NotFound(invs) => {
-                        for inv in invs {
-                            let bkey = uint.U256.from_le_bytes(inv.hash)
-                            if hash_to_height.remove(bkey) is .Some(bh) {
-                                remove_in_flight(mut peers[pi].in_flight, bh)
-                                if bh >= target_connect {
-                                    requeue.push(bh)
-                                }
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if !still_open || parse_failed {
-                retire_ibd_peer(mut peers[pi], use_poller, mut poller, mut requeue)
-            }
-        }
-        }
-
+        dl_stop.store(1u64, std.sync.Ordering.Release)
+        dl_ready_ch.close()
         await_discard_decode(decode_res_ch, mut inflight_decode, mut pending_decode)
         let _ = await_inflight_sh_index(
             sh_idx_res_ch,
