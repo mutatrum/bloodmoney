@@ -499,6 +499,7 @@ priv fn ibd_sync_multi_core(
     defer close_all_peers(move peers)
 
     // Phase 0: Handshake every connected socket; drop peers that fail handshake.
+    let peer_rtt_ns = Vec.new<u64>()
     let nonce_base = 0x626c_6f6f_646d_6f00u64
     let peer_seq = 0u64
     let fd_idx = 0u64
@@ -506,6 +507,7 @@ priv fn ibd_sync_multi_core(
         let p_addr: Option<std.sys.SocketAddr> = if fd_idx < fd_addrs.len { fd_addrs[fd_idx] } else { .None }
         fd_idx = fd_idx + 1u64
         let buf = PeerBuf.new()
+        let hs_t0 = std.sys.Clock.now()
         let hs: Option<VersionPayload> = try {
             let v = handshake_timeout(
                 fd,
@@ -526,6 +528,7 @@ priv fn ibd_sync_multi_core(
             P2pError.PayloadTooLarge { .. } => .None,
             P2pError.ProtocolViolation => .None,
         }
+        let hs_rtt = std.sys.Clock.now().saturating_sub(hs_t0)
         peer_seq = peer_seq + 1u64
         match hs {
             .Some(ver) => {
@@ -540,6 +543,7 @@ priv fn ibd_sync_multi_core(
                     services: ver.services,
                     blocks_delivered: 0u64,
                 })
+                peer_rtt_ns.push(hs_rtt)
             },
             .None => {
                 std.sys.Net.close_quiet(move fd)
@@ -551,10 +555,18 @@ priv fn ibd_sync_multi_core(
         fail P2pError.UnexpectedEof
     }
 
-    // Pick the peer with the highest advertised start_height for Phase 1 header sync.
-    let hdr_peer_idx = 0u64
+    // Pick the lowest-RTT peer among those near the highest advertised start_height.
+    let best_hdr_h = peers[0u64].start_height
     for i in 1u64..peers.len() {
-        if peers[i].start_height > peers[hdr_peer_idx].start_height {
+        if peers[i].start_height > best_hdr_h {
+            best_hdr_h = peers[i].start_height
+        }
+    }
+    let hdr_peer_idx = 0u64
+    let best_hdr_rtt = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..peers.len() {
+        if peers[i].start_height + 2i32 >= best_hdr_h && peer_rtt_ns[i] < best_hdr_rtt {
+            best_hdr_rtt = peer_rtt_ns[i]
             hdr_peer_idx = i
         }
     }
@@ -2307,6 +2319,7 @@ pub fn sync_headers_multi_addrs(
     let peer_cap = if max_peers == 0u64 { 8u64 } else { max_peers }
     let peers = Vec.new<PeerSlot>()
     defer close_all_peers(move peers)
+    let peer_rtt_ns = Vec.new<u64>()
 
     let nonce_base = 0x626c_6f6f_6468_6400u64
     let peer_seq = 0u64
@@ -2323,6 +2336,7 @@ pub fn sync_headers_multi_addrs(
         }
         let .Some(fd) = move conn else { continue }
         let buf = PeerBuf.new()
+        let hs_t0 = std.sys.Clock.now()
         let hs: Option<VersionPayload> = try {
             let v = handshake_timeout(
                 fd,
@@ -2343,6 +2357,7 @@ pub fn sync_headers_multi_addrs(
             P2pError.PayloadTooLarge { .. } => .None,
             P2pError.ProtocolViolation => .None,
         }
+        let hs_rtt = std.sys.Clock.now().saturating_sub(hs_t0)
         peer_seq = peer_seq + 1u64
         match hs {
             .Some(ver) => {
@@ -2357,6 +2372,7 @@ pub fn sync_headers_multi_addrs(
                     services: ver.services,
                     blocks_delivered: 0u64,
                 })
+                peer_rtt_ns.push(hs_rtt)
             },
             .None => {
                 std.sys.Net.close_quiet(move fd)
@@ -2368,9 +2384,17 @@ pub fn sync_headers_multi_addrs(
         fail P2pError.UnexpectedEof
     }
 
-    let hdr_peer_idx = 0u64
+    let best_hdr_h = peers[0u64].start_height
     for i in 1u64..peers.len() {
-        if peers[i].start_height > peers[hdr_peer_idx].start_height {
+        if peers[i].start_height > best_hdr_h {
+            best_hdr_h = peers[i].start_height
+        }
+    }
+    let hdr_peer_idx = 0u64
+    let best_hdr_rtt = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..peers.len() {
+        if peers[i].start_height + 2i32 >= best_hdr_h && peer_rtt_ns[i] < best_hdr_rtt {
+            best_hdr_rtt = peer_rtt_ns[i]
             hdr_peer_idx = i
         }
     }
