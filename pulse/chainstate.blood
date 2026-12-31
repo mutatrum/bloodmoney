@@ -718,13 +718,11 @@ pub fn ChainState.connect_block_batch_parallel(
                     block_time: block.header.time,
                     ops: move ops,
                 })
-                if cs.undo_log.len() > max_undo_list[bi] {
-                    let drop_n = cs.undo_log.len() - max_undo_list[bi]
-                    let kept = Vec.with_capacity<BlockUndo>(max_undo_list[bi])
-                    for ui in drop_n..cs.undo_log.len() {
-                        kept.push(cs.undo_log[ui].clone())
+                while cs.undo_log.len() > max_undo_list[bi] {
+                    let _ = match try cs.undo_log.remove(0u64) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
                     }
-                    cs.undo_log = move kept
                 }
             }
         }
