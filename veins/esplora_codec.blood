@@ -1,0 +1,658 @@
+/// Esplora + `mempool.space` codecs:
+/// - Base58Check (P2PKH / P2SH) and Bech32 / Bech32m (BIP173 / BIP350: P2WPKH / P2WSH / P2TR)
+/// - `scriptPubKey` <-> Bitcoin address conversion + Esplora `scriptpubkey_type` classification
+/// - Base64 + RFC 6455 WebSocket handshake (`Sec-WebSocket-Accept`) and frame encode/decode
+/// - Lightweight HTTP/1.1 request parser and CORS-enabled response builder
+namespace btc.veins;
+
+priv const B64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+priv const B58_ALPHABET: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+priv const BECH32_CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+priv const BECH32_CONST: u32 = 1u32
+priv const BECH32M_CONST: u32 = 0x2bc8_30a3u32
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// ============================================================================
+// Base64 + RFC 6455 WebSocket
+// ============================================================================
+
+/// RFC 4648 Base64 encoder (used for RFC 6455 `Sec-WebSocket-Accept`).
+pub fn base64_encode(data: [u8]) -> str {
+    let tbl = std.bytes.of_str(B64_TABLE)
+    let tv = tbl.view_of()
+    let out = std.bytes.Bytes.with_capacity(((data.len + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i < data.len {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < data.len
+        let has2 = i + 2u64 < data.len
+        let b1: u32 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(tv[((triple >> 18u32) & 0x3fu32).to_u64()])
+        out.push_byte(tv[((triple >> 12u32) & 0x3fu32).to_u64()])
+        if has1 {
+            out.push_byte(tv[((triple >> 6u32) & 0x3fu32).to_u64()])
+        } else {
+            out.push_byte(0x3du8) // '='
+        }
+        if has2 {
+            out.push_byte(tv[(triple & 0x3fu32).to_u64()])
+        } else {
+            out.push_byte(0x3du8) // '='
+        }
+        i = i + 3u64
+    }
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept = base64(sha1(sec_key + GUID))`.
+pub fn ws_accept_key(sec_key: str) -> str {
+    let combined = "${sec_key}${WS_GUID}"
+    let b = std.bytes.of_str(combined)
+    let digest = std.crypto.sha1(b.view_of())
+    let dslice: [u8] = digest
+    base64_encode(dslice)
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 WebSocket frame (`opcode`: 1=text, 8=close, 9=ping, 10=pong).
+pub fn ws_encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let plen = payload.len
+    let hdr_len: u64 = if plen < 126u64 {
+        2u64
+    } else if plen < 65_536u64 {
+        4u64
+    } else {
+        10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(hdr_len + plen)
+    out.push_byte(0x80u8 | (opcode & 0x0fu8)) // FIN=1
+    if plen < 126u64 {
+        out.push_byte(plen.to_u8())
+    } else if plen < 65_536u64 {
+        out.push_byte(126u8)
+        out.push_byte(((plen >> 8u64) & 0xffu64).to_u8())
+        out.push_byte((plen & 0xffu64).to_u8())
+    } else {
+        out.push_byte(127u8)
+        out.push_byte(((plen >> 56u64) & 0xffu64).to_u8())
+        out.push_byte(((plen >> 48u64) & 0xffu64).to_u8())
+        out.push_byte(((plen >> 40u64) & 0xffu64).to_u8())
+        out.push_byte(((plen >> 32u64) & 0xffu64).to_u8())
+        out.push_byte(((plen >> 24u64) & 0xffu64).to_u8())
+        out.push_byte(((plen >> 16u64) & 0xffu64).to_u8())
+        out.push_byte(((plen >> 8u64) & 0xffu64).to_u8())
+        out.push_byte((plen & 0xffu64).to_u8())
+    }
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Attempts to decode one RFC 6455 WebSocket frame from the front of `buf`.
+/// Returns `.Some((opcode, payload, consumed_bytes))` when a complete frame is available.
+pub fn ws_try_decode_frame(buf: [u8]) -> Option<(u8, Vec<u8>, u64)> {
+    if buf.len < 2u64 { return .None }
+    let opcode = buf[0u64] & 0x0fu8
+    let masked = (buf[1u64] & 0x80u8) != 0u8
+    let len7 = (buf[1u64] & 0x7fu8).to_u64()
+    let pos = 2u64
+    let plen = len7
+    if len7 == 126u64 {
+        if buf.len < 4u64 { return .None }
+        plen = (buf[2u64].to_u64() << 8u64) | buf[3u64].to_u64()
+        pos = 4u64
+    } else if len7 == 127u64 {
+        if buf.len < 10u64 { return .None }
+        plen = (buf[2u64].to_u64() << 56u64)
+            | (buf[3u64].to_u64() << 48u64)
+            | (buf[4u64].to_u64() << 40u64)
+            | (buf[5u64].to_u64() << 32u64)
+            | (buf[6u64].to_u64() << 24u64)
+            | (buf[7u64].to_u64() << 16u64)
+            | (buf[8u64].to_u64() << 8u64)
+            | buf[9u64].to_u64()
+        pos = 10u64
+    }
+    if plen > 262_144u64 { return .None } // 256 KiB safety cap for client WS messages
+    let mask_len: u64 = if masked { 4u64 } else { 0u64 }
+    if buf.len < pos + mask_len + plen { return .None }
+    let out = Vec.with_capacity<u8>(plen)
+    if masked {
+        let m0 = buf[pos]
+        let m1 = buf[pos + 1u64]
+        let m2 = buf[pos + 2u64]
+        let m3 = buf[pos + 3u64]
+        let dstart = pos + 4u64
+        for i in 0u64..plen {
+            let m: u8 = if (i & 3u64) == 0u64 {
+                m0
+            } else if (i & 3u64) == 1u64 {
+                m1
+            } else if (i & 3u64) == 2u64 {
+                m2
+            } else {
+                m3
+            }
+            out.push(buf[dstart + i] ^ m)
+        }
+        .Some((opcode, move out, dstart + plen))
+    } else {
+        for i in 0u64..plen {
+            out.push(buf[pos + i])
+        }
+        .Some((opcode, move out, pos + plen))
+    }
+}
+
+// ============================================================================
+// Base58Check (P2PKH / P2SH)
+// ============================================================================
+
+priv fn b58_char_val(c: u8) -> Option<u32> {
+    let alpha = std.bytes.of_str(B58_ALPHABET)
+    let av = alpha.view_of()
+    for i in 0u64..av.len {
+        if av[i] == c { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn base58check_encode(payload: [u8]) -> str {
+    let csum = btc.wire.sha256d(payload)
+    let full = std.bytes.Bytes.with_capacity(payload.len + 4u64)
+    full.push_bytes(payload)
+    full.push_byte(csum[0u64])
+    full.push_byte(csum[1u64])
+    full.push_byte(csum[2u64])
+    full.push_byte(csum[3u64])
+    let fv = full.view_of()
+
+    let zeros = 0u64
+    while zeros < fv.len && fv[zeros] == 0u8 {
+        zeros = zeros + 1u64
+    }
+    let b58_cap = ((fv.len - zeros) * 138u64) / 100u64 + 2u64
+    let digits = Vec.with_capacity<u8>(b58_cap)
+    for _ in 0u64..b58_cap { digits.push(0u8) }
+    let length = 0u64
+    for i in zeros..fv.len {
+        let carry = fv[i].to_u32()
+        let j = 0u64
+        while (carry != 0u32 || j < length) && j < digits.len() {
+            carry = carry + 256u32 * digits[j].to_u32()
+            digits[j] = (carry % 58u32).to_u8()
+            carry = carry / 58u32
+            j = j + 1u64
+        }
+        length = j
+    }
+    while length > 0u64 && digits[length - 1u64] == 0u8 {
+        length = length - 1u64
+    }
+    let alpha = std.bytes.of_str(B58_ALPHABET)
+    let av = alpha.view_of()
+    let out = std.bytes.Bytes.with_capacity(zeros + length)
+    for _ in 0u64..zeros { out.push_byte(0x31u8) } // '1'
+    let k = length
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(av[digits[k].to_u64()])
+    }
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn base58check_decode(s: str) -> Option<Vec<u8>> {
+    let sb = std.bytes.of_str(s)
+    let sv = sb.view_of()
+    if sv.len < 5u64 || sv.len > 128u64 { return .None }
+    let zeros = 0u64
+    while zeros < sv.len && sv[zeros] == 0x31u8 {
+        zeros = zeros + 1u64
+    }
+    let b256_cap = ((sv.len - zeros) * 733u64) / 1000u64 + 2u64
+    let bytes = Vec.with_capacity<u8>(b256_cap)
+    for _ in 0u64..b256_cap { bytes.push(0u8) }
+    let length = 0u64
+    for i in zeros..sv.len {
+        let .Some(val) = b58_char_val(sv[i]) else { return .None }
+        let carry = val
+        let j = 0u64
+        while (carry != 0u32 || j < length) && j < bytes.len() {
+            carry = carry + 58u32 * bytes[j].to_u32()
+            bytes[j] = (carry & 0xffu32).to_u8()
+            carry = carry >> 8u32
+            j = j + 1u64
+        }
+        length = j
+    }
+    while length > 0u64 && bytes[length - 1u64] == 0u8 {
+        length = length - 1u64
+    }
+    let full = Vec.with_capacity<u8>(zeros + length)
+    for _ in 0u64..zeros { full.push(0u8) }
+    let k = length
+    while k > 0u64 {
+        k = k - 1u64
+        full.push(bytes[k])
+    }
+    if full.len() < 5u64 { return .None }
+    let payload_len = full.len() - 4u64
+    let csum = btc.wire.sha256d(full.view_of()[0u64..payload_len])
+    if csum[0u64] != full[payload_len]
+        || csum[1u64] != full[payload_len + 1u64]
+        || csum[2u64] != full[payload_len + 2u64]
+        || csum[3u64] != full[payload_len + 3u64]
+    {
+        return .None
+    }
+    let res = Vec.with_capacity<u8>(payload_len)
+    for i in 0u64..payload_len { res.push(full[i]) }
+    .Some(move res)
+}
+
+// ============================================================================
+// Bech32 / Bech32m (BIP173 / BIP350)
+// ============================================================================
+
+priv fn bech32_polymod(values: [u8]) -> u32 {
+    let chk = 1u32
+    for v in values {
+        let top = chk >> 25u32
+        chk = ((chk & 0x01ff_ffffu32) << 5u32) ^ v.to_u32()
+        if (top & 1u32) != 0u32 { chk = chk ^ 0x3b6a_57b2u32 }
+        if (top & 2u32) != 0u32 { chk = chk ^ 0x2650_8e6du32 }
+        if (top & 4u32) != 0u32 { chk = chk ^ 0x1ea1_19fau32 }
+        if (top & 8u32) != 0u32 { chk = chk ^ 0x3d42_33ddu32 }
+        if (top & 16u32) != 0u32 { chk = chk ^ 0x2a14_62b3u32 }
+    }
+    chk
+}
+
+priv fn bech32_hrp_expand(hrp: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(hrp.len * 2u64 + 1u64)
+    for b in hrp { out.push(b >> 5u8) }
+    out.push(0u8)
+    for b in hrp { out.push(b & 31u8) }
+    out
+}
+
+priv fn bech32_char_val(c: u8) -> Option<u8> {
+    let cs = std.bytes.of_str(BECH32_CHARSET)
+    let cv = cs.view_of()
+    for i in 0u64..cv.len {
+        if cv[i] == c { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+priv fn convert_bits(data: [u8], from_bits: u32, to_bits: u32, pad: bool) -> Option<Vec<u8>> {
+    let acc = 0u32
+    let bits = 0u32
+    let maxv = (1u32 << to_bits) - 1u32
+    let out = Vec.new<u8>()
+    for b in data {
+        let v = b.to_u32()
+        if (v >> from_bits) != 0u32 { return .None }
+        acc = (acc << from_bits) | v
+        bits = bits + from_bits
+        while bits >= to_bits {
+            bits = bits - to_bits
+            out.push(((acc >> bits) & maxv).to_u8())
+        }
+    }
+    if pad {
+        if bits > 0u32 {
+            out.push(((acc << (to_bits - bits)) & maxv).to_u8())
+        }
+    } else if bits >= from_bits || ((acc << (to_bits - bits)) & maxv) != 0u32 {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Encodes a SegWit address (`witver == 0` -> Bech32, `witver >= 1` -> Bech32m).
+pub fn segwit_addr_encode(hrp: str, witver: u8, prog: [u8]) -> Option<str> {
+    if witver > 16u8 || prog.len < 2u64 || prog.len > 40u64 { return .None }
+    if witver == 0u8 && prog.len != 20u64 && prog.len != 32u64 { return .None }
+    let .Some(conv) = convert_bits(prog, 8u32, 5u32, true) else { return .None }
+    let data = Vec.with_capacity<u8>(1u64 + conv.len())
+    data.push(witver)
+    for b in conv { data.push(b) }
+
+    let hrp_b = std.bytes.of_str(hrp)
+    let hv = hrp_b.view_of()
+    let exp = bech32_hrp_expand(hv)
+    let poly_in = Vec.with_capacity<u8>(exp.len() + data.len() + 6u64)
+    for b in exp { poly_in.push(b) }
+    for b in data { poly_in.push(b) }
+    for _ in 0u64..6u64 { poly_in.push(0u8) }
+    let target_const = if witver == 0u8 { BECH32_CONST } else { BECH32M_CONST }
+    let pmod = bech32_polymod(poly_in.view_of()) ^ target_const
+
+    let cs = std.bytes.of_str(BECH32_CHARSET)
+    let cv = cs.view_of()
+    let out = std.bytes.Bytes.with_capacity(hv.len + 1u64 + data.len() + 6u64)
+    out.push_bytes(hv)
+    out.push_byte(0x31u8) // '1'
+    for b in data { out.push_byte(cv[b.to_u64()]) }
+    for i in 0u64..6u64 {
+        let shift = (5u64 - i).to_u32() * 5u32
+        out.push_byte(cv[((pmod >> shift) & 31u32).to_u64()])
+    }
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a Bech32/Bech32m SegWit address, returning `(hrp, witver, prog)`.
+pub fn segwit_addr_decode(addr: str) -> Option<(str, u8, Vec<u8>)> {
+    let ab = std.bytes.of_str(addr)
+    let av = ab.view_of()
+    if av.len < 8u64 || av.len > 90u64 { return .None }
+    let has_lower = false
+    let has_upper = false
+    let sep_pos: Option<u64> = .None
+    for i in 0u64..av.len {
+        let c = av[i]
+        if c < 33u8 || c > 126u8 { return .None }
+        if c >= 0x61u8 && c <= 0x7au8 { has_lower = true }
+        if c >= 0x41u8 && c <= 0x5au8 { has_upper = true }
+        if c == 0x31u8 { sep_pos = .Some(i) }
+    }
+    if has_lower && has_upper { return .None }
+    let .Some(sep) = sep_pos else { return .None }
+    if sep == 0u64 || sep + 7u64 > av.len { return .None }
+
+    let hrp_bytes = Vec.with_capacity<u8>(sep)
+    for i in 0u64..sep {
+        let c = av[i]
+        let lc = if c >= 0x41u8 && c <= 0x5au8 { c + 32u8 } else { c }
+        hrp_bytes.push(lc)
+    }
+    let data_len = av.len - sep - 1u64
+    let data = Vec.with_capacity<u8>(data_len)
+    for i in (sep + 1u64)..av.len {
+        let c = av[i]
+        let lc = if c >= 0x41u8 && c <= 0x5au8 { c + 32u8 } else { c }
+        let .Some(v) = bech32_char_val(lc) else { return .None }
+        data.push(v)
+    }
+    let exp = bech32_hrp_expand(hrp_bytes.view_of())
+    let poly_in = Vec.with_capacity<u8>(exp.len() + data.len())
+    for b in exp { poly_in.push(b) }
+    for b in data { poly_in.push(b) }
+    let pmod = bech32_polymod(poly_in.view_of())
+    if pmod != BECH32_CONST && pmod != BECH32M_CONST { return .None }
+
+    let witver = data[0u64]
+    if witver > 16u8 { return .None }
+    if witver == 0u8 && pmod != BECH32_CONST { return .None }
+    if witver >= 1u8 && pmod != BECH32M_CONST { return .None }
+    let payload5 = data.view_of()[1u64..(data.len() - 6u64)]
+    let .Some(prog) = convert_bits(payload5, 5u32, 8u32, false) else { return .None }
+    if prog.len() < 2u64 || prog.len() > 40u64 { return .None }
+    if witver == 0u8 && prog.len() != 20u64 && prog.len() != 32u64 { return .None }
+    let hrp_str = match try std.text.from_utf8(hrp_bytes) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    .Some((hrp_str, witver, move prog))
+}
+
+// ============================================================================
+// Address <-> scriptPubKey + Esplora scriptpubkey_type
+// ============================================================================
+
+priv fn chain_hrp(chain_id: btc.bloodline.ChainId) -> str {
+    match chain_id {
+        btc.bloodline.ChainId.Mainnet => "bc",
+        btc.bloodline.ChainId.Regtest => "bcrt",
+        _ => "tb",
+    }
+}
+
+priv fn chain_p2pkh_ver(chain_id: btc.bloodline.ChainId) -> u8 {
+    if chain_id is btc.bloodline.ChainId.Mainnet { 0x00u8 } else { 0x6fu8 }
+}
+
+priv fn chain_p2sh_ver(chain_id: btc.bloodline.ChainId) -> u8 {
+    if chain_id is btc.bloodline.ChainId.Mainnet { 0x05u8 } else { 0xc4u8 }
+}
+
+/// Decodes a Bitcoin address (Base58Check P2PKH/P2SH or Bech32/Bech32m SegWit v0/v1+)
+/// into its canonical `scriptPubKey` bytes.
+pub fn address_to_script_pubkey(addr: str, chain_id: btc.bloodline.ChainId) -> Option<Vec<u8>> {
+    // Try Bech32/Bech32m first
+    if segwit_addr_decode(addr) is .Some((hrp, witver, prog)) {
+        if hrp != chain_hrp(chain_id) { return .None }
+        let spk = Vec.with_capacity<u8>(2u64 + prog.len())
+        let ver_op: u8 = if witver == 0u8 { 0x00u8 } else { 0x50u8 + witver }
+        spk.push(ver_op)
+        spk.push(prog.len().to_u8())
+        for b in prog { spk.push(b) }
+        return .Some(move spk)
+    }
+    // Fall back to Base58Check (P2PKH / P2SH)
+    let .Some(dec) = base58check_decode(addr) else { return .None }
+    if dec.len() != 21u64 { return .None }
+    let ver = dec[0u64]
+    if ver == chain_p2pkh_ver(chain_id) {
+        let spk = Vec.with_capacity<u8>(25u64)
+        spk.push(0x76u8)
+        spk.push(0xa9u8)
+        spk.push(0x14u8)
+        for i in 1u64..21u64 { spk.push(dec[i]) }
+        spk.push(0x88u8)
+        spk.push(0xacu8)
+        return .Some(move spk)
+    }
+    if ver == chain_p2sh_ver(chain_id) {
+        let spk = Vec.with_capacity<u8>(23u64)
+        spk.push(0xa9u8)
+        spk.push(0x14u8)
+        for i in 1u64..21u64 { spk.push(dec[i]) }
+        spk.push(0x87u8)
+        return .Some(move spk)
+    }
+    .None
+}
+
+/// Encodes a standard `scriptPubKey` into its Bitcoin address string for `chain_id`.
+pub fn script_pubkey_to_address(spk: [u8], chain_id: btc.bloodline.ChainId) -> Option<str> {
+    if spk.len == 25u64 && spk[0u64] == 0x76u8 && spk[1u64] == 0xa9u8 && spk[2u64] == 0x14u8
+        && spk[23u64] == 0x88u8 && spk[24u64] == 0xacu8
+    {
+        let p = Vec.with_capacity<u8>(21u64)
+        p.push(chain_p2pkh_ver(chain_id))
+        for i in 3u64..23u64 { p.push(spk[i]) }
+        return .Some(base58check_encode(p.view_of()))
+    }
+    if spk.len == 23u64 && spk[0u64] == 0xa9u8 && spk[1u64] == 0x14u8 && spk[22u64] == 0x87u8 {
+        let p = Vec.with_capacity<u8>(21u64)
+        p.push(chain_p2sh_ver(chain_id))
+        for i in 2u64..22u64 { p.push(spk[i]) }
+        return .Some(base58check_encode(p.view_of()))
+    }
+    if spk.len == 22u64 && spk[0u64] == 0x00u8 && spk[1u64] == 0x14u8 {
+        return segwit_addr_encode(chain_hrp(chain_id), 0u8, spk[2u64..22u64])
+    }
+    if spk.len == 34u64 && spk[0u64] == 0x00u8 && spk[1u64] == 0x20u8 {
+        return segwit_addr_encode(chain_hrp(chain_id), 0u8, spk[2u64..34u64])
+    }
+    if spk.len == 34u64 && spk[0u64] == 0x51u8 && spk[1u64] == 0x20u8 {
+        return segwit_addr_encode(chain_hrp(chain_id), 1u8, spk[2u64..34u64])
+    }
+    .None
+}
+
+/// Esplora `scriptpubkey_type` label.
+pub fn classify_esplora_spk_type(spk: [u8]) -> str {
+    if spk.len == 25u64 && spk[0u64] == 0x76u8 && spk[1u64] == 0xa9u8 && spk[2u64] == 0x14u8
+        && spk[23u64] == 0x88u8 && spk[24u64] == 0xacu8
+    {
+        return "p2pkh"
+    }
+    if spk.len == 23u64 && spk[0u64] == 0xa9u8 && spk[1u64] == 0x14u8 && spk[22u64] == 0x87u8 {
+        return "p2sh"
+    }
+    if spk.len == 22u64 && spk[0u64] == 0x00u8 && spk[1u64] == 0x14u8 {
+        return "v0_p2wpkh"
+    }
+    if spk.len == 34u64 && spk[0u64] == 0x00u8 && spk[1u64] == 0x20u8 {
+        return "v0_p2wsh"
+    }
+    if spk.len == 34u64 && spk[0u64] == 0x51u8 && spk[1u64] == 0x20u8 {
+        return "v1_p2tr"
+    }
+    if spk.len >= 1u64 && spk[0u64] == 0x6au8 {
+        return "op_return"
+    }
+    "unknown"
+}
+
+// ============================================================================
+// HTTP/1.1 Request Parser & Response Builder
+// ============================================================================
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub ws_key: str,
+    pub is_ws_upgrade: bool,
+    pub body: str,
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let bv = b.view_of()
+    let out = Vec.with_capacity<u8>(bv.len)
+    for c in bv {
+        if c >= 0x41u8 && c <= 0x5au8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    match try std.text.from_utf8(out) {
+        .Ok(r) => r,
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    for i in 0u64..(buf.len - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Attempts to parse one complete HTTP/1.1 request from `buf`.
+/// Returns `.Some((req, consumed_bytes))` when full headers + `Content-Length` body have arrived.
+pub fn http_try_parse_request(buf: [u8]) -> Option<(HttpRequest, u64)> {
+    let .Some(hdr_end) = find_crlf_crlf(buf) else { return .None }
+    let hdr_str = match try std.text.from_utf8(buf[0u64..hdr_end].to_vec()) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let lines = std.text.split(hdr_str, "\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = std.text.split(lines[0u64], " ")
+    if req_parts.len() < 2u64 { return .None }
+    let method = req_parts[0u64].clone()
+    let raw_target = req_parts[1u64]
+    let path = match std.text.split(raw_target, "?").get_view(0u64) {
+        .Some(p) => p.to_owned(),
+        .None => raw_target.clone(),
+    }
+
+    let content_len = 0u64
+    let ws_key = ""
+    let is_ws = false
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let lb = std.bytes.of_str(line)
+        let lv = lb.view_of()
+        let colon_opt: Option<u64> = .None
+        for ci in 0u64..lv.len {
+            if lv[ci] == 0x3au8 {
+                colon_opt = .Some(ci)
+                break
+            }
+        }
+        let .Some(col) = colon_opt else { continue }
+        let k_raw = match try std.text.from_utf8(lv[0u64..col].to_vec()) {
+            .Ok(s) => ascii_lower_str(s),
+            .Err(_) => continue,
+        }
+        let v_start = col + 1u64
+        while v_start < lv.len && (lv[v_start] == 0x20u8 || lv[v_start] == 0x09u8) {
+            v_start = v_start + 1u64
+        }
+        let v_raw = match try std.text.from_utf8(lv[v_start..lv.len].to_vec()) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if k_raw == "content-length" {
+            content_len = std.num.parse_u64(v_raw) ?? 0u64
+        } else if k_raw == "sec-websocket-key" {
+            ws_key = v_raw
+        } else if k_raw == "upgrade" {
+            if ascii_lower_str(v_raw) == "websocket" {
+                is_ws = true
+            }
+        }
+    }
+
+    if content_len > 4_194_304u64 { return .None } // 4 MiB body cap
+    let body_start = hdr_end + 4u64
+    let total_need = body_start + content_len
+    if buf.len < total_need { return .None }
+    let body = if content_len > 0u64 {
+        match try std.text.from_utf8(buf[body_start..total_need].to_vec()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    let ws_ok = is_ws && ws_key.len > 0u64
+    .Some((
+        HttpRequest {
+            method,
+            path,
+            ws_key,
+            is_ws_upgrade: ws_ok,
+            body,
+        },
+        total_need,
+    ))
+}
+
+/// Builds an HTTP/1.1 response with CORS headers and `Content-Length`.
+pub fn http_build_response(status: str, content_type: str, body: str) -> Vec<u8> {
+    let body_b = std.bytes.of_str(body)
+    let blen = body_b.len()
+    let hdr = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: keep-alive\r\n\r\n"
+    let hb = std.bytes.of_str(hdr)
+    let out = std.bytes.Bytes.with_capacity(hb.len() + blen)
+    out.push_bytes(hb.view_of())
+    out.push_bytes(body_b.view_of())
+    out.into_vec()
+}
+
+/// Builds an HTTP/1.1 101 Switching Protocols response for RFC 6455 WebSocket upgrade.
+pub fn http_build_ws_upgrade_response(sec_key: str) -> Vec<u8> {
+    let accept = ws_accept_key(sec_key)
+    let hdr = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+    std.bytes.of_str(hdr)
+}

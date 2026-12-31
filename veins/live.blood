@@ -218,6 +218,20 @@ pub fn archive_and_index_block(
     touched
 }
 
+priv fn notify_esplora_if_some(
+    mut esplora_opt: Option<EsploraServer>,
+    header_chain: btc.bloodline.HeaderChain,
+    mempool: btc.newblood.Mempool,
+    now_unix: u64,
+    now_ns: u64,
+) needs { std.sys.Net } {
+    if std.mem.replace(mut esplora_opt, .None) is .Some(hsrv) {
+        hsrv.push_ws_update(header_chain, mempool, now_unix, now_ns)
+        let prev = std.mem.replace(mut esplora_opt, .Some(move hsrv))
+        if move prev is .Some(ps) { ps.close() }
+    }
+}
+
 priv fn notify_electrum_if_some(
     mut electrum_opt: Option<ElectrumServer>,
     header_chain: btc.bloodline.HeaderChain,
@@ -486,8 +500,10 @@ pub fn follow_tip_on_fds_with_stratum(
 } {
     let no_shindex: Option<btc.bloodbank.ShIndex> = .None
     let no_electrum: Option<ElectrumServer> = .None
+    let no_esplora: Option<EsploraServer> = .None
     defer {
         if move no_electrum is .Some(e) { e.close() }
+        if move no_esplora is .Some(h) { h.close() }
     }
     follow_tip_on_fds_full(
         move fds,
@@ -498,6 +514,7 @@ pub fn follow_tip_on_fds_with_stratum(
         mut stratum_opt,
         mut no_shindex,
         mut no_electrum,
+        mut no_esplora,
         cfg,
     )?
 }
@@ -513,6 +530,7 @@ pub fn follow_tip_on_fds_full(
     mut stratum_opt: Option<btc.stone.StratumServer>,
     mut shindex_opt: Option<btc.bloodbank.ShIndex>,
     mut electrum_opt: Option<ElectrumServer>,
+    mut esplora_opt: Option<EsploraServer>,
     cfg: LiveConfig,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
@@ -672,6 +690,10 @@ pub fn follow_tip_on_fds_full(
     defer std.sync.Channel.release<ElectrumDiskJob>(move el_req_ch)
     let el_res_ch = std.sync.Channel.new<ElectrumDiskResult>(32u64)
     defer std.sync.Channel.release<ElectrumDiskResult>(move el_res_ch)
+    let esp_req_ch = std.sync.Channel.new<EsploraDiskJob>(32u64)
+    defer std.sync.Channel.release<EsploraDiskJob>(move esp_req_ch)
+    let esp_res_ch = std.sync.Channel.new<EsploraDiskResult>(32u64)
+    defer std.sync.Channel.release<EsploraDiskResult>(move esp_res_ch)
     let sh_compact_work_ch = std.sync.Channel.new<btc.bloodbank.ShCompactionJob>(2u64)
     defer std.sync.Channel.release<btc.bloodbank.ShCompactionJob>(move sh_compact_work_ch)
     let sh_compact_cancel = std.sync.Atomic.new<u64>(0u64)
@@ -948,6 +970,8 @@ pub fn follow_tip_on_fds_full(
                             shindex_opt,
                             pass_touched.view_of(),
                         )
+                        let tip_now_u = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                        notify_esplora_if_some(mut esplora_opt, header_chain, mempool, tip_now_u, std.sys.Clock.now())
                     }
                 } else {
                     // Case 2: Competing heavier branch -> check if every block in the new branch has arrived.
@@ -1461,6 +1485,77 @@ pub fn follow_tip_on_fds_full(
             if move prev_esrv is .Some(pe) { pe.close() }
         }
 
+        // Poll Esplora + mempool.space HTTP/1.1 + WebSocket server (with off-loop disk workers).
+        if std.mem.replace(mut esplora_opt, .None) is .Some(hsrv) {
+            loop {
+                match esp_res_ch.try_recv() {
+                    .Ok(hres) => hsrv.apply_disk_result(hres, chainstate, mempool),
+                    .Err(_) => break,
+                }
+            }
+            let http_now_u = if cfg.now_unix > 0u32 {
+                cfg.now_unix.to_u64()
+            } else {
+                (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+            }
+            hsrv.poll_once(
+                header_chain,
+                chainstate,
+                mut mempool,
+                archive_opt,
+                shindex_opt,
+                http_now_u,
+                std.sys.Clock.now(),
+            )
+            let hjobs = std.mem.replace(mut hsrv.pending_disk_jobs, Vec.new<EsploraDiskJob>())
+            for hjob in move hjobs {
+                if esp_req_ch.try_send(move hjob) is .Ok(_) {
+                    let ht = fork {
+                        if (try esp_req_ch.recv()) is .Ok(job) {
+                            let res = run_esplora_disk_job(job)
+                            let _ = esp_res_ch.try_send(res)
+                        }
+                    }
+                    prop_tasks.push_linear(move ht)
+                }
+            }
+            let hbcasts = std.mem.replace(mut hsrv.broadcast_txs, Vec.new<(btc.wire.Tx, [u8; 32])>())
+            for (_, btxid) in move hbcasts {
+                txs_accepted = txs_accepted + 1u64
+                let (bwtxid, brate) = match mempool.relay_info(btxid) {
+                    .Some(ri) => ri,
+                    .None => (btxid, 0u64),
+                }
+                for pi in 0u64..peers.len() {
+                    if !peers[pi].alive { continue }
+                    if peer_feefilter[pi] > 0u64 && brate < peer_feefilter[pi] { continue }
+                    let ann = Vec.with_capacity<InvVector>(1u64)
+                    if peer_wtxid_relay[pi] {
+                        ann.push(InvVector { kind: MSG_WTX, hash: bwtxid })
+                    } else {
+                        ann.push(InvVector { kind: MSG_WITNESS_TX, hash: btxid })
+                    }
+                    if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.Inv(move ann))
+                        || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi]) {
+                        peers[pi].alive = false
+                        if use_poller { deregister_quiet(mut poller, peers[pi].fd) }
+                    }
+                }
+            }
+            if use_poller {
+                let h_tok = std.sys.Token { raw: 0x8000_0000_0000_0002u64 }
+                let h_int = std.sys.Interest.of(.Readable)
+                let _ = try { std.sys.Poll.register_fd(mut poller, hsrv.listen_fd.borrow(), h_tok, h_int)?; true } catch { std.sys.IoError { .. } => false }
+                for hci in 0u64..hsrv.clients.len() {
+                    if hsrv.clients[hci].alive {
+                        let _ = try { std.sys.Poll.register_fd(mut poller, hsrv.clients[hci].fd.borrow(), h_tok, h_int)?; true } catch { std.sys.IoError { .. } => false }
+                    }
+                }
+            }
+            let prev_hsrv = std.mem.replace(mut esplora_opt, .Some(move hsrv))
+            if move prev_hsrv is .Some(ph) { ph.close() }
+        }
+
         // Drain any pending non-blocking outbound peer frames.
         for pi in 0u64..peers.len() {
             if !peers[pi].alive { continue }
@@ -1873,6 +1968,7 @@ pub fn follow_tip_multi_addrs_full(
     mut stratum_opt: Option<btc.stone.StratumServer>,
     mut shindex_opt: Option<btc.bloodbank.ShIndex>,
     mut electrum_opt: Option<ElectrumServer>,
+    mut esplora_opt: Option<EsploraServer>,
     cfg: LiveConfig,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
@@ -1924,6 +2020,7 @@ pub fn follow_tip_multi_addrs_full(
             mut stratum_opt,
             mut shindex_opt,
             mut electrum_opt,
+            mut esplora_opt,
             cfg.clone(),
         )?
         total_blocks = total_blocks + st.blocks_connected

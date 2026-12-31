@@ -287,7 +287,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             //   Without Electrum: 80% `utxo.hot`, 20% `raw_reorder`
             //   With Electrum:    60% `utxo.hot`, 20% `raw_reorder`, 20% `shindex.hot`
             let electrum_tcp_env = std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") ?? ""
+            let http_tcp_env = std.sys.Env.var("BLOODMONEY_HTTP_TCP") ?? ""
             let enable_electrum = electrum_tcp_env.len > 0u64
+            let enable_http = http_tcp_env.len > 0u64
+            let enable_shindex = enable_electrum || enable_http
             let mem_mb = match std.sys.Env.var("BLOODMONEY_MEM_MB") {
                 .Some(s) => std.num.parse_u64(s) ?? auto_mem_mb(),
                 .None => auto_mem_mb(),
@@ -537,7 +540,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
-            let enable_sparse_cache = enable_electrum && !enable_archive
+            let enable_sparse_cache = enable_shindex && !enable_archive
             let archive_format = if enable_archive || enable_sparse_cache {
                 match std.sys.Env.var("BLOODMONEY_ARCHIVE_FORMAT") {
                     .Some(v) => if v == "core" || v == "raw" {
@@ -563,7 +566,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             let archive_dir = if enable_archive { "$datadir/blocks" } else { "" }
             let live_blocks_dir = if enable_archive || enable_sparse_cache { "$datadir/blocks" } else { "" }
-            let shindex_dir = if enable_electrum { "$datadir/shindex" } else { "" }
+            let shindex_dir = if enable_shindex { "$datadir/shindex" } else { "" }
             let follow_tip = match std.sys.Env.var("BLOODMONEY_FOLLOW") {
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
@@ -912,7 +915,31 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             } else {
                                 .None
                             }
-                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum)...\n")?
+                            let esplora_opt: Option<btc.veins.EsploraServer> = if enable_http {
+                                let h_addrs = Vec.new<std.sys.SocketAddr>()
+                                parse_peer_list(http_tcp_env, mut h_addrs)
+                                if h_addrs.is_empty() {
+                                    std.sys.Stdio.write_out("Invalid BLOODMONEY_HTTP_TCP address: $http_tcp_env\n")?
+                                    return 1u8
+                                }
+                                let h_res = try btc.veins.EsploraServer.bind(h_addrs[0u64])
+                                match move h_res {
+                                    .Ok(hs) => {
+                                        let _ = try std.sys.Stdio.write_out("Esplora + mempool.space HTTP/WS listening on $http_tcp_env\n")
+                                        .Some(move hs)
+                                    },
+                                    .Err(_) => {
+                                        std.sys.Stdio.write_out("Failed to bind BLOODMONEY_HTTP_TCP on $http_tcp_env\n")?
+                                        return 1u8
+                                    },
+                                }
+                            } else {
+                                .None
+                            }
+                            defer {
+                                if move esplora_opt is .Some(hs) { hs.close() }
+                            }
+                            std.sys.Stdio.write_out("Entering live tip-following mode (archive=$enable_archive, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum, http=$enable_http)...\n")?
                             let live_arch: Option<btc.bloodbank.BlockArchive> = if live_blocks_dir != "" {
                                 try {
                                     .Some(btc.bloodbank.BlockArchive.open_with_format(live_blocks_dir, params.magic, 0u64, archive_format)?)
@@ -967,6 +994,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 mut stratum_opt,
                                 mut shindex_opt,
                                 mut electrum_opt,
+                                mut esplora_opt,
                                 live_cfg,
                             )?
                         }

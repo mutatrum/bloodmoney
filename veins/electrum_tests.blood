@@ -464,6 +464,8 @@ test "Pruned + indexed Electrum defers missing blocks, fetches over P2P with dec
             archive_new_blocks: false,
             electrum_decoys: 2u64,
         }
+        let no_esplora: Option<EsploraServer> = .None
+        defer { if move no_esplora is .Some(h) { h.close() } }
         let stats = follow_tip_on_fds_full(
             move fds,
             mut hc,
@@ -473,6 +475,7 @@ test "Pruned + indexed Electrum defers missing blocks, fetches over P2P with dec
             mut no_stratum,
             mut si_opt,
             mut electrum_opt,
+            mut no_esplora,
             live_cfg,
         )?
         assert stats.tip_height == 5u32

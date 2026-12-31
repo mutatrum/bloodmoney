@@ -1,0 +1,413 @@
+/// Esplora REST + `mempool.space` frontend JSON serialization helpers (`btc.veins`).
+/// Zero external DB or RPC polling: formats directly from `HeaderChain`, `Mempool`,
+/// `FeeEstimator`, `wire.Block`, and `wire.Tx`.
+namespace btc.veins;
+
+priv const MAX_PROJ_BLOCK_WEIGHT: u64 = 3_996_000u64 // leave ~4k WU for coinbase + header
+priv const MAX_PROJ_BLOCKS: u64 = 8u64
+
+pub fn hash32_display_hex(h: [u8; 32]) -> str {
+    let rev: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        rev[i] = h[31u64 - i]
+    }
+    let s: [u8] = rev
+    std.enc.hex_str(s)
+}
+
+/// Computes floating-point Bitcoin difficulty from compact `bits` (0x1d00ffff = 1.0).
+pub fn bits_to_difficulty_f64(bits: u32) -> f64 {
+    let shift = ((bits >> 24u32) & 0xffu32).to_i32()
+    let mant = (bits & 0x007f_ffffu32).to_f64()
+    if mant <= 0.0 { return 1.0 }
+    let d = 65535.0 / mant
+    let s = shift
+    while s < 29i32 {
+        d = d * 256.0
+        s = s + 1i32
+    }
+    while s > 29i32 {
+        d = d / 256.0
+        s = s - 1i32
+    }
+    d
+}
+
+/// Computes median-time-past (MTP) of up to 11 ancestors ending at `node_idx`.
+pub fn header_node_mediantime(header_chain: btc.bloodline.HeaderChain, node_idx: u64) -> u32 {
+    let times = Vec.with_capacity<u32>(11u64)
+    let cur = node_idx
+    for _ in 0u64..11u64 {
+        times.push(header_chain.nodes[cur].header.time)
+        if header_chain.nodes[cur].height == 0u32 { break }
+        cur = header_chain.nodes[cur].parent_idx
+    }
+    // Insertion sort ascending
+    let i = 1u64
+    while i < times.len() {
+        let v = times[i]
+        let j = i
+        while j > 0u64 && times[j - 1u64] > v {
+            times[j] = times[j - 1u64]
+            j = j - 1u64
+        }
+        times[j] = v
+        i = i + 1u64
+    }
+    times[times.len() / 2u64]
+}
+
+/// Formats an Esplora `/api/block/:hash` (or `/api/v1/blocks` with `include_extras=true`) JSON object.
+pub fn esplora_block_json(
+    node: btc.bloodline.HeaderNode,
+    mediantime: u32,
+    tx_count: u64,
+    size: u64,
+    weight: u64,
+    include_extras: bool,
+    total_fees: i64,
+    reward: i64,
+) -> str {
+    let id_hex = hash32_display_hex(node.hash)
+    let mr_hex = hash32_display_hex(node.header.merkle_root)
+    let prev_hex = hash32_display_hex(node.header.prev_block)
+    let diff = bits_to_difficulty_f64(node.header.bits)
+    let prev_field = if node.height == 0u32 {
+        "null"
+    } else {
+        "\"$prev_hex\""
+    }
+    if !include_extras {
+        return "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff}"
+    }
+    let vsize = (weight + 3u64) / 4u64
+    let avg_fee: i64 = if tx_count > 1u64 { total_fees / (tx_count - 1u64).to_i64() } else { 0i64 }
+    let avg_rate: i64 = if vsize > 0u64 { total_fees / vsize.to_i64() } else { 0i64 }
+    let med_rate = avg_rate
+    "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff,\"extras\":{\"totalFees\":$total_fees,\"medianFee\":$med_rate,\"feeRange\":[$med_rate,$med_rate],\"reward\":$reward,\"pool\":{\"id\":0,\"name\":\"Unknown\",\"slug\":\"unknown\"},\"avgFee\":$avg_fee,\"avgFeeRate\":$avg_rate}}"
+}
+
+/// Formats Esplora `status` JSON object for a transaction.
+pub fn esplora_tx_status_json(
+    confirmed: bool,
+    block_height: u32,
+    block_hash_hex: str,
+    block_time: u32,
+) -> str {
+    if confirmed {
+        "{\"confirmed\":true,\"block_height\":$block_height,\"block_hash\":\"$block_hash_hex\",\"block_time\":$block_time}"
+    } else {
+        "{\"confirmed\":false}"
+    }
+}
+
+/// Formats a single `TxOut` as Esplora `vout` / `prevout` JSON.
+pub fn esplora_vout_json(outp: btc.wire.TxOut, chain_id: btc.bloodline.ChainId) -> str {
+    let spk = outp.script_pubkey.view_of()
+    let spk_hex = std.enc.hex_str(spk)
+    let spk_type = classify_esplora_spk_type(spk)
+    let addr_field = match script_pubkey_to_address(spk, chain_id) {
+        .Some(a) => ",\"scriptpubkey_address\":\"$a\"",
+        .None => "",
+    }
+    "{\"scriptpubkey\":\"$spk_hex\",\"scriptpubkey_asm\":\"\",\"scriptpubkey_type\":\"$spk_type\"$addr_field,\"value\":${outp.value}}"
+}
+
+/// Formats a decoded `wire.Tx` into Esplora `/api/tx/:txid` JSON.
+pub fn esplora_tx_json(
+    tx: btc.wire.Tx,
+    txid_hex: str,
+    chain_id: btc.bloodline.ChainId,
+    confirmed: bool,
+    block_height: u32,
+    block_hash_hex: str,
+    block_time: u32,
+    fee: i64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let size_b = std.bytes.Bytes.new()
+    tx.encode(mut size_b)
+    let size = size_b.len()
+    let weight = tx.weight()
+    let is_cb = tx.is_coinbase()
+
+    let head = "{\"txid\":\"$txid_hex\",\"version\":${tx.version},\"locktime\":${tx.lock_time},\"vin\":["
+    out.push_bytes(std.bytes.of_str(head).view_of())
+    for i in 0u64..tx.inputs.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let inp = tx.inputs[i]
+        let prev_txid_hex = hash32_display_hex(inp.prevout.txid)
+        let ss_hex = std.enc.hex_str(inp.script_sig.view_of())
+        let cb_str = if is_cb { "true" } else { "false" }
+        let vin_a = "{\"txid\":\"$prev_txid_hex\",\"vout\":${inp.prevout.vout},\"prevout\":null,\"scriptsig\":\"$ss_hex\",\"scriptsig_asm\":\"\""
+        out.push_bytes(std.bytes.of_str(vin_a).view_of())
+        if !inp.witness.is_empty() {
+            out.push_bytes(std.bytes.of_str(",\"witness\":[").view_of())
+            for wi in 0u64..inp.witness.len() {
+                if wi > 0u64 { out.push_byte(0x2cu8) }
+                let whex = std.enc.hex_str(inp.witness.item(wi))
+                let wq = "\"$whex\""
+                out.push_bytes(std.bytes.of_str(wq).view_of())
+            }
+            out.push_byte(0x5du8)
+        }
+        let vin_b = ",\"is_coinbase\":$cb_str,\"sequence\":${inp.sequence}}"
+        out.push_bytes(std.bytes.of_str(vin_b).view_of())
+    }
+
+    out.push_bytes(std.bytes.of_str("],\"vout\":[").view_of())
+    for i in 0u64..tx.outputs.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let vj = esplora_vout_json(tx.outputs[i], chain_id)
+        out.push_bytes(std.bytes.of_str(vj).view_of())
+    }
+
+    let status_j = esplora_tx_status_json(confirmed, block_height, block_hash_hex, block_time)
+    let tail = "],\"size\":$size,\"weight\":$weight,\"fee\":$fee,\"status\":$status_j}"
+    out.push_bytes(std.bytes.of_str(tail).view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "{}",
+    }
+}
+
+/// Formats `GET /api/mempool` JSON: `{ count, vsize, total_fee, fee_histogram }`.
+pub fn esplora_mempool_json(mp: btc.newblood.Mempool) -> str {
+    let count = mp.entries.len()
+    let total_vsize = 0u64
+    let total_fee = 0i64
+    for (_, e) in mp.entries.entries() {
+        total_vsize = total_vsize + e.vsize
+        total_fee = total_fee + e.fee
+    }
+    let hist = mp.fee_histogram()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let head = "{\"count\":$count,\"vsize\":$total_vsize,\"total_fee\":$total_fee,\"fee_histogram\":["
+    out.push_bytes(std.bytes.of_str(head).view_of())
+    for i in 0u64..hist.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let (rate, vs) = hist[i]
+        let item = "[$rate,$vs]"
+        out.push_bytes(std.bytes.of_str(item).view_of())
+    }
+    out.push_bytes(std.bytes.of_str("]}").view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "{\"count\":0,\"vsize\":0,\"total_fee\":0,\"fee_histogram\":[]}",
+    }
+}
+
+/// Formats `GET /api/mempool/txids` JSON array.
+pub fn esplora_mempool_txids_json(mp: btc.newblood.Mempool) -> str {
+    let out = std.bytes.Bytes.with_capacity(mp.entries.len() * 68u64 + 4u64)
+    out.push_byte(0x5bu8)
+    let first = true
+    for (_, e) in mp.entries.entries() {
+        if !first { out.push_byte(0x2cu8) }
+        first = false
+        let hx = hash32_display_hex(e.txid)
+        let q = "\"$hx\""
+        out.push_bytes(std.bytes.of_str(q).view_of())
+    }
+    out.push_byte(0x5du8)
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "[]",
+    }
+}
+
+/// Formats `GET /api/mempool/recent` (up to 10 most recently admitted txs).
+pub fn esplora_mempool_recent_json(mp: btc.newblood.Mempool) -> str {
+    let top = Vec.with_capacity<(u64, str, i64, u64, i64)>(12u64)
+    for (_, e) in mp.entries.entries() {
+        let val = 0i64
+        for o in e.tx.outputs { val = val + o.value }
+        let hx = hash32_display_hex(e.txid)
+        if top.len() < 10u64 {
+            top.push((e.added_time, hx, e.fee, e.vsize, val))
+        } else {
+            let min_i = 0u64
+            for i in 1u64..top.len() {
+                let (t_i, _, _, _, _) = top[i]
+                let (t_m, _, _, _, _) = top[min_i]
+                if t_i < t_m { min_i = i }
+            }
+            let (t_m, _, _, _, _) = top[min_i]
+            if e.added_time > t_m {
+                top[min_i] = (e.added_time, hx, e.fee, e.vsize, val)
+            }
+        }
+    }
+    // Sort descending by `added_time`
+    let i = 1u64
+    while i < top.len() {
+        let cur = top[i].clone()
+        let (ct, _, _, _, _) = cur
+        let j = i
+        while j > 0u64 {
+            let (pt, _, _, _, _) = top[j - 1u64]
+            if pt < ct {
+                top[j] = top[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        top[j] = move cur
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(0x5bu8)
+    for idx in 0u64..top.len() {
+        if idx > 0u64 { out.push_byte(0x2cu8) }
+        let (_, hx, fee, vs, val) = top[idx]
+        let item = "{\"txid\":\"$hx\",\"fee\":$fee,\"vsize\":$vs,\"value\":$val}"
+        out.push_bytes(std.bytes.of_str(item).view_of())
+    }
+    out.push_byte(0x5du8)
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "[]",
+    }
+}
+
+/// Formats `GET /api/fee-estimates` JSON (`{ "1": ..., "3": ..., "6": ..., "144": ... }`).
+pub fn esplora_fee_estimates_json(mp: btc.newblood.Mempool) -> str {
+    let f1 = mp.estimate_fee_sat_kvb(1u32).to_f64() / 1000.0
+    let f2 = mp.estimate_fee_sat_kvb(2u32).to_f64() / 1000.0
+    let f3 = mp.estimate_fee_sat_kvb(3u32).to_f64() / 1000.0
+    let f6 = mp.estimate_fee_sat_kvb(6u32).to_f64() / 1000.0
+    let f12 = mp.estimate_fee_sat_kvb(12u32).to_f64() / 1000.0
+    let f24 = mp.estimate_fee_sat_kvb(24u32).to_f64() / 1000.0
+    let f144 = mp.estimate_fee_sat_kvb(144u32).to_f64() / 1000.0
+    "{\"1\":$f1,\"2\":$f2,\"3\":$f3,\"6\":$f6,\"12\":$f12,\"24\":$f24,\"144\":$f144}"
+}
+
+/// Projects up to 8 upcoming mempool blocks (4M weight each) from `mp.top_by_ancestor_feerate()`
+/// for `mempool-frontend`'s `GET /api/v1/fees/mempool-blocks`.
+pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
+    if mp.entries.is_empty() { return "[]" }
+    let ranked = mp.top_by_ancestor_feerate()
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(0x5bu8)
+
+    let idx = 0u64
+    let blk_n = 0u64
+    while idx < ranked.len() && blk_n < MAX_PROJ_BLOCKS {
+        let blk_weight = 0u64
+        let blk_size = 0u64
+        let blk_vsize = 0u64
+        let blk_ntx = 0u64
+        let blk_fees = 0i64
+        let rates = Vec.new<f64>()
+
+        while idx < ranked.len() {
+            let e = ranked[idx]
+            if blk_ntx > 0u64 && blk_weight + e.weight > MAX_PROJ_BLOCK_WEIGHT {
+                break
+            }
+            blk_weight = blk_weight + e.weight
+            let esb = std.bytes.Bytes.new()
+            e.tx.encode(mut esb)
+            blk_size = blk_size + esb.len()
+            blk_vsize = blk_vsize + e.vsize
+            blk_ntx = blk_ntx + 1u64
+            blk_fees = blk_fees + e.fee
+            let rate = if e.vsize > 0u64 { e.fee.to_f64() / e.vsize.to_f64() } else { 1.0 }
+            rates.push(rate)
+            idx = idx + 1u64
+        }
+        if blk_ntx == 0u64 { break }
+        let min_r = rates[rates.len() - 1u64]
+        let max_r = rates[0u64]
+        let med_r = rates[rates.len() / 2u64]
+        if blk_n > 0u64 { out.push_byte(0x2cu8) }
+        let item = "{\"blockSize\":$blk_size,\"blockVSize\":$blk_vsize,\"nTx\":$blk_ntx,\"totalFees\":$blk_fees,\"medianFee\":$med_r,\"feeRange\":[$min_r,$med_r,$max_r]}"
+        out.push_bytes(std.bytes.of_str(item).view_of())
+        blk_n = blk_n + 1u64
+    }
+    out.push_byte(0x5du8)
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "[]",
+    }
+}
+
+/// Formats `GET /api/v1/fees/recommended` JSON (`{ fastestFee, halfHourFee, hourFee, economyFee, minimumFee }`).
+pub fn esplora_recommended_fees_json(mp: btc.newblood.Mempool) -> str {
+    let fastest = (mp.estimate_fee_sat_kvb(1u32) + 999u64) / 1000u64
+    let half_hr = (mp.estimate_fee_sat_kvb(3u32) + 999u64) / 1000u64
+    let hour = (mp.estimate_fee_sat_kvb(6u32) + 999u64) / 1000u64
+    let econ = (mp.estimate_fee_sat_kvb(24u32) + 999u64) / 1000u64
+    let min_f = (mp.mempool_min_feerate + 999u64) / 1000u64
+    let f1 = if fastest < 1u64 { 1u64 } else { fastest }
+    let f3 = if half_hr < 1u64 { 1u64 } else { half_hr }
+    let f6 = if hour < 1u64 { 1u64 } else { hour }
+    let fe = if econ < 1u64 { 1u64 } else { econ }
+    let fm = if min_f < 1u64 { 1u64 } else { min_f }
+    "{\"fastestFee\":$f1,\"halfHourFee\":$f3,\"hourFee\":$f6,\"economyFee\":$fe,\"minimumFee\":$fm}"
+}
+
+/// Computes `GET /api/v1/difficulty-adjustment` directly from `HeaderChain`.
+pub fn esplora_difficulty_adjustment_json(
+    header_chain: btc.bloodline.HeaderChain,
+    now_unix: u64,
+) -> str {
+    let tip_h = header_chain.tip_height()
+    let period = 2016u32
+    let in_epoch = tip_h % period
+    let remaining_blocks = period - in_epoch
+    let next_retarget_height = tip_h + remaining_blocks
+    let progress_pct = (in_epoch.to_f64() * 100.0) / 2016.0
+
+    let epoch_start_idx = header_chain.ancestor_idx(header_chain.best_idx, in_epoch)
+    let tip_time = header_chain.nodes[header_chain.best_idx].header.time.to_u64()
+    let start_time = header_chain.nodes[epoch_start_idx].header.time.to_u64()
+    let elapsed_s = if tip_time > start_time { tip_time - start_time } else { 600u64 }
+    let time_avg_ms: u64 = if in_epoch > 0u32 {
+        (elapsed_s * 1000u64) / in_epoch.to_u64()
+    } else {
+        600_000u64
+    }
+    let expected_s = in_epoch.to_u64() * 600u64
+    let diff_change: f64 = if in_epoch > 0u32 && elapsed_s > 0u64 {
+        let ratio = expected_s.to_f64() / elapsed_s.to_f64()
+        let clamped = if ratio > 4.0 { 4.0 } else if ratio < 0.25 { 0.25 } else { ratio }
+        (clamped - 1.0) * 100.0
+    } else {
+        0.0
+    }
+    let remaining_time_ms = remaining_blocks.to_u64() * time_avg_ms
+    let est_retarget_ms = now_unix * 1000u64 + remaining_time_ms
+    let time_offset_s: i64 = expected_s.to_i64() - elapsed_s.to_i64()
+
+    "{\"progressPercent\":$progress_pct,\"difficultyChange\":$diff_change,\"estimatedRetargetDate\":$est_retarget_ms,\"remainingBlocks\":$remaining_blocks,\"remainingTime\":$remaining_time_ms,\"previousRetarget\":0.0,\"previousTime\":$start_time,\"nextRetargetHeight\":$next_retarget_height,\"timeAvg\":$time_avg_ms,\"adjustedTimeAvg\":$time_avg_ms,\"timeOffset\":$time_offset_s}"
+}
+
+/// Formats `GET /api/v1/backend-info` JSON.
+pub fn esplora_backend_info_json(chain_id: btc.bloodline.ChainId) -> str {
+    let net = match chain_id {
+        btc.bloodline.ChainId.Mainnet => "mainnet",
+        btc.bloodline.ChainId.Testnet3 => "testnet",
+        btc.bloodline.ChainId.Testnet4 => "testnet4",
+        btc.bloodline.ChainId.Signet => "signet",
+        btc.bloodline.ChainId.Regtest => "regtest",
+        _ => "testnet",
+    }
+    "{\"hostname\":\"bloodmoney\",\"gitCommit\":\"bloodmoney\",\"version\":\"0.1.0\",\"network\":\"$net\"}"
+}
+
+/// Formats `GET /api/v1/init-data` (and WebSocket initial snapshot) for `mempool-frontend`.
+pub fn esplora_init_data_json(
+    header_chain: btc.bloodline.HeaderChain,
+    mp: btc.newblood.Mempool,
+    now_unix: u64,
+    recent_blocks_json: str,
+) -> str {
+    let mp_j = esplora_mempool_json(mp)
+    let mb_j = esplora_mempool_blocks_json(mp)
+    let da_j = esplora_difficulty_adjustment_json(header_chain, now_unix)
+    let fees_j = esplora_recommended_fees_json(mp)
+    let bi_j = esplora_backend_info_json(header_chain.params.id)
+    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j}"
+}

@@ -1,0 +1,1391 @@
+/// Built-in Esplora REST + `mempool.space` frontend HTTP/1.1 + WebSocket (`/api/v1/ws`) server
+/// (`btc.veins`), wired directly into `live.blood`'s `epoll` loop + off-loop disk worker.
+///
+/// Serves stock `mempool-frontend` and Esplora/BDK/LDK wallets directly from `HeaderChain`,
+/// `ChainState.utxo`, `Mempool`, `BlockArchive` (`core`/`BMB1`), and `ShIndex` (`SHSEG004`)
+/// with zero `mempool-backend`, `mariadb`, or `electrs`.
+namespace btc.veins;
+
+priv const ESPLORA_MAX_CLIENTS: u64 = 64u64
+priv const ESPLORA_MAX_RX_BYTES: u64 = 4_194_304u64 // 4 MiB max HTTP request
+priv const ESPLORA_MAX_TX_BYTES: u64 = 8_388_608u64 // 8 MiB outbound cap per client
+priv const ESPLORA_PAGE_SIZE: u64 = 25u64
+priv const ESPLORA_ADDR_SCAN_LIMIT: u64 = 5000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EsploraDiskKind {
+    BlockSummary,
+    BlockTxids,
+    BlockTxsPage,
+    RecentBlocks,
+    TxJson,
+    TxHex,
+    TxOutspends,
+    AddrStats,
+    AddrTxsPage,
+    AddrUtxo,
+}
+
+/// Disk-bound Esplora HTTP query offloaded to a background worker thread so archive/disk reads
+/// never stall P2P, Stratum Local, or Electrum.
+pub struct EsploraDiskJob {
+    pub client_id: u64,
+    pub kind: EsploraDiskKind,
+    pub chain_id: btc.bloodline.ChainId,
+    pub include_extras: bool,
+    pub start_index: u64,
+    pub block_hash: [u8; 32],
+    pub block_height: u32,
+    pub block_node: Option<btc.bloodline.HeaderNode>,
+    pub mediantime: u32,
+    pub recent_nodes: Vec<(btc.bloodline.HeaderNode, u32)>, // (node, mediantime)
+    pub txid: [u8; 32],
+    pub tx_candidates: Vec<([u8; 32], u32, u32, u16)>, // (block_hash, height, block_time, tx_pos)
+    pub addr_str: str,
+    pub addr_spk: Vec<u8>,
+    pub addr_sh: [u8; 32],
+    pub addr_tx_count: u64,
+    pub addr_blocks: Vec<([u8; 32], u32, u32, Vec<u32>)>, // (block_hash, height, block_time, sorted tx_pos)
+    pub mempool_txs: Vec<(btc.wire.Tx, [u8; 32], i64)>,
+    pub archive: btc.bloodbank.BlockArchive,
+}
+
+pub struct EsploraDiskResult {
+    pub client_id: u64,
+    pub kind: EsploraDiskKind,
+    pub response_bytes: Vec<u8>,
+    // For `TxOutspends` & `AddrUtxo` & `AddrStats`: candidate outputs resolved on main thread against `chainstate.utxo`.
+    pub cand_outpoints: Vec<([u8; 32], u32, u32, [u8; 32], u32, i64)>, // (txid, vout, height, bhash, btime, value)
+    pub addr_str: str,
+    pub addr_tx_count: u64,
+    pub mempool_funded_cnt: u64,
+    pub mempool_funded_sum: i64,
+    pub mempool_spent_cnt: u64,
+    pub mempool_spent_sum: i64,
+    pub mempool_tx_cnt: u64,
+}
+
+priv fn archive_get_quiet(arch: btc.bloodbank.BlockArchive, bh: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        arch.get_raw_block(bh)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        btc.bloodbank.ArchiveError.CorruptIndex => .None,
+        btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
+    }
+}
+
+/// Executes an offloaded Esplora disk query on a background worker thread using zero-full-decode
+/// `extract_tx_slices` / `extract_all_txids` / `txid_from_slice`.
+pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { std.sys.Fs } {
+    let empty_cands = Vec.new<([u8; 32], u32, u32, [u8; 32], u32, i64)>()
+    match job.kind {
+        EsploraDiskKind.BlockSummary => {
+            let .Some(node) = job.block_node else {
+                return make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Block not found"))
+            }
+            let raw_opt = archive_get_quiet(job.archive, job.block_hash)
+            let .Some(raw) = raw_opt else {
+                let body = esplora_block_json(node, job.mediantime, 0u64, 80u64, 320u64, job.include_extras, 0i64, 0i64)
+                return make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+            }
+            let (tx_cnt, sz, wt, fees, reward) = quick_block_metrics(raw.view_of(), node.height)
+            let body = esplora_block_json(node, job.mediantime, tx_cnt, sz, wt, job.include_extras, fees, reward)
+            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.RecentBlocks => {
+            let out = std.bytes.Bytes.with_capacity(4096u64)
+            out.push_byte(0x5bu8)
+            for i in 0u64..job.recent_nodes.len() {
+                if i > 0u64 { out.push_byte(0x2cu8) }
+                let (node, mtp) = job.recent_nodes[i]
+                let raw_opt = archive_get_quiet(job.archive, node.hash)
+                let item = match raw_opt {
+                    .Some(raw) => {
+                        let (tx_cnt, sz, wt, fees, reward) = quick_block_metrics(raw.view_of(), node.height)
+                        esplora_block_json(node, mtp, tx_cnt, sz, wt, job.include_extras, fees, reward)
+                    },
+                    .None => esplora_block_json(node, mtp, 0u64, 80u64, 320u64, job.include_extras, 0i64, 0i64),
+                }
+                out.push_bytes(std.bytes.of_str(item).view_of())
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
+            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.BlockTxids => {
+            let raw_opt = archive_get_quiet(job.archive, job.block_hash)
+            let .Some(raw) = raw_opt else {
+                return make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Block not found"))
+            }
+            let txids = match try btc.wire.extract_all_txids(raw.view_of()) {
+                .Ok(v) => v,
+                .Err(_) => return make_disk_resp(job.client_id, job.kind, http_build_response("500 Internal Server Error", "text/plain", "Decode error")),
+            }
+            let out = std.bytes.Bytes.with_capacity(txids.len() * 68u64 + 4u64)
+            out.push_byte(0x5bu8)
+            for i in 0u64..txids.len() {
+                if i > 0u64 { out.push_byte(0x2cu8) }
+                let hx = hash32_display_hex(txids[i])
+                let q = "\"$hx\""
+                out.push_bytes(std.bytes.of_str(q).view_of())
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
+            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.BlockTxsPage => {
+            let raw_opt = archive_get_quiet(job.archive, job.block_hash)
+            let .Some(raw) = raw_opt else {
+                return make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Block not found"))
+            }
+            let targets = Vec.with_capacity<u32>(ESPLORA_PAGE_SIZE)
+            for i in 0u64..ESPLORA_PAGE_SIZE {
+                targets.push((job.start_index + i).to_u32())
+            }
+            let slices = match try btc.wire.extract_tx_slices(raw.view_of(), targets.view_of()) {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<(u32, u64, u64)>(),
+            }
+            let bhash_hex = hash32_display_hex(job.block_hash)
+            let btime = match job.block_node { .Some(n) => n.header.time, .None => 0u32 }
+            let out = std.bytes.Bytes.with_capacity(4096u64)
+            out.push_byte(0x5bu8)
+            let wrote = 0u64
+            for (_, s0, s1) in slices {
+                let sl = raw.view_of()[s0..s1]
+                let cur = btc.wire.Cursor.new()
+                if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
+                    let tid = tx.txid()
+                    if wrote > 0u64 { out.push_byte(0x2cu8) }
+                    let tj = esplora_tx_json(tx, hash32_display_hex(tid), job.chain_id, true, job.block_height, bhash_hex, btime, 0i64)
+                    out.push_bytes(std.bytes.of_str(tj).view_of())
+                    wrote = wrote + 1u64
+                }
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
+            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.TxJson => {
+            for (bh, h, btime, tpos) in job.tx_candidates {
+                let raw_opt = archive_get_quiet(job.archive, bh)
+                let .Some(raw) = raw_opt else { continue }
+                let targets = [tpos.to_u32()]
+                if (try btc.wire.extract_tx_slices(raw.view_of(), targets)) is .Ok(slices) {
+                    if !slices.is_empty() {
+                        let (_, s0, s1) = slices[0u64]
+                        let sl = raw.view_of()[s0..s1]
+                        if (try btc.wire.txid_from_slice(sl)) is .Ok(got_tid) {
+                            if got_tid == job.txid {
+                                let cur = btc.wire.Cursor.new()
+                                if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
+                                    let body = esplora_tx_json(
+                                        tx,
+                                        hash32_display_hex(job.txid),
+                                        job.chain_id,
+                                        true,
+                                        h,
+                                        hash32_display_hex(bh),
+                                        btime,
+                                        0i64,
+                                    )
+                                    return make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Transaction not found"))
+        },
+        EsploraDiskKind.TxHex => {
+            for (bh, _, _, tpos) in job.tx_candidates {
+                let raw_opt = archive_get_quiet(job.archive, bh)
+                let .Some(raw) = raw_opt else { continue }
+                let targets = [tpos.to_u32()]
+                if (try btc.wire.extract_tx_slices(raw.view_of(), targets)) is .Ok(slices) {
+                    if !slices.is_empty() {
+                        let (_, s0, s1) = slices[0u64]
+                        let sl = raw.view_of()[s0..s1]
+                        if (try btc.wire.txid_from_slice(sl)) is .Ok(got_tid) {
+                            if got_tid == job.txid {
+                                return make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "text/plain", std.enc.hex_str(sl)))
+                            }
+                        }
+                    }
+                }
+            }
+            make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Transaction not found"))
+        },
+        EsploraDiskKind.TxOutspends => {
+            let cands = Vec.new<([u8; 32], u32, u32, [u8; 32], u32, i64)>()
+            for (bh, h, btime, tpos) in job.tx_candidates {
+                let raw_opt = archive_get_quiet(job.archive, bh)
+                let .Some(raw) = raw_opt else { continue }
+                let targets = [tpos.to_u32()]
+                if (try btc.wire.extract_tx_slices(raw.view_of(), targets)) is .Ok(slices) {
+                    if !slices.is_empty() {
+                        let (_, s0, s1) = slices[0u64]
+                        let sl = raw.view_of()[s0..s1]
+                        if (try btc.wire.txid_from_slice(sl)) is .Ok(got_tid) {
+                            if got_tid == job.txid {
+                                let cur = btc.wire.Cursor.new()
+                                if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
+                                    for vi in 0u64..tx.outputs.len() {
+                                        cands.push((job.txid, vi.to_u32(), h, bh, btime, tx.outputs[vi].value))
+                                    }
+                                    return EsploraDiskResult {
+                                        client_id: job.client_id,
+                                        kind: job.kind,
+                                        response_bytes: Vec.new<u8>(),
+                                        cand_outpoints: move cands,
+                                        addr_str: "",
+                                        addr_tx_count: 0u64,
+                                        mempool_funded_cnt: 0u64,
+                                        mempool_funded_sum: 0i64,
+                                        mempool_spent_cnt: 0u64,
+                                        mempool_spent_sum: 0i64,
+                                        mempool_tx_cnt: 0u64,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Transaction not found"))
+        },
+        EsploraDiskKind.AddrTxsPage => {
+            let out = std.bytes.Bytes.with_capacity(4096u64)
+            out.push_byte(0x5bu8)
+            let wrote = 0u64
+            // First emit unconfirmed mempool txs (only on page 0 when `start_index == 0`)
+            if job.start_index == 0u64 {
+                for (mtx, mtid, mfee) in job.mempool_txs {
+                    if wrote >= ESPLORA_PAGE_SIZE { break }
+                    if wrote > 0u64 { out.push_byte(0x2cu8) }
+                    let tj = esplora_tx_json(mtx, hash32_display_hex(mtid), job.chain_id, false, 0u32, "", 0u32, mfee)
+                    out.push_bytes(std.bytes.of_str(tj).view_of())
+                    wrote = wrote + 1u64
+                }
+            }
+            // Then emit paginated confirmed txs (already sliced to <= 25 txs descending!)
+            for (bh, h, btime, pos_list) in job.addr_blocks {
+                if wrote >= ESPLORA_PAGE_SIZE { break }
+                let raw_opt = archive_get_quiet(job.archive, bh)
+                let .Some(raw) = raw_opt else { continue }
+                if (try btc.wire.extract_tx_slices(raw.view_of(), pos_list.view_of())) is .Ok(slices) {
+                    let bhash_hex = hash32_display_hex(bh)
+                    let si = slices.len()
+                    while si > 0u64 && wrote < ESPLORA_PAGE_SIZE {
+                        si = si - 1u64
+                        let (_, s0, s1) = slices[si]
+                        let sl = raw.view_of()[s0..s1]
+                        let cur = btc.wire.Cursor.new()
+                        if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
+                            let tid = tx.txid()
+                            if wrote > 0u64 { out.push_byte(0x2cu8) }
+                            let tj = esplora_tx_json(tx, hash32_display_hex(tid), job.chain_id, true, h, bhash_hex, btime, 0i64)
+                            out.push_bytes(std.bytes.of_str(tj).view_of())
+                            wrote = wrote + 1u64
+                        }
+                    }
+                }
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
+            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.AddrUtxo => {
+            let cands = collect_addr_outputs(job)
+            EsploraDiskResult {
+                client_id: job.client_id,
+                kind: job.kind,
+                response_bytes: Vec.new<u8>(),
+                cand_outpoints: move cands,
+                addr_str: job.addr_str.clone(),
+                addr_tx_count: job.addr_tx_count,
+                mempool_funded_cnt: 0u64,
+                mempool_funded_sum: 0i64,
+                mempool_spent_cnt: 0u64,
+                mempool_spent_sum: 0i64,
+                mempool_tx_cnt: 0u64,
+            }
+        },
+        EsploraDiskKind.AddrStats => {
+            let cands = collect_addr_outputs(job)
+            let mf_cnt = 0u64
+            let mf_sum = 0i64
+            for (mtx, _, _) in job.mempool_txs {
+                for outp in mtx.outputs {
+                    if outp.script_pubkey.view_of() == job.addr_spk.view_of() {
+                        mf_cnt = mf_cnt + 1u64
+                        mf_sum = mf_sum + outp.value
+                    }
+                }
+            }
+            EsploraDiskResult {
+                client_id: job.client_id,
+                kind: job.kind,
+                response_bytes: Vec.new<u8>(),
+                cand_outpoints: move cands,
+                addr_str: job.addr_str.clone(),
+                addr_tx_count: job.addr_tx_count,
+                mempool_funded_cnt: mf_cnt,
+                mempool_funded_sum: mf_sum,
+                mempool_spent_cnt: 0u64,
+                mempool_spent_sum: 0i64,
+                mempool_tx_cnt: job.mempool_txs.len(),
+            }
+        },
+    }
+}
+
+priv fn collect_addr_outputs(job: EsploraDiskJob) -> Vec<([u8; 32], u32, u32, [u8; 32], u32, i64)> needs { std.sys.Fs } {
+    let cands = Vec.new<([u8; 32], u32, u32, [u8; 32], u32, i64)>()
+    let spk_v = job.addr_spk.view_of()
+    for (bh, h, btime, pos_list) in job.addr_blocks {
+        let raw_opt = archive_get_quiet(job.archive, bh)
+        let .Some(raw) = raw_opt else { continue }
+        if (try btc.wire.extract_tx_slices(raw.view_of(), pos_list.view_of())) is .Ok(slices) {
+            for (_, s0, s1) in slices {
+                let sl = raw.view_of()[s0..s1]
+                let cur = btc.wire.Cursor.new()
+                if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
+                    let tid = tx.txid()
+                    for vi in 0u64..tx.outputs.len() {
+                        if tx.outputs[vi].script_pubkey.view_of() == spk_v {
+                            cands.push((tid, vi.to_u32(), h, bh, btime, tx.outputs[vi].value))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cands
+}
+
+priv fn quick_block_metrics(raw: [u8], height: u32) -> (u64, u64, u64, i64, i64) {
+    let sz = raw.len
+    if (try btc.wire.Block.decode_exact(raw)) is .Ok(blk) {
+        let tx_cnt = blk.txs.len()
+        let wt = 320u64 // 80B header * 4
+        for tx in blk.txs { wt = wt + tx.weight() }
+        let reward = 0i64
+        if tx_cnt > 0u64 {
+            for o in blk.txs[0u64].outputs { reward = reward + o.value }
+        }
+        let sub = btc.bloodtest.block_subsidy(height, 210_000u32)
+        let fees = if reward > sub { reward - sub } else { 0i64 }
+        return (tx_cnt, sz, wt, fees, reward)
+    }
+    (0u64, sz, sz * 4u64, 0i64, 0i64)
+}
+
+priv fn make_disk_resp(cid: u64, kind: EsploraDiskKind, bytes: Vec<u8>) -> EsploraDiskResult {
+    EsploraDiskResult {
+        client_id: cid,
+        kind,
+        response_bytes: bytes.clone(),
+        cand_outpoints: Vec.new<([u8; 32], u32, u32, [u8; 32], u32, i64)>(),
+        addr_str: "",
+        addr_tx_count: 0u64,
+        mempool_funded_cnt: 0u64,
+        mempool_funded_sum: 0i64,
+        mempool_spent_cnt: 0u64,
+        mempool_spent_sum: 0i64,
+        mempool_tx_cnt: 0u64,
+    }
+}
+
+// ============================================================================
+// Non-blocking EsploraServer (HTTP/1.1 + WebSocket /api/v1/ws)
+// ============================================================================
+
+pub linear struct EsploraClient {
+    pub id: u64,
+    pub fd: std.os.Fd,
+    pub rx_buf: Vec<u8>,
+    pub tx_buf: Vec<u8>,
+    pub alive: bool,
+    pub is_ws: bool,
+    pub ws_want_blocks: bool,
+    pub ws_want_mempool_blocks: bool,
+    pub ws_want_stats: bool,
+    pub ws_track_sh: Option<[u8; 32]>,
+    pub ws_track_txid: Option<[u8; 32]>,
+}
+
+priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
+    let EsploraClient { id, fd, rx_buf, tx_buf, alive, is_ws, ws_want_blocks, ws_want_mempool_blocks, ws_want_stats, ws_track_sh, ws_track_txid } = move c
+    let _ = id
+    let _ = rx_buf
+    let _ = tx_buf
+    let _ = alive
+    let _ = is_ws
+    let _ = ws_want_blocks
+    let _ = ws_want_mempool_blocks
+    let _ = ws_want_stats
+    let _ = ws_track_sh
+    let _ = ws_track_txid
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub linear struct EsploraServer {
+    pub listen_fd: std.os.Fd,
+    pub clients: Vec<EsploraClient>,
+    pub next_client_id: u64,
+    pub cached_mempool_blocks: str,
+    pub cached_recent_blocks: str,
+    pub last_cache_ns: u64,
+    pub last_ws_push_ns: u64,
+    pub last_mp_count: u64,
+    pub pending_disk_jobs: Vec<EsploraDiskJob>,
+    pub broadcast_txs: Vec<(btc.wire.Tx, [u8; 32])>,
+}
+
+pub fn EsploraServer.bind(addr: std.sys.SocketAddr) -> EsploraServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let opts = std.sys.ListenOptions { backlog: 64i32, reuse_addr: true }
+    let fd = std.sys.Net.listen(addr, opts)?
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    EsploraServer {
+        listen_fd: move fd,
+        clients: Vec.new_linear<EsploraClient>(),
+        next_client_id: 1u64,
+        cached_mempool_blocks: "[]",
+        cached_recent_blocks: "[]",
+        last_cache_ns: 0u64,
+        last_ws_push_ns: 0u64,
+        last_mp_count: 0u64,
+        pending_disk_jobs: Vec.new<EsploraDiskJob>(),
+        broadcast_txs: Vec.new<(btc.wire.Tx, [u8; 32])>(),
+    }
+}
+
+pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
+    let EsploraServer {
+        listen_fd,
+        clients,
+        next_client_id,
+        cached_mempool_blocks,
+        cached_recent_blocks,
+        last_cache_ns,
+        last_ws_push_ns,
+        last_mp_count,
+        pending_disk_jobs,
+        broadcast_txs,
+    } = move s
+    let _ = next_client_id
+    let _ = cached_mempool_blocks
+    let _ = cached_recent_blocks
+    let _ = last_cache_ns
+    let _ = last_ws_push_ns
+    let _ = last_mp_count
+    let _ = pending_disk_jobs
+    let _ = broadcast_txs
+    clients.drain_with { move c => close_esplora_client(move c) }
+    std.sys.Net.close_quiet(move listen_fd)
+}
+
+priv fn queue_client_bytes(mut s: EsploraServer, cid: u64, data: [u8]) {
+    for i in 0u64..s.clients.len() {
+        if s.clients[i].alive && s.clients[i].id == cid {
+            if s.clients[i].tx_buf.len() + data.len <= ESPLORA_MAX_TX_BYTES {
+                for b in data { s.clients[i].tx_buf.push(b) }
+            }
+            break
+        }
+    }
+}
+
+priv fn queue_client_ws_text(mut s: EsploraServer, cid: u64, json: str) {
+    let frame = ws_encode_frame(1u8, std.bytes.of_str(json).view_of())
+    queue_client_bytes(mut s, cid, frame.view_of())
+}
+
+/// Strips `/api/v1` or `/api` prefix and returns `(is_v1, sub_path)`.
+pub fn strip_esplora_prefix(path: str) -> (bool, str) {
+    if path.starts_with("/api/v1/") {
+        let b = std.bytes.of_str(path)
+        let sub = match try std.text.from_utf8(b.view_of()[7u64..b.len()].to_vec()) { .Ok(s) => s, .Err(_) => "/" }
+        return (true, sub)
+    }
+    if path == "/api/v1" { return (true, "/") }
+    if path.starts_with("/api/") {
+        let b = std.bytes.of_str(path)
+        let sub = match try std.text.from_utf8(b.view_of()[4u64..b.len()].to_vec()) { .Ok(s) => s, .Err(_) => "/" }
+        return (false, sub)
+    }
+    if path == "/api" { return (false, "/") }
+    (false, path.clone())
+}
+
+/// Applies a completed off-loop `EsploraDiskResult` on the main thread (resolving O(1) UTXO
+/// spend checks against `chainstate.utxo` and `mempool.spent_outpoints`).
+pub fn EsploraServer.apply_disk_result(
+    mut s: EsploraServer,
+    res: EsploraDiskResult,
+    chainstate: btc.pulse.ChainState,
+    mempool: btc.newblood.Mempool,
+) needs { std.sys.Fs } {
+    if !res.response_bytes.is_empty() {
+        queue_client_bytes(mut s, res.client_id, res.response_bytes.view_of())
+        return
+    }
+    match res.kind {
+        EsploraDiskKind.TxOutspends => {
+            let out = std.bytes.Bytes.with_capacity(res.cand_outpoints.len() * 18u64 + 4u64)
+            out.push_byte(0x5bu8)
+            for i in 0u64..res.cand_outpoints.len() {
+                if i > 0u64 { out.push_byte(0x2cu8) }
+                let (tid, vout, _, _, _, _) = res.cand_outpoints[i]
+                let op = btc.wire.OutPoint { txid: tid, vout }
+                let mp_spent = mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .Some(_)
+                let live_utxo = match try chainstate.utxo.get(op) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+                let is_spent = mp_spent || !live_utxo
+                let item = if is_spent { "{\"spent\":true}" } else { "{\"spent\":false}" }
+                out.push_bytes(std.bytes.of_str(item).view_of())
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+            queue_client_bytes(mut s, res.client_id, http_build_response("200 OK", "application/json", body).view_of())
+        },
+        EsploraDiskKind.AddrUtxo => {
+            let out = std.bytes.Bytes.with_capacity(1024u64)
+            out.push_byte(0x5bu8)
+            let wrote = 0u64
+            for (tid, vout, h, bh, btime, val) in res.cand_outpoints {
+                let op = btc.wire.OutPoint { txid: tid, vout }
+                if mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .Some(_) {
+                    continue
+                }
+                let live = match try chainstate.utxo.get(op) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+                if !live { continue }
+                if wrote > 0u64 { out.push_byte(0x2cu8) }
+                let th = hash32_display_hex(tid)
+                let st = esplora_tx_status_json(true, h, hash32_display_hex(bh), btime)
+                let item = "{\"txid\":\"$th\",\"vout\":$vout,\"status\":$st,\"value\":$val}"
+                out.push_bytes(std.bytes.of_str(item).view_of())
+                wrote = wrote + 1u64
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+            queue_client_bytes(mut s, res.client_id, http_build_response("200 OK", "application/json", body).view_of())
+        },
+        EsploraDiskKind.AddrStats => {
+            let funded_cnt = 0u64
+            let funded_sum = 0i64
+            let spent_cnt = 0u64
+            let spent_sum = 0i64
+            for (tid, vout, _, _, _, val) in res.cand_outpoints {
+                funded_cnt = funded_cnt + 1u64
+                funded_sum = funded_sum + val
+                let op = btc.wire.OutPoint { txid: tid, vout }
+                let live = match try chainstate.utxo.get(op) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+                if !live {
+                    spent_cnt = spent_cnt + 1u64
+                    spent_sum = spent_sum + val
+                }
+            }
+            let body = "{\"address\":\"${res.addr_str}\",\"chain_stats\":{\"funded_txo_count\":$funded_cnt,\"funded_txo_sum\":$funded_sum,\"spent_txo_count\":$spent_cnt,\"spent_txo_sum\":$spent_sum,\"tx_count\":${res.addr_tx_count}},\"mempool_stats\":{\"funded_txo_count\":${res.mempool_funded_cnt},\"funded_txo_sum\":${res.mempool_funded_sum},\"spent_txo_count\":${res.mempool_spent_cnt},\"spent_txo_sum\":${res.mempool_spent_sum},\"tx_count\":${res.mempool_tx_cnt}}}"
+            queue_client_bytes(mut s, res.client_id, http_build_response("200 OK", "application/json", body).view_of())
+        },
+        _ => {},
+    }
+}
+
+/// Refreshes cached `mempool-blocks` and recent 10 block headers JSON (called every ~3s or on `TipChanged`).
+pub fn EsploraServer.refresh_caches(
+    mut s: EsploraServer,
+    header_chain: btc.bloodline.HeaderChain,
+    mempool: btc.newblood.Mempool,
+    now_ns: u64,
+) {
+    s.cached_mempool_blocks = esplora_mempool_blocks_json(mempool)
+    let tip_h = header_chain.tip_height()
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(0x5bu8)
+    let count = if tip_h.to_u64() + 1u64 < 10u64 { tip_h.to_u64() + 1u64 } else { 10u64 }
+    for i in 0u64..count {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let idx = header_chain.ancestor_idx(header_chain.best_idx, i.to_u32())
+        let node = header_chain.nodes[idx]
+        let mtp = header_node_mediantime(header_chain, idx)
+        let sub = btc.bloodtest.block_subsidy(node.height, 210_000u32)
+        let item = esplora_block_json(node, mtp, 0u64, 80u64, 320u64, true, 0i64, sub)
+        out.push_bytes(std.bytes.of_str(item).view_of())
+    }
+    out.push_byte(0x5du8)
+    s.cached_recent_blocks = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+    s.last_cache_ns = now_ns
+    s.last_mp_count = mempool.entries.len()
+}
+
+/// Pushes a live `mempool-frontend` WebSocket snapshot to all subscribed `/api/v1/ws` clients.
+pub fn EsploraServer.push_ws_update(
+    mut s: EsploraServer,
+    header_chain: btc.bloodline.HeaderChain,
+    mempool: btc.newblood.Mempool,
+    now_unix: u64,
+    now_ns: u64,
+) {
+    s.refresh_caches(header_chain, mempool, now_ns)
+    let has_ws = false
+    for i in 0u64..s.clients.len() {
+        if s.clients[i].alive && s.clients[i].is_ws {
+            has_ws = true
+            break
+        }
+    }
+    if !has_ws { return }
+    let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+    let frame = ws_encode_frame(1u8, std.bytes.of_str(snap).view_of())
+    for i in 0u64..s.clients.len() {
+        if s.clients[i].alive && s.clients[i].is_ws {
+            if s.clients[i].tx_buf.len() + frame.len() <= ESPLORA_MAX_TX_BYTES {
+                for b in frame { s.clients[i].tx_buf.push(b) }
+            }
+        }
+    }
+    s.last_ws_push_ns = now_ns
+}
+
+/// Routes one parsed HTTP/1.1 request, answering in-RAM endpoints immediately or enqueueing
+/// an `EsploraDiskJob` for disk/archive endpoints.
+pub fn EsploraServer.handle_http_request(
+    mut s: EsploraServer,
+    cid: u64,
+    req: HttpRequest,
+    header_chain: btc.bloodline.HeaderChain,
+    chainstate: btc.pulse.ChainState,
+    mut mempool: btc.newblood.Mempool,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
+    shindex_opt: Option<btc.bloodbank.ShIndex>,
+    now_unix: u64,
+    now_ns: u64,
+) needs { std.sys.Fs, btc.bloodtest.Sigs } {
+    if req.method == "OPTIONS" {
+        queue_client_bytes(mut s, cid, http_build_response("204 No Content", "text/plain", "").view_of())
+        return
+    }
+    let (is_v1, sub) = strip_esplora_prefix(req.path)
+
+    // WebSocket upgrade on `/api/v1/ws` (or `/ws`)
+    if req.is_ws_upgrade && (sub == "/ws" || req.path == "/api/v1/ws") {
+        let upg = http_build_ws_upgrade_response(req.ws_key)
+        for i in 0u64..s.clients.len() {
+            if s.clients[i].alive && s.clients[i].id == cid {
+                for b in upg { s.clients[i].tx_buf.push(b) }
+                s.clients[i].is_ws = true
+                s.clients[i].ws_want_blocks = true
+                s.clients[i].ws_want_mempool_blocks = true
+                s.clients[i].ws_want_stats = true
+                break
+            }
+        }
+        if s.last_cache_ns == 0u64 {
+            s.refresh_caches(header_chain, mempool, now_ns)
+        }
+        let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+        queue_client_ws_text(mut s, cid, init_j)
+        return
+    }
+
+    // POST /api/tx -> broadcast raw hex tx
+    if req.method == "POST" && sub == "/tx" {
+        let trimmed = std.text.trim(req.body)
+        let raw_tx = match try std.enc.hex_decode_vec(trimmed) {
+            .Ok(v) => v,
+            .Err(_) => {
+                queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid tx hex").view_of())
+                return
+            },
+        }
+        let cur = btc.wire.Cursor.new()
+        let tx = match try btc.wire.Tx.decode(raw_tx.view_of(), mut cur) {
+            .Ok(t) => t,
+            .Err(_) => {
+                queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Malformed transaction").view_of())
+                return
+            },
+        }
+        let tid = tx.txid()
+        let next_h = chainstate.tip_height + 1u32
+        let bf = block_flags_for_height(header_chain.params.id, next_h)
+        let acc_res: Option<[u8; 32]> = try {
+            .Some(mempool.accept_tx(tx.clone(), chainstate, bf.script, now_unix)?)
+        } catch {
+            _ => .None,
+        }
+        match acc_res {
+            .Some(_) => {
+                s.broadcast_txs.push((move tx, tid))
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "text/plain", hash32_display_hex(tid)).view_of())
+            },
+            .None => {
+                queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Transaction rejected by mempool").view_of())
+            },
+        }
+        return
+    }
+
+    // Fast in-RAM GET endpoints (< 1 ms)
+    if sub == "/blocks/tip/height" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "text/plain", "${header_chain.tip_height()}").view_of())
+        return
+    }
+    if sub == "/blocks/tip/hash" {
+        let th = hash32_display_hex(header_chain.nodes[header_chain.best_idx].hash)
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "text/plain", th).view_of())
+        return
+    }
+    if sub == "/mempool" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_mempool_json(mempool)).view_of())
+        return
+    }
+    if sub == "/mempool/txids" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_mempool_txids_json(mempool)).view_of())
+        return
+    }
+    if sub == "/mempool/recent" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_mempool_recent_json(mempool)).view_of())
+        return
+    }
+    if sub == "/fee-estimates" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_fee_estimates_json(mempool)).view_of())
+        return
+    }
+    if sub == "/fees/mempool-blocks" {
+        if s.last_cache_ns == 0u64 || (now_ns > s.last_cache_ns && now_ns - s.last_cache_ns >= 2_500_000_000u64) {
+            s.refresh_caches(header_chain, mempool, now_ns)
+        }
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", s.cached_mempool_blocks).view_of())
+        return
+    }
+    if sub == "/fees/recommended" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_recommended_fees_json(mempool)).view_of())
+        return
+    }
+    if sub == "/difficulty-adjustment" {
+        let da = esplora_difficulty_adjustment_json(header_chain, now_unix)
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", da).view_of())
+        return
+    }
+    if sub == "/backend-info" {
+        let bi = esplora_backend_info_json(header_chain.params.id)
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", bi).view_of())
+        return
+    }
+    if sub == "/init-data" {
+        if s.last_cache_ns == 0u64 || (now_ns > s.last_cache_ns && now_ns - s.last_cache_ns >= 2_500_000_000u64) {
+            s.refresh_caches(header_chain, mempool, now_ns)
+        }
+        let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", init_j).view_of())
+        return
+    }
+
+    // Split path segments: "/block-height/123" -> ["", "block-height", "123"]
+    let segs = std.text.split(sub, "/")
+    if segs.len() < 2u64 {
+        queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
+        return
+    }
+    let root = segs[1u64]
+
+    // GET /api/block-height/:height
+    if root == "block-height" && segs.len() >= 3u64 {
+        let h_opt: Option<u64> = try { .Some(std.num.parse_u64(segs[2u64])?) } catch { _ => .None }
+        if h_opt is .Some(hv) {
+            if hv <= header_chain.tip_height().to_u64() {
+                if block_hash_at_height(header_chain, hv.to_u32()) is .Some(bh) {
+                    queue_client_bytes(mut s, cid, http_build_response("200 OK", "text/plain", hash32_display_hex(bh)).view_of())
+                    return
+                }
+            }
+        }
+        queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Block not found").view_of())
+        return
+    }
+
+    // GET /api/blocks[/:start_height] and /api/v1/blocks[/:start_height]
+    if root == "blocks" {
+        let start_h = if segs.len() >= 3u64 && segs[2u64].len > 0u64 {
+            let parsed_h: Option<u64> = try { .Some(std.num.parse_u64(segs[2u64])?) } catch { _ => .None }
+            match parsed_h {
+                .Some(hv) => if hv <= header_chain.tip_height().to_u64() { hv.to_u32() } else { header_chain.tip_height() },
+                .None => header_chain.tip_height(),
+            }
+        } else {
+            header_chain.tip_height()
+        }
+        let nodes = Vec.with_capacity<(btc.bloodline.HeaderNode, u32)>(10u64)
+        let tip_h = header_chain.tip_height()
+        let start_idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - start_h)
+        let cur_idx = start_idx
+        for _ in 0u64..10u64 {
+            let n = header_chain.nodes[cur_idx]
+            let n_h = n.height
+            let n_parent = n.parent_idx
+            let mtp = header_node_mediantime(header_chain, cur_idx)
+            nodes.push((n, mtp))
+            if n_h == 0u32 { break }
+            cur_idx = n_parent
+        }
+        if archive_opt is .Some(arch) {
+            s.pending_disk_jobs.push(EsploraDiskJob {
+                client_id: cid,
+                kind: EsploraDiskKind.RecentBlocks,
+                chain_id: header_chain.params.id,
+                include_extras: is_v1,
+                start_index: 0u64,
+                block_hash: [0u8; 32],
+                block_height: start_h,
+                block_node: .None,
+                mediantime: 0u32,
+                recent_nodes: move nodes,
+                txid: [0u8; 32],
+                tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+                addr_str: "",
+                addr_spk: Vec.new<u8>(),
+                addr_sh: [0u8; 32],
+                addr_tx_count: 0u64,
+                addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
+                mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                archive: arch.clone(),
+            })
+        } else {
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            out.push_byte(0x5bu8)
+            for i in 0u64..nodes.len() {
+                if i > 0u64 { out.push_byte(0x2cu8) }
+                let (n, mtp) = nodes[i]
+                let sub_r = btc.bloodtest.block_subsidy(n.height, 210_000u32)
+                out.push_bytes(std.bytes.of_str(esplora_block_json(n, mtp, 0u64, 80u64, 320u64, is_v1, 0i64, sub_r)).view_of())
+            }
+            out.push_byte(0x5du8)
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+            queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+        }
+        return
+    }
+
+    // GET /api/block/:hash[/header|/txids|/txs[/:start]]
+    if root == "block" && segs.len() >= 3u64 {
+        let .Some(bhash) = parse_display_hash32(segs[2u64]) else {
+            queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid block hash").view_of())
+            return
+        }
+        let key = uint.U256.from_le_bytes(bhash)
+        let .Some(nidx_v) = header_chain.index.get_view(key) else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Block not found").view_of())
+            return
+        }
+        let nidx = nidx_v
+        let node = header_chain.nodes[nidx]
+        let mtp = header_node_mediantime(header_chain, nidx)
+        let action = if segs.len() >= 4u64 { segs[3u64] } else { "" }
+        if action == "header" {
+            queue_client_bytes(mut s, cid, http_build_response("200 OK", "text/plain", encode_header_hex(node.header)).view_of())
+            return
+        }
+        let .Some(arch) = archive_opt else {
+            if action == "" {
+                let sub_r = btc.bloodtest.block_subsidy(node.height, 210_000u32)
+                let body = esplora_block_json(node, mtp, 0u64, 80u64, 320u64, is_v1, 0i64, sub_r)
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+            } else {
+                queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Archive disabled").view_of())
+            }
+            return
+        }
+        let kind = if action == "" {
+            EsploraDiskKind.BlockSummary
+        } else if action == "txids" {
+            EsploraDiskKind.BlockTxids
+        } else if action == "txs" {
+            EsploraDiskKind.BlockTxsPage
+        } else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
+            return
+        }
+        let start_idx = if action == "txs" && segs.len() >= 5u64 {
+            std.num.parse_u64(segs[4u64]) ?? 0u64
+        } else {
+            0u64
+        }
+        s.pending_disk_jobs.push(EsploraDiskJob {
+            client_id: cid,
+            kind,
+            chain_id: header_chain.params.id,
+            include_extras: is_v1,
+            start_index: start_idx,
+            block_hash: bhash,
+            block_height: node.height,
+            block_node: .Some(node),
+            mediantime: mtp,
+            recent_nodes: Vec.new<(btc.bloodline.HeaderNode, u32)>(),
+            txid: [0u8; 32],
+            tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+            addr_str: "",
+            addr_spk: Vec.new<u8>(),
+            addr_sh: [0u8; 32],
+            addr_tx_count: 0u64,
+            addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
+            mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+            archive: arch.clone(),
+        })
+        return
+    }
+
+    // GET /api/tx/:txid[/hex|/status|/outspends]
+    if root == "tx" && segs.len() >= 3u64 {
+        let .Some(txid) = parse_display_hash32(segs[2u64]) else {
+            queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid txid").view_of())
+            return
+        }
+        let action = if segs.len() >= 4u64 { segs[3u64] } else { "" }
+        let tx_key = uint.U256.from_le_bytes(txid)
+        // Check mempool first (in-RAM, < 1ms)
+        if mempool.entries.get_view(tx_key) is .Some(me) {
+            if action == "status" {
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", "{\"confirmed\":false}").view_of())
+            } else if action == "hex" {
+                let raw = std.bytes.Bytes.new()
+                me.tx.encode(mut raw)
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "text/plain", std.enc.hex_str(raw.view_of())).view_of())
+            } else if action == "outspends" {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(0x5bu8)
+                for vi in 0u64..me.tx.outputs.len() {
+                    if vi > 0u64 { out.push_byte(0x2cu8) }
+                    let op = btc.wire.OutPoint { txid, vout: vi.to_u32() }
+                    let sp = mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .Some(_)
+                    let it = if sp { "{\"spent\":true}" } else { "{\"spent\":false}" }
+                    out.push_bytes(std.bytes.of_str(it).view_of())
+                }
+                out.push_byte(0x5du8)
+                let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+            } else if action == "" {
+                let body = esplora_tx_json(me.tx, segs[2u64], header_chain.params.id, false, 0u32, "", 0u32, me.fee)
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+            } else {
+                queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
+            }
+            return
+        }
+        // Confirmed tx lookup via ShIndex + BlockArchive
+        let .Some(si) = shindex_opt else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Transaction not found").view_of())
+            return
+        }
+        let pos_cands = si.find_tx_candidates(txid)
+        if pos_cands.is_empty() {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Transaction not found").view_of())
+            return
+        }
+        let cands = Vec.with_capacity<([u8; 32], u32, u32, u16)>(pos_cands.len())
+        for tp in pos_cands {
+            if block_hash_at_height(header_chain, tp.height) is .Some(bh) {
+                let btime = match header_chain.index.get_view(uint.U256.from_le_bytes(bh)) {
+                    .Some(ni) => header_chain.nodes[ni].header.time,
+                    .None => 0u32,
+                }
+                cands.push((bh, tp.height, btime, tp.tx_pos))
+            }
+        }
+        if action == "status" {
+            if !cands.is_empty() {
+                let (bh, h, btime, _) = cands[0u64]
+                let st = esplora_tx_status_json(true, h, hash32_display_hex(bh), btime)
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", st).view_of())
+            } else {
+                queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Transaction not found").view_of())
+            }
+            return
+        }
+        let .Some(arch) = archive_opt else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Archive disabled").view_of())
+            return
+        }
+        let kind = if action == "" {
+            EsploraDiskKind.TxJson
+        } else if action == "hex" {
+            EsploraDiskKind.TxHex
+        } else if action == "outspends" {
+            EsploraDiskKind.TxOutspends
+        } else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
+            return
+        }
+        s.pending_disk_jobs.push(EsploraDiskJob {
+            client_id: cid,
+            kind,
+            chain_id: header_chain.params.id,
+            include_extras: is_v1,
+            start_index: 0u64,
+            block_hash: [0u8; 32],
+            block_height: 0u32,
+            block_node: .None,
+            mediantime: 0u32,
+            recent_nodes: Vec.new<(btc.bloodline.HeaderNode, u32)>(),
+            txid,
+            tx_candidates: move cands,
+            addr_str: "",
+            addr_spk: Vec.new<u8>(),
+            addr_sh: [0u8; 32],
+            addr_tx_count: 0u64,
+            addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
+            mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+            archive: arch.clone(),
+        })
+        return
+    }
+
+    // GET /api/address/:addr[/txs[/chain/:last_txid]|/utxo]
+    if root == "address" && segs.len() >= 3u64 {
+        let addr_str = segs[2u64]
+        let .Some(spk) = address_to_script_pubkey(addr_str, header_chain.params.id) else {
+            queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid Bitcoin address").view_of())
+            return
+        }
+        let sh = btc.bloodbank.electrum_scripthash(spk.view_of())
+        let action = if segs.len() >= 4u64 { segs[3u64] } else { "" }
+
+        // Gather unconfirmed mempool txs touching this scripthash in O(1)
+        let mp_tids = mempool.txids_for_scripthash(sh)
+        let mp_txs = Vec.with_capacity<(btc.wire.Tx, [u8; 32], i64)>(mp_tids.len())
+        for tk in mp_tids {
+            if mempool.entries.get_view(tk) is .Some(me) {
+                mp_txs.push((me.tx.clone(), me.txid, me.fee))
+            }
+        }
+
+        let .Some(si) = shindex_opt else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Address index disabled").view_of())
+            return
+        }
+        let .Some(arch) = archive_opt else {
+            queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Archive disabled").view_of())
+            return
+        }
+
+        let total_tx_cnt = si.get_scripthash_tx_count(sh)
+        if action == "txs" {
+            // Paginated 25 txs/page descending!
+            let all_pos = si.get_scripthash_tx_positions(sh)
+            let end_excl = all_pos.len()
+            let start_idx = 0u64
+            if segs.len() >= 6u64 && segs[4u64] == "chain" {
+                start_idx = 1u64
+                if parse_display_hash32(segs[5u64]) is .Some(last_tid) {
+                    let last_cands = si.find_tx_candidates(last_tid)
+                    if !last_cands.is_empty() {
+                        let lt = last_cands[0u64]
+                        for pi in 0u64..all_pos.len() {
+                            if all_pos[pi].height == lt.height && all_pos[pi].tx_pos == lt.tx_pos {
+                                end_excl = pi
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            let page_start = if end_excl > ESPLORA_PAGE_SIZE { end_excl - ESPLORA_PAGE_SIZE } else { 0u64 }
+            let page_pos = Vec.with_capacity<btc.bloodbank.TxPos>(end_excl - page_start)
+            for pi in page_start..end_excl { page_pos.push(all_pos[pi]) }
+            let grouped = group_positions_with_time(page_pos.view_of(), header_chain)
+            s.pending_disk_jobs.push(EsploraDiskJob {
+                client_id: cid,
+                kind: EsploraDiskKind.AddrTxsPage,
+                chain_id: header_chain.params.id,
+                include_extras: is_v1,
+                start_index: start_idx,
+                block_hash: [0u8; 32],
+                block_height: 0u32,
+                block_node: .None,
+                mediantime: 0u32,
+                recent_nodes: Vec.new<(btc.bloodline.HeaderNode, u32)>(),
+                txid: [0u8; 32],
+                tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+                addr_str: addr_str.clone(),
+                addr_spk: move spk,
+                addr_sh: sh,
+                addr_tx_count: total_tx_cnt,
+                addr_blocks: move grouped,
+                mempool_txs: move mp_txs,
+                archive: arch.clone(),
+            })
+            return
+        }
+        if action == "utxo" || action == "" {
+            let kind = if action == "utxo" { EsploraDiskKind.AddrUtxo } else { EsploraDiskKind.AddrStats }
+            if total_tx_cnt > ESPLORA_ADDR_SCAN_LIMIT {
+                // High-reuse address (> 5,000 txs): answer immediately with exact tx_count without scanning 100k blocks!
+                if action == "" {
+                    let body = "{\"address\":\"$addr_str\",\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":$total_tx_cnt},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0,\"tx_count\":${mp_txs.len()}}}"
+                    queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+                } else {
+                    queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", "[]").view_of())
+                }
+                return
+            }
+            let all_pos = si.get_scripthash_tx_positions(sh)
+            let grouped = group_positions_with_time(all_pos.view_of(), header_chain)
+            s.pending_disk_jobs.push(EsploraDiskJob {
+                client_id: cid,
+                kind,
+                chain_id: header_chain.params.id,
+                include_extras: is_v1,
+                start_index: 0u64,
+                block_hash: [0u8; 32],
+                block_height: 0u32,
+                block_node: .None,
+                mediantime: 0u32,
+                recent_nodes: Vec.new<(btc.bloodline.HeaderNode, u32)>(),
+                txid: [0u8; 32],
+                tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+                addr_str: addr_str.clone(),
+                addr_spk: move spk,
+                addr_sh: sh,
+                addr_tx_count: total_tx_cnt,
+                addr_blocks: move grouped,
+                mempool_txs: move mp_txs,
+                archive: arch.clone(),
+            })
+            return
+        }
+    }
+
+    queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
+}
+
+priv fn group_positions_with_time(
+    positions: [btc.bloodbank.TxPos],
+    header_chain: btc.bloodline.HeaderChain,
+) -> Vec<([u8; 32], u32, u32, Vec<u32>)> {
+    let raw_g = group_positions_by_block(positions, header_chain)
+    let out = Vec.with_capacity<([u8; 32], u32, u32, Vec<u32>)>(raw_g.len())
+    for (bh, h, plist) in move raw_g {
+        let btime = match header_chain.index.get_view(uint.U256.from_le_bytes(bh)) {
+            .Some(ni) => header_chain.nodes[ni].header.time,
+            .None => 0u32,
+        }
+        out.push((bh, h, btime, move plist))
+    }
+    out
+}
+
+/// Handles one incoming RFC 6455 WebSocket text message from `mempool-frontend`.
+priv fn handle_ws_client_message(
+    mut s: EsploraServer,
+    cidx: u64,
+    text: str,
+    header_chain: btc.bloodline.HeaderChain,
+    mempool: btc.newblood.Mempool,
+    now_unix: u64,
+    now_ns: u64,
+) {
+    let cid = s.clients[cidx].id
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(root) = val_res else { return }
+    if root.get_view("action") is .Some(act_v) {
+        if act_v.as_str() is .Some(act) {
+            if act == "init" || act == "want" {
+                if s.last_cache_ns == 0u64 {
+                    s.refresh_caches(header_chain, mempool, now_ns)
+                }
+                let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+                queue_client_ws_text(mut s, cid, snap)
+            } else if act == "ping" {
+                queue_client_ws_text(mut s, cid, "{\"pong\":true}")
+            }
+        }
+    }
+    if root.get_view("track-address") is .Some(av) {
+        if av.as_str() is .Some(addr) {
+            if address_to_script_pubkey(addr, header_chain.params.id) is .Some(spk) {
+                s.clients[cidx].ws_track_sh = .Some(btc.bloodbank.electrum_scripthash(spk.view_of()))
+            }
+        }
+    }
+    if root.get_view("track-tx") is .Some(tv) {
+        if tv.as_str() is .Some(th) {
+            if parse_display_hash32(th) is .Some(tid) {
+                s.clients[cidx].ws_track_txid = .Some(tid)
+            }
+        }
+    }
+}
+
+/// Non-blocking single tick: accepts new TCP connections, drains readable HTTP/WS clients,
+/// flushes outbound buffers, and pushes periodic ~3s WebSocket updates when mempool changes.
+pub fn EsploraServer.poll_once(
+    mut s: EsploraServer,
+    header_chain: btc.bloodline.HeaderChain,
+    chainstate: btc.pulse.ChainState,
+    mut mempool: btc.newblood.Mempool,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
+    shindex_opt: Option<btc.bloodbank.ShIndex>,
+    now_unix: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Fs, btc.bloodtest.Sigs } {
+    // 1. Accept any pending incoming TCP connections.
+    loop {
+        if s.clients.len() >= ESPLORA_MAX_CLIENTS { break }
+        let acc = try std.sys.Net.accept_nonblocking(s.listen_fd)
+        match move acc {
+            .Ok(cfd) => {
+                let _ = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                let cid = s.next_client_id
+                s.next_client_id = s.next_client_id + 1u64
+                s.clients.push_linear(EsploraClient {
+                    id: cid,
+                    fd: move cfd,
+                    rx_buf: Vec.new<u8>(),
+                    tx_buf: Vec.new<u8>(),
+                    alive: true,
+                    is_ws: false,
+                    ws_want_blocks: false,
+                    ws_want_mempool_blocks: false,
+                    ws_want_stats: false,
+                    ws_track_sh: .None,
+                    ws_track_txid: .None,
+                })
+            },
+            .Err(_) => break,
+        }
+    }
+
+    // 2. Non-blocking read + parse + dispatch for each alive client.
+    let tmp = std.bytes.Bytes.with_capacity(8192u64)
+    for i in 0u64..s.clients.len() {
+        if !s.clients[i].alive { continue }
+        loop {
+            if s.clients[i].rx_buf.len() >= ESPLORA_MAX_RX_BYTES {
+                s.clients[i].alive = false
+                break
+            }
+            tmp.clear()
+            match try std.sys.Net.recv_upto(s.clients[i].fd, mut tmp, 8192u64) {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        s.clients[i].alive = false
+                        break
+                    }
+                    let tv = tmp.view_of()
+                    for bi in 0u64..n { s.clients[i].rx_buf.push(tv[bi]) }
+                },
+                .Err(e) => {
+                    if !(e.kind is std.sys.IoKind.WouldBlock) {
+                        s.clients[i].alive = false
+                    }
+                    break
+                },
+            }
+        }
+        if !s.clients[i].alive { continue }
+
+        if s.clients[i].is_ws {
+            // Decode RFC 6455 WebSocket frames
+            loop {
+                let decoded = ws_try_decode_frame(s.clients[i].rx_buf.view_of())
+                let .Some((opcode, payload, consumed)) = decoded else { break }
+                let rem = s.clients[i].rx_buf.view_of()[consumed..s.clients[i].rx_buf.len()].to_vec()
+                s.clients[i].rx_buf = move rem
+                if opcode == 8u8 {
+                    s.clients[i].alive = false
+                    break
+                } else if opcode == 9u8 {
+                    let pong = ws_encode_frame(10u8, payload.view_of())
+                    for b in pong { s.clients[i].tx_buf.push(b) }
+                } else if opcode == 1u8 {
+                    if (try std.text.from_utf8(payload)) is .Ok(txt) {
+                        handle_ws_client_message(mut s, i, txt, header_chain, mempool, now_unix, now_ns)
+                    }
+                }
+            }
+        } else {
+            // Decode HTTP/1.1 requests
+            let cid = s.clients[i].id
+            let reqs_handled = 0u64
+            while reqs_handled < 8u64 && s.clients[i].alive && !s.clients[i].is_ws {
+                let parsed = http_try_parse_request(s.clients[i].rx_buf.view_of())
+                let .Some((req, consumed)) = parsed else { break }
+                let rem = s.clients[i].rx_buf.view_of()[consumed..s.clients[i].rx_buf.len()].to_vec()
+                s.clients[i].rx_buf = move rem
+                s.handle_http_request(
+                    cid,
+                    req,
+                    header_chain,
+                    chainstate,
+                    mut mempool,
+                    archive_opt,
+                    shindex_opt,
+                    now_unix,
+                    now_ns,
+                )
+                reqs_handled = reqs_handled + 1u64
+            }
+        }
+    }
+
+    // 3. Periodic ~3s WebSocket push when mempool count changed.
+    if now_ns > s.last_ws_push_ns && (now_ns - s.last_ws_push_ns) >= 3_000_000_000u64 {
+        if mempool.entries.len() != s.last_mp_count {
+            s.push_ws_update(header_chain, mempool, now_unix, now_ns)
+        }
+    }
+
+    // 4. Non-blocking flush of outbound `tx_buf`.
+    for i in 0u64..s.clients.len() {
+        if !s.clients[i].alive || s.clients[i].tx_buf.is_empty() { continue }
+        let txb = std.bytes.Bytes.from_vec(s.clients[i].tx_buf.clone())
+        match try std.sys.Net.send_from(s.clients[i].fd, txb, 0u64) {
+            .Ok(sent) => {
+                if sent >= s.clients[i].tx_buf.len() {
+                    s.clients[i].tx_buf.clear()
+                } else if sent > 0u64 {
+                    let rem = s.clients[i].tx_buf.view_of()[sent..s.clients[i].tx_buf.len()].to_vec()
+                    s.clients[i].tx_buf = move rem
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    s.clients[i].alive = false
+                }
+            },
+        }
+    }
+
+    // 5. Reap disconnected clients.
+    let has_dead = for i in 0u64..s.clients.len() {
+        if !s.clients[i].alive { break true }
+    } else {
+        false
+    }
+    if has_dead {
+        let old = std.mem.replace(mut s.clients, Vec.new_linear<EsploraClient>())
+        let kept = Vec.new_linear<EsploraClient>()
+        old.drain_with { move c =>
+            if c.alive {
+                kept.push_linear(move c)
+            } else {
+                close_esplora_client(move c)
+            }
+        }
+        let empty = std.mem.replace(mut s.clients, move kept)
+        empty.drain_with { move c => close_esplora_client(move c) }
+    }
+}
