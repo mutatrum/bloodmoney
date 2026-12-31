@@ -1097,7 +1097,7 @@ priv fn ibd_sync_multi_core(
                 compact_done.store(0u64, std.sync.Ordering.Release)
                 await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
                 sh_compact_done.store(0u64, std.sync.Ordering.Release)
-                chainstate.flush()?
+                let _ = chainstate.flush_defer_compact()?
                 persist_good_peers(cfg.peers_path, peers.view_of())
                 break
             }
@@ -1677,7 +1677,7 @@ priv fn ibd_sync_multi_core(
                     let _ = compact_work_ch.send(move job)
                     let ctask = fork {
                         let r: Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>> = match try compact_work_ch.recv() {
-                            .Ok(cj) => .Some(btc.bloodbank.run_compaction_job_bg(cj)),
+                            .Ok(cj) => .Some(btc.bloodbank.run_compaction_job_bg_cancellable(cj, sh_compact_cancel)),
                             .Err(_) => .None,
                         }
                         compact_done.store(1u64, std.sync.Ordering.Release)

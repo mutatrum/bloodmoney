@@ -1618,12 +1618,24 @@ priv fn merge_cold_segments_to_disk(
     segments: [ColdSegment],
     start_seg: u64,
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let never = std.sync.Atomic.new<u64>(0u64)
+    let (has_out, _) = merge_cold_segments_to_disk_cancellable(dir, new_id, segments, start_seg, never)?
+    has_out
+}
+
+priv fn merge_cold_segments_to_disk_cancellable(
+    dir: str,
+    new_id: u64,
+    segments: [ColdSegment],
+    start_seg: u64,
+    cancel_flag: std.sync.Atomic<u64>,
+) -> (bool, bool) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let live_total = 0u64
     for s in start_seg..segments.len {
         live_total = live_total + (segments[s].count - segments[s].spent_count)
     }
     if live_total == 0u64 {
-        return false
+        return (false, false)
     }
 
     let (est_buckets, num_parts) = choose_hash_params(live_total)
@@ -1631,6 +1643,7 @@ priv fn merge_cold_segments_to_disk(
     let bin_tmp = "$dir/seg_$new_id.bin.tmp"
     let written_count = 0u64
     let written_txs = 0u64
+    let cancelled = false
 
     {
         let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
@@ -1660,13 +1673,19 @@ priv fn merge_cold_segments_to_disk(
         // Scan newest-to-oldest so if any duplicate key ever existed across segments,
         // the newest version lands first in the open-addressed probe chain.
         let seg_i = segments.len
-        while seg_i > start_seg {
+        let scan_ticks = 0u64
+        while seg_i > start_seg && !cancelled {
             seg_i = seg_i - 1u64
             let buf = segments[seg_i].map.view_of()
             let cur = btc.wire.Cursor.at(SEG_V3_HEADER_LEN)
             let end_off = segments[seg_i].buckets_offset
             let is_v4 = segments[seg_i].version == 4u8
             while cur.offset < end_off {
+                scan_ticks = scan_ticks + 1u64
+                if (scan_ticks & 16_383u64) == 0u64 && cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
+                    cancelled = true
+                    break
+                }
                 if cur.offset + 32u64 > end_off { fail StoreError.CorruptSegment }
                 let tx_start = cur.offset
                 cur.offset = cur.offset + 32u64
@@ -1768,6 +1787,7 @@ priv fn merge_cold_segments_to_disk(
             }
         }
 
+        if !cancelled {
         bin_written = bin_written + bin_buf.len()
         flush_stream_buf(bin_fd, mut bin_buf)?
         let buckets_offset = bin_written
@@ -1809,6 +1829,10 @@ priv fn merge_cold_segments_to_disk(
             for _ in 0u64..part_size { buckets.push(0u64) }
             let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
             for p in 0u64..num_parts {
+                if cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
+                    cancelled = true
+                    break
+                }
                 for bi in 0u64..part_size { buckets[bi] = 0u64 }
                 let ppath = "$dir/seg_${new_id}.p${p}.tmp"
                 {
@@ -1835,13 +1859,26 @@ priv fn merge_cold_segments_to_disk(
                 write_buckets_chunked(bin_fd, buckets.view_of())?
             }
         }
-        write_v4_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset)?
+        if !cancelled {
+            write_v4_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset)?
+        }
+        }
+    }
+
+    if cancelled {
+        remove_file_quiet(bin_tmp)
+        if num_parts > 1u64 {
+            for p in 0u64..num_parts {
+                remove_file_quiet("$dir/seg_${new_id}.p${p}.tmp")
+            }
+        }
+        return (false, true)
     }
 
     std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, new_id))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(written_count))
     std.sys.Fs.write_atomic(seg_bits_path(dir, new_id), zeros.view_of())?
-    true
+    (true, false)
 }
 
 priv fn merge_cold_segments(
@@ -1861,6 +1898,14 @@ priv fn merge_cold_segments(
 pub fn run_compaction_job(
     job: CompactionJob,
 ) -> CompactionResult needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    let never = std.sync.Atomic.new<u64>(0u64)
+    run_compaction_job_cancellable(job, never)?
+}
+
+pub fn run_compaction_job_cancellable(
+    job: CompactionJob,
+    cancel_flag: std.sync.Atomic<u64>,
+) -> CompactionResult needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let segs = Vec.new_linear<ColdSegment>()
     defer {
         segs.drain_with { move s => s.close_quiet() }
@@ -1870,9 +1915,16 @@ pub fn run_compaction_job(
         advise_map_quiet(seg.map, std.sys.AccessAdvice.Sequential)
         segs.push_linear(move seg)
     }
-    let has_output = merge_cold_segments_to_disk(job.dir, job.new_id, segs.view_of(), 0u64)?
+    let (has_output, cancelled) = merge_cold_segments_to_disk_cancellable(job.dir, job.new_id, segs.view_of(), 0u64, cancel_flag)?
     for i in 0u64..segs.len() {
         advise_map_quiet(segs[i].map, std.sys.AccessAdvice.DontNeed)
+    }
+    if cancelled {
+        return CompactionResult {
+            new_id: 0u64,
+            source_ids: Vec.new<u64>(),
+            has_output: false,
+        }
     }
     CompactionResult {
         new_id: job.new_id,
@@ -1885,8 +1937,17 @@ pub fn run_compaction_job(
 pub fn run_compaction_job_bg(
     job: CompactionJob,
 ) -> Result<CompactionResult, CompactionError> needs { std.sys.Fs } {
+    let never = std.sync.Atomic.new<u64>(0u64)
+    run_compaction_job_bg_cancellable(job, never)
+}
+
+/// Cancellable infallible wrapper around `run_compaction_job_cancellable` for background `fork` tasks.
+pub fn run_compaction_job_bg_cancellable(
+    job: CompactionJob,
+    cancel_flag: std.sync.Atomic<u64>,
+) -> Result<CompactionResult, CompactionError> needs { std.sys.Fs } {
     try {
-        .Ok(run_compaction_job(job)?)
+        .Ok(run_compaction_job_cancellable(job, cancel_flag)?)
     } catch {
         std.sys.IoError { .. } => .Err(CompactionError.IoFailed),
         StoreError.CorruptManifest => .Err(CompactionError.Store(StoreError.CorruptManifest)),
@@ -1999,6 +2060,11 @@ pub fn GenUtxoStore.apply_compaction(
     mut store: GenUtxoStore,
     res: CompactionResult,
 ) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
+    if res.source_ids.is_empty() {
+        store.compacting_ids.clear()
+        store.compaction_delta_log.clear()
+        return
+    }
     let is_base_compact = !store.segments.is_empty()
         && vec_contains_u64(res.source_ids.view_of(), store.segments[0u64].id)
     let new_seg_opt: Option<ColdSegment> = if res.has_output {
