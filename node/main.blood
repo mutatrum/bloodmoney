@@ -342,20 +342,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         }
                         let hdr_now = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                         std.sys.Stdio.write_out("AssumeUTXO: syncing headers before loading snapshot '$load_path'...\n")?
-                        let hdr_synced = false
-                        for try_addr in addrs {
-                            let ok = try {
-                                let _ = btc.veins.sync_headers_from_addr(try_addr, mut header_chain, 2000u64, hdr_now)?
-                                true
-                            } catch {
-                                _ => false,
-                            }
-                            if ok && header_chain.tip_height() > 0u32 {
-                                hdr_synced = true
-                                break
-                            }
+                        let _ = try {
+                            btc.veins.sync_headers_multi_addrs(
+                                addrs.view_of(),
+                                max_peers,
+                                mut header_chain,
+                                headers_path,
+                                hdr_now,
+                                1u64,
+                            )?
+                        } catch {
+                            _ => 0u64,
                         }
-                        if !hdr_synced {
+                        if header_chain.tip_height() == 0u32 {
                             std.sys.Stdio.write_out("AssumeUTXO error: failed to sync headers from any peer.\n")?
                             return 1u8
                         }

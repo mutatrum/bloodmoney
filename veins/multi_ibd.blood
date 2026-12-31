@@ -2280,3 +2280,292 @@ pub fn ibd_sync_multi_addrs(
         tip_height: chainstate.tip_height,
     }
 }
+
+/// Dials up to `max_peers` sockets from `addrs` and performs multi-peer headers-first sync
+/// with 10s timeouts, automatic failover on drops/slow peers, incremental `headers.bin`
+/// checkpointing, and live `[headers]` progress logging. Used by AssumeUTXO cold bring-up.
+pub fn sync_headers_multi_addrs(
+    addrs: [std.sys.SocketAddr],
+    max_peers: u64,
+    mut header_chain: btc.bloodline.HeaderChain,
+    headers_path: str,
+    now_unix: u32,
+    progress_every: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+} {
+    let magic = header_chain.params.magic
+    let dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let peer_cap = if max_peers == 0u64 { 8u64 } else { max_peers }
+    let peers = Vec.new<PeerSlot>()
+    defer close_all_peers(move peers)
+
+    let nonce_base = 0x626c_6f6f_6468_6400u64
+    let peer_seq = 0u64
+    let tried_dial = 0u64
+    let max_dial = if addrs.len < peer_cap * 3u64 { addrs.len } else { peer_cap * 3u64 }
+    while peers.len() < peer_cap && tried_dial < max_dial {
+        let addr = addrs[tried_dial]
+        tried_dial = tried_dial + 1u64
+        let conn: Option<std.os.Fd> = try {
+            let fd = std.sys.Net.connect(addr, .Some(dial_timeout))?
+            .Some(move fd)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(fd) = move conn else { continue }
+        let buf = PeerBuf.new()
+        let hs: Option<VersionPayload> = try {
+            let v = handshake_timeout(
+                fd,
+                magic,
+                mut buf,
+                header_chain.tip_height().to_i32(),
+                nonce_base + peer_seq,
+                now_unix.to_i64(),
+                HANDSHAKE_TIMEOUT_NS,
+            )?
+            .Some(v)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            P2pError.UnexpectedEof => .None,
+            P2pError.BadMagic => .None,
+            P2pError.BadChecksum => .None,
+            P2pError.MalformedPayload => .None,
+            P2pError.PayloadTooLarge { .. } => .None,
+            P2pError.ProtocolViolation => .None,
+        }
+        peer_seq = peer_seq + 1u64
+        match hs {
+            .Some(ver) => {
+                peers.push_linear(PeerSlot {
+                    fd: move fd,
+                    buf: move buf,
+                    addr: .Some(addr),
+                    alive: true,
+                    in_flight: Vec.new<u64>(),
+                    last_recv_ns: std.sys.Clock.now(),
+                    start_height: ver.start_height,
+                    services: ver.services,
+                    blocks_delivered: 0u64,
+                })
+            },
+            .None => {
+                std.sys.Net.close_quiet(move fd)
+            },
+        }
+    }
+
+    if peers.is_empty() {
+        fail P2pError.UnexpectedEof
+    }
+
+    let hdr_peer_idx = 0u64
+    for i in 1u64..peers.len() {
+        if peers[i].start_height > peers[hdr_peer_idx].start_height {
+            hdr_peer_idx = i
+        }
+    }
+
+    let headers_synced = 0u64
+    let rounds = 0u64
+    let hdr_tip = header_chain.tip_height()
+    let hdr_tried = Vec.with_capacity<bool>(peers.len())
+    for _ in 0u64..peers.len() {
+        hdr_tried.push(false)
+    }
+    let hdr_start_ns = std.sys.Clock.now()
+    let last_hdr_log_ns = hdr_start_ns
+    let last_hdr_synced = 0u64
+    if progress_every > 0u64 {
+        std.sys.Stdio.write_out(
+            "[headers] syncing from height=${hdr_tip} (peer_height=${peers[hdr_peer_idx].start_height}, peers=${peers.len()})\n"
+        )?
+    }
+
+    while rounds < 2000u64 {
+        let round_t0 = std.sys.Clock.now()
+        let locators = header_chain.block_locator()
+        let hdr_ok = try {
+            send_msg(
+                peers[hdr_peer_idx].fd,
+                magic,
+                P2pMessage.GetHeaders(GetHeadersPayload {
+                    version: PROTOCOL_VERSION.to_u32(),
+                    locators,
+                    stop_hash: [0u8; 32],
+                }),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !hdr_ok {
+            peers[hdr_peer_idx].alive = false
+            hdr_tried[hdr_peer_idx] = true
+            let next_hp: Option<u64> = .None
+            let next_h_best = header_chain.tip_height().to_i32()
+            for pi in 0u64..peers.len() {
+                if peers[pi].alive && !hdr_tried[pi] && peers[pi].start_height > next_h_best {
+                    next_h_best = peers[pi].start_height
+                    next_hp = .Some(pi)
+                }
+            }
+            if next_hp is .Some(npi) {
+                hdr_peer_idx = npi
+                if progress_every > 0u64 {
+                    std.sys.Stdio.write_out(
+                        "[headers] peer send failed at height=${header_chain.tip_height()}, switching to peer ${npi} (peer_height=${peers[npi].start_height})\n"
+                    )?
+                }
+                continue
+            }
+            break
+        }
+
+        let batch_len = 0u64
+        let got_headers = false
+        let hdr_deadline = std.sys.Clock.now() + HEADER_SYNC_TIMEOUT_NS
+        while !got_headers {
+            let now_hdr = std.sys.Clock.now()
+            if now_hdr >= hdr_deadline {
+                peers[hdr_peer_idx].alive = false
+                break
+            }
+            let msg_opt: Option<P2pMessage> = try {
+                let m = recv_peer_msg_timeout(mut peers[hdr_peer_idx], magic, hdr_deadline - now_hdr)?
+                .Some(m)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                P2pError.UnexpectedEof => .None,
+                _ => ?,
+            }
+            match msg_opt {
+                .None => {
+                    peers[hdr_peer_idx].alive = false
+                    break
+                },
+                .Some(msg) => match msg {
+                    P2pMessage.Headers(hs) => {
+                        batch_len = hs.len()
+                        let bad_hdr = false
+                        for h in hs {
+                            let added_opt: Option<bool> = try {
+                                .Some(header_chain.add_header(h, now_unix)?)
+                            } catch {
+                                _ => .None,
+                            }
+                            match added_opt {
+                                .Some(true) => headers_synced = headers_synced + 1u64,
+                                .Some(false) => {},
+                                .None => {
+                                    bad_hdr = true
+                                    break
+                                },
+                            }
+                        }
+                        if bad_hdr {
+                            peers[hdr_peer_idx].alive = false
+                            peers[hdr_peer_idx].buf = PeerBuf.new()
+                            break
+                        }
+                        got_headers = true
+                    },
+                    P2pMessage.Ping(p) => {
+                        let _ = try {
+                            send_msg(peers[hdr_peer_idx].fd, magic, P2pMessage.Pong(p))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    },
+                    _ => {},
+                },
+            }
+        }
+
+        let round_ns = std.sys.Clock.now() - round_t0
+        let slow_peer = got_headers && batch_len == MAX_HEADERS_PER_MSG && round_ns > 2_000_000_000u64
+        if !peers[hdr_peer_idx].alive || slow_peer {
+            hdr_tried[hdr_peer_idx] = true
+            let next_hp: Option<u64> = .None
+            let next_h_best = header_chain.tip_height().to_i32()
+            for pi in 0u64..peers.len() {
+                if peers[pi].alive && !hdr_tried[pi] && peers[pi].start_height > next_h_best {
+                    next_h_best = peers[pi].start_height
+                    next_hp = .Some(pi)
+                }
+            }
+            if next_hp is .Some(npi) {
+                hdr_peer_idx = npi
+                if progress_every > 0u64 {
+                    let reason = if slow_peer { "slow" } else { "dropped" }
+                    std.sys.Stdio.write_out(
+                        "[headers] peer $reason at height=${header_chain.tip_height()}, switching to peer ${npi} (peer_height=${peers[npi].start_height})\n"
+                    )?
+                }
+                if !peers[hdr_peer_idx].alive { continue }
+            } else if !peers[hdr_peer_idx].alive {
+                break
+            }
+        }
+
+        rounds = rounds + 1u64
+        if headers_synced > 0u64 && headers_path != "" && (rounds % 50u64) == 0u64 {
+            header_chain.save_to_file(headers_path)?
+        }
+        if progress_every > 0u64 && headers_synced > 0u64 {
+            let now_log = std.sys.Clock.now()
+            if now_log >= last_hdr_log_ns + 2_000_000_000u64 {
+                let elapsed_ms = (now_log - hdr_start_ns) / 1_000_000u64
+                let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+                let delta_ms = (now_log - last_hdr_log_ns) / 1_000_000u64
+                let eff_delta_ms = if delta_ms == 0u64 { 1u64 } else { delta_ms }
+                let delta_hdrs = headers_synced - last_hdr_synced
+                let inst_hdr_per_s = (delta_hdrs * 1000u64) / eff_delta_ms
+                let avg_hdr_per_s = (headers_synced * 1000u64) / eff_ms
+                std.sys.Stdio.write_out(
+                    "[headers] height=${header_chain.tip_height()} (+${delta_hdrs} headers, ${inst_hdr_per_s} hdr/s, avg ${avg_hdr_per_s}, elapsed=${elapsed_ms}ms)\n"
+                )?
+                last_hdr_log_ns = now_log
+                last_hdr_synced = headers_synced
+            }
+        }
+        if batch_len < MAX_HEADERS_PER_MSG {
+            hdr_tried[hdr_peer_idx] = true
+            let next_hp: Option<u64> = .None
+            let next_h_best = header_chain.tip_height().to_i32()
+            for pi in 0u64..peers.len() {
+                if peers[pi].alive && !hdr_tried[pi] && peers[pi].start_height > next_h_best {
+                    next_h_best = peers[pi].start_height
+                    next_hp = .Some(pi)
+                }
+            }
+            if next_hp is .Some(npi) {
+                hdr_peer_idx = npi
+                if progress_every > 0u64 {
+                    std.sys.Stdio.write_out(
+                        "[headers] peer finished at height=${header_chain.tip_height()}, switching to peer ${npi} (peer_height=${peers[npi].start_height})\n"
+                    )?
+                }
+                continue
+            }
+            break
+        }
+    }
+
+    if headers_synced > 0u64 && headers_path != "" {
+        header_chain.save_to_file(headers_path)?
+    }
+    if headers_synced > 0u64 && progress_every > 0u64 {
+        let elapsed_ms = (std.sys.Clock.now() - hdr_start_ns) / 1_000_000u64
+        let eff_ms = if elapsed_ms == 0u64 { 1u64 } else { elapsed_ms }
+        let hdr_per_s = (headers_synced * 1000u64) / eff_ms
+        std.sys.Stdio.write_out(
+            "[headers] synced to height=${header_chain.tip_height()} (total=${headers_synced} headers, avg ${hdr_per_s} hdr/s, elapsed=${elapsed_ms}ms)\n"
+        )?
+    }
+    headers_synced
+}
