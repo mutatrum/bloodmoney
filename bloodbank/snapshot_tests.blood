@@ -157,6 +157,7 @@ test "export txoutset v2 memfs sorted" {
                         assert meta.base_blockhash == tip_hash
                         .Some((10u32, .Some(stats.hash_serialized_3)))
                     },
+                    { _, _, _ => {} },
                 )?)
             } catch {
                 _ => .None,
@@ -199,6 +200,7 @@ test "export txoutset v2 memfs sorted" {
                     "/utxo.dat",
                     ctx.handle(),
                     { _ => .Some((10u32, .Some(bad_hs3))) },
+                    { _, _, _ => {} },
                 )?
                 false
             } catch {

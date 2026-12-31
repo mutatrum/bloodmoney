@@ -321,13 +321,15 @@ priv linear struct SnapshotReader {
     buf: std.bytes.Bytes,
     off: u64,
     eof: bool,
+    bytes_read: u64,
 }
 
 priv fn SnapshotReader.close(move r: SnapshotReader) needs { std.sys.Fs } {
-    let SnapshotReader { fd, buf, off, eof } = r
+    let SnapshotReader { fd, buf, off, eof, bytes_read } = r
     let _ = buf
     let _ = off
     let _ = eof
+    let _ = bytes_read
     std.sys.Fs.close_quiet(move fd)
 }
 
@@ -354,6 +356,7 @@ priv fn SnapshotReader.ensure(
             r.eof = true
             break
         }
+        r.bytes_read = r.bytes_read + got
         r.buf.push_bytes(chunk.view_of())
     }
     r.buf.len() >= need
@@ -509,6 +512,12 @@ priv fn SnapshotReader.read_core_compressed_script(
     }
 }
 
+priv fn close_fs_fds(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    for f in move fds {
+        std.sys.Fs.close_quiet(move f)
+    }
+}
+
 priv fn write_single_seg_manifest(
     dir: str,
     tip_hash: [u8; 32],
@@ -539,6 +548,7 @@ pub fn import_txoutset_v2(
     in_path: str,
     secp_ctx_raw: u64,
     resolve_meta: (SnapshotMetadata) -> Option<(u32, Option<[u8; 32]>)>,
+    on_progress: (u64, u64, u64) -> (),
 ) -> SnapshotImportStats needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, StoreError, SnapshotError } {
     let open_path = if in_path == "-" { "/dev/stdin" } else { in_path }
     let fd = std.sys.Fs.open(open_path, std.sys.OpenHow.Read)?
@@ -547,6 +557,7 @@ pub fn import_txoutset_v2(
         buf: std.bytes.Bytes.with_capacity(SNAPSHOT_BUF_BYTES),
         off: 0u64,
         eof: false,
+        bytes_read: 0u64,
     }
     defer reader.close()
 
@@ -588,8 +599,8 @@ pub fn import_txoutset_v2(
     let part_bufs = Vec.new<std.bytes.Bytes>()
     let part_counts = Vec.new<u64>()
     let cleanup_tmp = true
+    defer close_fs_fds(move part_fds)
     defer {
-        part_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
         if cleanup_tmp {
             remove_file_quiet(bin_tmp)
             if num_parts > 1u64 {
@@ -619,6 +630,7 @@ pub fn import_txoutset_v2(
         let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES + 65_536u64)
 
         let group_outs = Vec.new<(u64, u64, Vec<u8>)>()
+        let next_progress = 5_000_000u64
         while written_count < coins_count {
             let txid = reader.read_exact_32()?
             let n_coins = reader.read_compact_size()?
@@ -662,6 +674,10 @@ pub fn import_txoutset_v2(
             }
             written_count = written_count + n_coins
             written_txs = written_txs + 1u64
+            if written_count >= next_progress {
+                on_progress(written_count, coins_count, reader.bytes_read)
+                next_progress = written_count + 5_000_000u64
+            }
 
             if bin_buf.len() >= STREAM_BUF_BYTES {
                 bin_written = bin_written + bin_buf.len()

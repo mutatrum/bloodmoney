@@ -401,6 +401,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                             }
                                         }
                                     },
+                                    { done: u64, total: u64, bytes_in: u64 =>
+                                        let now_ns = std.sys.Clock.now()
+                                        let dt_ms = if now_ns > lt0 { (now_ns - lt0) / 1_000_000u64 } else { 1u64 }
+                                        let eff_ms = if dt_ms == 0u64 { 1u64 } else { dt_ms }
+                                        let pct = if total > 0u64 { (done * 100u64) / total } else { 0u64 }
+                                        let mb = bytes_in / 1_048_576u64
+                                        let cps = (done * 1000u64) / eff_ms
+                                        let mbps_x10 = (bytes_in * 10_000u64) / (eff_ms * 1_048_576u64)
+                                        let mbps_w = mbps_x10 / 10u64
+                                        let mbps_f = mbps_x10 % 10u64
+                                        let _ = try std.sys.Stdio.write_out(
+                                            "[assumeutxo] loaded $done/$total coins ($pct%, ${mb} MiB, $cps coins/s, ${mbps_w}.${mbps_f} MiB/s, elapsed=${dt_ms}ms)\n"
+                                        )
+                                    },
                                 )?)
                             } catch {
                                 btc.bloodbank.SnapshotError.BadMagic => {
