@@ -383,8 +383,13 @@ priv fn read_linux_meminfo_mb() -> Option<(u64, u64)> needs { std.sys.Fs } {
     .Some((avail_kb / 1024u64, total_kb / 1024u64))
 }
 
-/// Dynamically throttles `chainstate.utxo.hot_bytes_limit` when host `MemAvailable` drops below
-/// 18% of `MemTotal` (well ahead of `earlyoom`'s 10% trigger) and restores it above 25%.
+/// Dynamically adapts `chainstate.utxo.hot_bytes_limit`:
+/// - Boosts up to `min(3x base_limit, 35% MemTotal)` while cold `WSEG0004` segments are small
+///   (`< 2 GiB`) and `MemAvailable >= 40%`, absorbing more short-lived UTXOs in RAM.
+/// - Tapers back to `base_limit` once cold segments reach `>= 4 GiB` so Linux `mmap` page cache
+///   retains maximum RAM for random cold lookups.
+/// - Throttles down to `100 MiB` if `MemAvailable < 18%` (well ahead of `earlyoom`'s 10% trigger)
+///   and restores once `MemAvailable >= 25%`.
 priv fn maybe_throttle_hot_limit(
     mut chainstate: btc.pulse.ChainState,
     base_limit: u64,
@@ -402,12 +407,41 @@ priv fn maybe_throttle_hot_limit(
         std.sys.Stdio.write_out(
             "[ibd] memory pressure (avail=${avail_mb}/${total_mb} MiB): throttling hot_bytes_limit -> ${mb} MiB\n"
         )?
+        return
     } else if throttled && (avail_mb * 100u64 >= total_mb * 25u64) {
         throttled = false
         chainstate.utxo.hot_bytes_limit = base_limit
         let mb = base_limit / 1_048_576u64
         std.sys.Stdio.write_out(
             "[ibd] memory recovered (avail=${avail_mb}/${total_mb} MiB): restoring hot_bytes_limit -> ${mb} MiB\n"
+        )?
+        return
+    }
+    if throttled { return }
+
+    let cold_bytes = 0u64
+    for seg in chainstate.utxo.segments {
+        cold_bytes = cold_bytes + seg.map.len()
+    }
+    let cap_from_ram = ((total_mb * 35u64) / 100u64) * 1_048_576u64
+    let boost_limit = if base_limit * 3u64 < cap_from_ram { base_limit * 3u64 } else { cap_from_ram }
+    let cur = chainstate.utxo.hot_bytes_limit
+    if cold_bytes < 2u64 * 1_073_741_824u64
+        && avail_mb * 100u64 >= total_mb * 40u64
+        && boost_limit > cur
+    {
+        chainstate.utxo.hot_bytes_limit = boost_limit
+        let mb = boost_limit / 1_048_576u64
+        let cold_mb = cold_bytes / 1_048_576u64
+        std.sys.Stdio.write_out(
+            "[ibd] adaptive RAM boost (cold=${cold_mb} MiB, avail=${avail_mb}/${total_mb} MiB): hot_bytes_limit -> ${mb} MiB\n"
+        )?
+    } else if cold_bytes >= 4u64 * 1_073_741_824u64 && cur > base_limit {
+        chainstate.utxo.hot_bytes_limit = base_limit
+        let mb = base_limit / 1_048_576u64
+        let cold_mb = cold_bytes / 1_048_576u64
+        std.sys.Stdio.write_out(
+            "[ibd] adaptive RAM taper (cold=${cold_mb} MiB): hot_bytes_limit -> ${mb} MiB (reserving mmap cache)\n"
         )?
     }
 }
