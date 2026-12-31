@@ -6,7 +6,8 @@ namespace btc.veins;
 const NODE_NETWORK_BIT: u64 = 1u64
 const PEER_STALL_TIMEOUT_NS: u64 = 30_000_000_000u64
 const HEAD_HEDGE_NS: u64 = 3_000_000_000u64
-const HEAD_HEDGE_MIN_NS: u64 = 500_000_000u64
+const HEAD_HEDGE_MIN_NS: u64 = 1_000_000_000u64
+const HEAD_STRIKE_MIN_NS: u64 = 2_500_000_000u64
 const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
 const HEADER_SYNC_TIMEOUT_NS: u64 = 10_000_000_000u64
 
@@ -1780,9 +1781,11 @@ priv fn ibd_sync_multi_core(
         if target_connect >= target_end { break }
         if connected_any { continue }
 
-        // 3b. Adaptive head-of-line hedging: `4x` EMA block wait (clamped to 500ms..3s) when
+        // 3b. Adaptive head-of-line hedging: `4x` EMA block wait (clamped to 1.0s..3.0s) when
         // >= 16 blocks are already queued behind `target_connect` in `raw_reorder` (or 3s
-        // otherwise); evicts chronic stallers after 3 strikes (strikes reset after 100 clean blocks).
+        // otherwise). Only count a `hedge_strike` (evict at 3 strikes, reset after 100 clean
+        // blocks) when the stall exceeds `HEAD_STRIKE_MIN_NS` (2.5s) so a fast localhost/LAN
+        // peer never causes healthy WAN peers to be evicted.
         let now_hedge = std.sys.Clock.now()
         let adaptive_ns = ema_blk_wait_ns * 4u64
         let clamped_ns = if adaptive_ns < HEAD_HEDGE_MIN_NS {
@@ -1793,7 +1796,8 @@ priv fn ibd_sync_multi_core(
             adaptive_ns
         }
         let eff_hedge_ns = if raw_reorder.len() >= 16u64 { clamped_ns } else { HEAD_HEDGE_NS }
-        if now_hedge > head_wait_since_ns && (now_hedge - head_wait_since_ns) >= eff_hedge_ns {
+        let stall_dur_ns = if now_hedge > head_wait_since_ns { now_hedge - head_wait_since_ns } else { 0u64 }
+        if stall_dur_ns >= eff_hedge_ns {
             while peer_hedge_strikes.len() < peers.len() {
                 peer_hedge_strikes.push(0u64)
             }
@@ -1814,24 +1818,26 @@ priv fn ibd_sync_multi_core(
                     break
                 }
             }
-            if owner_idx is .Some(oi) {
-                if peer_hedge_strikes[oi] > 0u64 && peers[oi].blocks_delivered >= peer_strike_reset_at[oi] {
-                    peer_hedge_strikes[oi] = 0u64
-                }
-                peer_hedge_strikes[oi] = peer_hedge_strikes[oi] + 1u64
-                peer_strike_reset_at[oi] = peers[oi].blocks_delivered + 100u64
-                if peer_hedge_strikes[oi] >= 3u64 && alive_count > 1u64 {
-                    peers[oi].alive = false
-                    if use_poller { deregister_quiet(mut poller, peers[oi].fd) }
-                    for h in peers[oi].in_flight {
-                        requeue.push(h)
+            if stall_dur_ns >= HEAD_STRIKE_MIN_NS {
+                if owner_idx is .Some(oi) {
+                    if peer_hedge_strikes[oi] > 0u64 && peers[oi].blocks_delivered >= peer_strike_reset_at[oi] {
+                        peer_hedge_strikes[oi] = 0u64
                     }
-                    peers[oi].in_flight.clear()
-                    alive_count = alive_count - 1u64
-                    if cfg.progress_every > 0u64 {
-                        std.sys.Stdio.write_out(
-                            "[ibd] evicting head-of-line stalling peer #$oi (${peer_hedge_strikes[oi]} hedge strikes)\n"
-                        )?
+                    peer_hedge_strikes[oi] = peer_hedge_strikes[oi] + 1u64
+                    peer_strike_reset_at[oi] = peers[oi].blocks_delivered + 100u64
+                    if peer_hedge_strikes[oi] >= 3u64 && alive_count > 1u64 {
+                        peers[oi].alive = false
+                        if use_poller { deregister_quiet(mut poller, peers[oi].fd) }
+                        for h in peers[oi].in_flight {
+                            requeue.push(h)
+                        }
+                        peers[oi].in_flight.clear()
+                        alive_count = alive_count - 1u64
+                        if cfg.progress_every > 0u64 {
+                            std.sys.Stdio.write_out(
+                                "[ibd] evicting head-of-line stalling peer #$oi (${peer_hedge_strikes[oi]} hedge strikes)\n"
+                            )?
+                        }
                     }
                 }
             }
