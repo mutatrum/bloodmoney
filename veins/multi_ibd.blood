@@ -6,6 +6,7 @@ namespace btc.veins;
 const NODE_NETWORK_BIT: u64 = 1u64
 const PEER_STALL_TIMEOUT_NS: u64 = 30_000_000_000u64
 const HEAD_HEDGE_NS: u64 = 3_000_000_000u64
+const HEAD_HEDGE_QUEUED_NS: u64 = 1_200_000_000u64
 const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
 const HEADER_SYNC_TIMEOUT_NS: u64 = 10_000_000_000u64
 
@@ -1108,12 +1109,12 @@ priv fn ibd_sync_multi_core(
             last_scale_ns = now_ns
         }
 
-        // 1a. Adaptive slow-peer rotation: every 60s, if untried candidates exist and the
-        // slowest alive peer delivered < 25% of the pool average, evict it so 1b replaces it.
+        // 1a. Adaptive slow-peer rotation: every 30s, if untried candidates exist and the
+        // slowest alive peer delivered < 40% of the pool average, evict it so 1b replaces it.
         if candidate_addrs.len > dyn_target_peers
             && alive_count >= 4u64
             && now_ns > last_rotate_ns
-            && (now_ns - last_rotate_ns) >= 60_000_000_000u64
+            && (now_ns - last_rotate_ns) >= 30_000_000_000u64
         {
             while peer_prev_delivered.len() < peers.len() {
                 peer_prev_delivered.push(0u64)
@@ -1133,7 +1134,7 @@ priv fn ibd_sync_multi_core(
                 }
             }
             let avg_del = sum_del / alive_count
-            if avg_del >= 4u64 && min_del * 4u64 < avg_del {
+            if avg_del >= 4u64 && min_del * 5u64 < avg_del * 2u64 {
                 if slow_idx is .Some(si) {
                     peers[si].alive = false
                     if use_poller { deregister_quiet(mut poller, peers[si].fd) }
@@ -1145,7 +1146,7 @@ priv fn ibd_sync_multi_core(
                     force_topup = true
                     if cfg.progress_every > 0u64 {
                         std.sys.Stdio.write_out(
-                            "[ibd] rotating slow peer #$si ($min_del blks vs avg $avg_del in 60s)\n"
+                            "[ibd] rotating slow peer #$si ($min_del blks vs avg $avg_del in 30s)\n"
                         )?
                     }
                 }
@@ -1735,10 +1736,12 @@ priv fn ibd_sync_multi_core(
         if target_connect >= target_end { break }
         if connected_any { continue }
 
-        // 3b. Head-of-line hedging: if `target_connect` has been blocked > 3s, re-request it
-        // from another alive peer so one slow or `inv`-spamming peer never stalls the swarm.
+        // 3b. Head-of-line hedging: if `target_connect` has been blocked > 1.2s while >= 16 blocks
+        // are already queued behind it in `raw_reorder` (or > 3s otherwise), re-request it from
+        // another alive peer so one slow peer never stalls the pipeline.
         let now_hedge = std.sys.Clock.now()
-        if now_hedge > head_wait_since_ns && (now_hedge - head_wait_since_ns) >= HEAD_HEDGE_NS {
+        let eff_hedge_ns = if raw_reorder.len() >= 16u64 { HEAD_HEDGE_QUEUED_NS } else { HEAD_HEDGE_NS }
+        if now_hedge > head_wait_since_ns && (now_hedge - head_wait_since_ns) >= eff_hedge_ns {
             let n_peers = peers.len()
             for step in 0u64..n_peers {
                 let pi = (hedge_cursor + step) % n_peers
