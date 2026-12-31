@@ -1039,8 +1039,18 @@ priv fn merge_tx_partition_v4(
 
     let ns = src_bufs.len()
     let cursors = Vec.with_capacity<u64>(ns)
-    for _ in 0u64..ns { cursors.push(0u64) }
+    let head_p8 = Vec.with_capacity<u64>(ns)
+    let head_tn = Vec.with_capacity<u32>(ns)
+    let head_ok = Vec.with_capacity<bool>(ns)
+    for si in 0u64..ns {
+        cursors.push(0u64)
+        let sb = src_bufs[si].view_of()
+        head_p8.push(read_u64_at(sb, 0u64))
+        head_tn.push(read_u32_at(sb, 8u64))
+        head_ok.push(true)
+    }
 
+    let has_orphans = orphaned.len > 0u64
     let out_recs = std.bytes.Bytes.with_capacity(total_est * TX_SLOT_LEN)
     let written = 0u64
     loop {
@@ -1048,12 +1058,9 @@ priv fn merge_tx_partition_v4(
         let best_p8 = 0u64
         let best_tn = 0u32
         for si in 0u64..ns {
-            let ci = cursors[si]
-            if ci >= src_lens[si] { continue }
-            let base = ci * TX_SLOT_LEN
-            let sb = src_bufs[si].view_of()
-            let p8 = read_u64_at(sb, base)
-            let tn = read_u32_at(sb, base + 8u64)
+            if !head_ok[si] { continue }
+            let p8 = head_p8[si]
+            let tn = head_tn[si]
             if best_si == ns || p8 < best_p8 || (p8 == best_p8 && tn < best_tn) {
                 best_si = si
                 best_p8 = p8
@@ -1061,8 +1068,17 @@ priv fn merge_tx_partition_v4(
             }
         }
         if best_si == ns { break }
-        cursors[best_si] = cursors[best_si] + 1u64
-        if !is_orphaned(orphaned, best_tn) {
+        let next_ci = cursors[best_si] + 1u64
+        cursors[best_si] = next_ci
+        if next_ci < src_lens[best_si] {
+            let base = next_ci * TX_SLOT_LEN
+            let sb = src_bufs[best_si].view_of()
+            head_p8[best_si] = read_u64_at(sb, base)
+            head_tn[best_si] = read_u32_at(sb, base + 8u64)
+        } else {
+            head_ok[best_si] = false
+        }
+        if !has_orphans || !is_orphaned(orphaned, best_tn) {
             out_recs.push_u64_le(best_p8)
             out_recs.push_u32_le(best_tn)
             written = written + 1u64
@@ -1144,8 +1160,18 @@ priv fn merge_sh_partition_v4(
 
     let ns = rec_bufs.len()
     let cursors = Vec.with_capacity<u64>(ns)
-    for _ in 0u64..ns { cursors.push(0u64) }
+    let head_lo = Vec.with_capacity<u64>(ns)
+    let head_hi = Vec.with_capacity<u32>(ns)
+    let head_ok = Vec.with_capacity<bool>(ns)
+    for si in 0u64..ns {
+        cursors.push(0u64)
+        let rb = rec_bufs[si].view_of()
+        head_lo.push(read_u64_at(rb, 0u64))
+        head_hi.push(read_u32_at(rb, 8u64))
+        head_ok.push(true)
+    }
 
+    let has_orphans = orphaned.len > 0u64
     let out_recs = std.bytes.Bytes.with_capacity(total_est * SH_V4_REC_LEN)
     let out_postings = std.bytes.Bytes.new()
     let merged_tnums = Vec.with_capacity<u32>(16u64)
@@ -1153,35 +1179,76 @@ priv fn merge_sh_partition_v4(
     let written = 0u64
 
     loop {
-        let has_any = false
+        let match_cnt = 0u64
+        let first_si = ns
         let min_lo = 0u64
         let min_hi = 0u32
         for si in 0u64..ns {
-            let ci = cursors[si]
-            if ci >= src_lens[si] { continue }
-            let base = ci * SH_V4_REC_LEN
-            let rb = rec_bufs[si].view_of()
-            let lo = read_u64_at(rb, base)
-            let hi = read_u32_at(rb, base + 8u64)
-            if !has_any || lo < min_lo || (lo == min_lo && hi < min_hi) {
-                has_any = true
+            if !head_ok[si] { continue }
+            let lo = head_lo[si]
+            let hi = head_hi[si]
+            if match_cnt == 0u64 || lo < min_lo || (lo == min_lo && hi < min_hi) {
+                match_cnt = 1u64
+                first_si = si
                 min_lo = lo
                 min_hi = hi
+            } else if lo == min_lo && hi == min_hi {
+                match_cnt = match_cnt + 1u64
             }
         }
-        if !has_any { break }
+        if match_cnt == 0u64 { break }
+
+        // Fast pass-through when a scripthash appears in only 1 segment and there are no orphans:
+        // copy inline records or raw delta-encoded posting bytes verbatim without decode/re-encode!
+        if match_cnt == 1u64 && !has_orphans {
+            let ci = cursors[first_si]
+            let rb = rec_bufs[first_si].view_of()
+            let payload = read_u64_at(rb, ci * SH_V4_REC_LEN + 12u64)
+            let next_ci = ci + 1u64
+            cursors[first_si] = next_ci
+            if next_ci < src_lens[first_si] {
+                let nbase = next_ci * SH_V4_REC_LEN
+                head_lo[first_si] = read_u64_at(rb, nbase)
+                head_hi[first_si] = read_u32_at(rb, nbase + 8u64)
+            } else {
+                head_ok[first_si] = false
+            }
+            let out_payload: u64 = if (payload & SH_V4_EXT_FLAG) == 0u64 {
+                payload
+            } else {
+                let src_off = (payload >> 24u64) & 0x0000_007f_ffff_ffffu64
+                let blen = payload & 0x00ff_ffffu64
+                let pv = post_bufs[first_si].view_of()
+                let dst_off = out_postings.len()
+                if src_off + blen <= pv.len {
+                    out_postings.push_bytes(pv[src_off..(src_off + blen)])
+                }
+                SH_V4_EXT_FLAG | ((dst_off & 0x0000_007f_ffff_ffffu64) << 24u64) | (blen & 0x00ff_ffffu64)
+            }
+            out_recs.push_u64_le(min_lo)
+            out_recs.push_u32_le(min_hi)
+            out_recs.push_u64_le(out_payload)
+            written = written + 1u64
+            continue
+        }
 
         merged_tnums.clear()
-        for si in 0u64..ns {
-            let ci = cursors[si]
-            if ci >= src_lens[si] { continue }
-            let base = ci * SH_V4_REC_LEN
-            let rb = rec_bufs[si].view_of()
-            if read_u64_at(rb, base) != min_lo || read_u32_at(rb, base + 8u64) != min_hi {
+        for si in first_si..ns {
+            if !head_ok[si] || head_lo[si] != min_lo || head_hi[si] != min_hi {
                 continue
             }
-            cursors[si] = ci + 1u64
-            let payload = read_u64_at(rb, base + 12u64)
+            let ci = cursors[si]
+            let rb = rec_bufs[si].view_of()
+            let payload = read_u64_at(rb, ci * SH_V4_REC_LEN + 12u64)
+            let next_ci = ci + 1u64
+            cursors[si] = next_ci
+            if next_ci < src_lens[si] {
+                let nbase = next_ci * SH_V4_REC_LEN
+                head_lo[si] = read_u64_at(rb, nbase)
+                head_hi[si] = read_u32_at(rb, nbase + 8u64)
+            } else {
+                head_ok[si] = false
+            }
             match decode_sh_v4_payload(payload, 0u64) {
                 ShHit.Inline1(t1) => {
                     if !is_orphaned(orphaned, t1) {
