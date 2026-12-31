@@ -1,0 +1,124 @@
+bloodmoney chain=mainnet genesis=000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
+Resolved 64 DNS seed peer(s) for mainnet.
+AssumeUTXO: syncing headers before loading snapshot '-'...
+[headers] syncing from height=0 (peer_height=982379, peers=8)
+[headers] height=70000 (+70000 headers, 34431 hdr/s, avg 34431, elapsed=2033ms)
+[headers] height=140000 (+70000 headers, 34653 hdr/s, avg 34542, elapsed=4053ms)
+[headers] height=208000 (+68000 headers, 33382 hdr/s, avg 34148, elapsed=6091ms)
+[headers] height=268000 (+60000 headers, 29542 hdr/s, avg 32996, elapsed=8122ms)
+[headers] height=332000 (+64000 headers, 31558 hdr/s, avg 32706, elapsed=10151ms)
+[headers] height=386000 (+54000 headers, 26405 hdr/s, avg 31649, elapsed=12196ms)
+[headers] height=446000 (+60000 headers, 29168 hdr/s, avg 31291, elapsed=14253ms)
+[headers] height=496000 (+50000 headers, 23518 hdr/s, avg 30280, elapsed=16380ms)
+[headers] height=548000 (+52000 headers, 25181 hdr/s, avg 29709, elapsed=18445ms)
+[headers] height=602000 (+54000 headers, 26392 hdr/s, avg 29377, elapsed=20492ms)
+[headers] height=658000 (+56000 headers, 27197 hdr/s, avg 29178, elapsed=22551ms)
+[headers] height=710000 (+52000 headers, 25922 hdr/s, avg 28911, elapsed=24558ms)
+[headers] height=762000 (+52000 headers, 25060 hdr/s, avg 28610, elapsed=26634ms)
+[headers] height=808000 (+46000 headers, 22439 hdr/s, avg 28168, elapsed=28685ms)
+[headers] height=858000 (+50000 headers, 24201 hdr/s, avg 27901, elapsed=30751ms)
+[headers] height=906000 (+48000 headers, 23483 hdr/s, avg 27625, elapsed=32796ms)
+[headers] height=954000 (+48000 headers, 23575 hdr/s, avg 27388, elapsed=34832ms)
+[headers] synced to height=982379 (total=982379 headers, avg 27156 hdr/s, elapsed=36175ms)
+[assumeutxo] loaded 5000004/165734792 coins (3%, 272 MiB, 252397 coins/s, 13.7 MiB/s, elapsed=19810ms)
+[assumeutxo] loaded 10000004/165734792 coins (6%, 546 MiB, 395694 coins/s, 21.6 MiB/s, elapsed=25272ms)
+[assumeutxo] loaded 15000004/165734792 coins (9%, 818 MiB, 519157 coins/s, 28.3 MiB/s, elapsed=28893ms)
+[assumeutxo] loaded 20000004/165734792 coins (12%, 1090 MiB, 618850 coins/s, 33.7 MiB/s, elapsed=32318ms)
+[assumeutxo] loaded 25000004/165734792 coins (15%, 1363 MiB, 701675 coins/s, 38.2 MiB/s, elapsed=35629ms)
+[assumeutxo] loaded 30000004/165734792 coins (18%, 1635 MiB, 770475 coins/s, 42.0 MiB/s, elapsed=38937ms)
+[assumeutxo] loaded 35000004/165734792 coins (21%, 1907 MiB, 830564 coins/s, 45.2 MiB/s, elapsed=42140ms)
+[assumeutxo] loaded 40000004/165734792 coins (24%, 2180 MiB, 871383 coins/s, 47.5 MiB/s, elapsed=45904ms)
+[assumeutxo] loaded 45000004/165734792 coins (27%, 2452 MiB, 907569 coins/s, 49.4 MiB/s, elapsed=49583ms)
+[assumeutxo] loaded 50000004/165734792 coins (30%, 2724 MiB, 936066 coins/s, 51.0 MiB/s, elapsed=53415ms)
+[assumeutxo] loaded 55000005/165734792 coins (33%, 2997 MiB, 967594 coins/s, 52.7 MiB/s, elapsed=56842ms)
+[assumeutxo] loaded 60000006/165734792 coins (36%, 3269 MiB, 982994 coins/s, 53.5 MiB/s, elapsed=61038ms)
+[assumeutxo] loaded 65000006/165734792 coins (39%, 3542 MiB, 1006378 coins/s, 54.8 MiB/s, elapsed=64588ms)
+[assumeutxo] loaded 70000006/165734792 coins (42%, 3815 MiB, 1026950 coins/s, 55.9 MiB/s, elapsed=68163ms)
+[assumeutxo] loaded 75000006/165734792 coins (45%, 4087 MiB, 1046346 coins/s, 57.0 MiB/s, elapsed=71678ms)
+[assumeutxo] loaded 80000006/165734792 coins (48%, 4358 MiB, 1062346 coins/s, 57.8 MiB/s, elapsed=75305ms)
+[assumeutxo] loaded 85000046/165734792 coins (51%, 4631 MiB, 1078475 coins/s, 58.7 MiB/s, elapsed=78815ms)
+[assumeutxo] loaded 90000046/165734792 coins (54%, 4903 MiB, 1090130 coins/s, 59.3 MiB/s, elapsed=82559ms)
+[assumeutxo] loaded 95000046/165734792 coins (57%, 5175 MiB, 1103843 coins/s, 60.1 MiB/s, elapsed=86063ms)
+[assumeutxo] loaded 100000102/165734792 coins (60%, 5448 MiB, 1119847 coins/s, 61.0 MiB/s, elapsed=89298ms)
+[assumeutxo] loaded 105000102/165734792 coins (63%, 5721 MiB, 1132149 coins/s, 61.6 MiB/s, elapsed=92744ms)
+[assumeutxo] loaded 110000102/165734792 coins (66%, 5993 MiB, 1141150 coins/s, 62.1 MiB/s, elapsed=96394ms)
+[assumeutxo] loaded 115000102/165734792 coins (69%, 6265 MiB, 1152894 coins/s, 62.8 MiB/s, elapsed=99749ms)
+[assumeutxo] loaded 120000102/165734792 coins (72%, 6538 MiB, 1163817 coins/s, 63.4 MiB/s, elapsed=103109ms)
+[assumeutxo] loaded 125000103/165734792 coins (75%, 6809 MiB, 1171839 coins/s, 63.8 MiB/s, elapsed=106670ms)
+[assumeutxo] loaded 130000103/165734792 coins (78%, 7082 MiB, 1179353 coins/s, 64.2 MiB/s, elapsed=110230ms)
+[assumeutxo] loaded 135000104/165734792 coins (81%, 7354 MiB, 1186522 coins/s, 64.6 MiB/s, elapsed=113778ms)
+[assumeutxo] loaded 140000104/165734792 coins (84%, 7627 MiB, 1194794 coins/s, 65.0 MiB/s, elapsed=117175ms)
+[assumeutxo] loaded 145000105/165734792 coins (87%, 7900 MiB, 1200799 coins/s, 65.4 MiB/s, elapsed=120753ms)
+[assumeutxo] loaded 150000105/165734792 coins (90%, 8172 MiB, 1206816 coins/s, 65.7 MiB/s, elapsed=124294ms)
+[assumeutxo] loaded 155000122/165734792 coins (93%, 8444 MiB, 1212994 coins/s, 66.0 MiB/s, elapsed=127783ms)
+[assumeutxo] loaded 160000122/165734792 coins (96%, 8716 MiB, 1219002 coins/s, 66.4 MiB/s, elapsed=131255ms)
+[assumeutxo] loaded 165000136/165734792 coins (99%, 8989 MiB, 1224290 coins/s, 66.7 MiB/s, elapsed=134772ms)
+AssumeUTXO loaded: coins=165734792 txs=114686949 base_height=965000 base_hash=00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9 hash_serialized_3=4a8d794337118c0c615b574f817c7306c687584a537184b8d233df42bf477ec2 elapsed=153980ms
+Opened UTXO store (1 cold segs, bloom=0 KiB) in 233ms.
+Primed 2048 MiB of UTXO mmap cache in 46ms.
+Resuming IBD from height=965000 (00000000000000000001595977e6000ce56129f5c9b4073e31ccc30b90b97da9) via 64 candidate peers (max_peers=8) (threads=3/4, mem_mb=1646, verify_scripts=true, max_blocks=0)...
+[ibd] connected 7 peers (7 full, hdr_tip=982379); syncing from height=965001...
+[ibd] assumevalid active up to height=981752 (full script verification resumes at height=981753)
+[ibd] topped up +4 peer(s) in-place (alive=8 at height=965088)
+[ibd] topped up +4 peer(s) in-place (alive=8 at height=965292)
+[ibd] rotating slow peer #11 (3 blks vs avg 71 in 60s)
+[ibd] topped up +3 peer(s) in-place (alive=8 at height=965449)
+[ibd] height=965506 blocks=500 txs=2176111 (7 blk/s, 32943 tx/s, 62858 in/s, 12.1 MB/s, avg 32943) peers=6 hot=1919698 cold_segs=1 cold_live=165734792 elapsed=66056ms
+[ibd] topped up +2 peer(s) in-place (alive=8 at height=965594)
+[ibd] height=966007 blocks=1000 txs=4697707 (15 blk/s, 77169 tx/s, 123148 in/s, 23.8 MB/s, avg 47580) peers=7 hot=2847393 cold_segs=1 cold_live=165734792 elapsed=98732ms
+[ibd] auto-scaling target peers to 10 (reorder=7/512)
+[ibd] topped up +3 peer(s) in-place (alive=10 at height=966309)
+[ibd] height=966506 blocks=1500 txs=7092429 (11 blk/s, 57140 tx/s, 96448 in/s, 18.7 MB/s, avg 50429) peers=9 hot=3793616 cold_segs=1 cold_live=165734792 elapsed=140641ms
+[ibd] height=967002 blocks=2000 txs=9544301 (13 blk/s, 64149 tx/s, 100402 in/s, 20.6 MB/s, avg 53360) peers=9 hot=4456076 cold_segs=1 cold_live=165734792 elapsed=178863ms
+[ibd] height=967503 blocks=2500 txs=11931315 (15 blk/s, 74229 tx/s, 120659 in/s, 24.9 MB/s, avg 56541) peers=9 hot=37275 cold_segs=2 cold_live=165256235 elapsed=211020ms
+[ibd] auto-scaling target peers to 12 (reorder=31/512)
+[ibd] topped up +3 peer(s) in-place (alive=12 at height=967527)
+[ibd] topped up +3 peer(s) in-place (alive=12 at height=967723)
+[ibd] rotating slow peer #26 (0 blks vs avg 63 in 60s)
+[ibd] topped up +1 peer(s) in-place (alive=12 at height=967723)
+[ibd] height=968007 blocks=3000 txs=14345040 (11 blk/s, 53927 tx/s, 86165 in/s, 17.8 MB/s, avg 56083) peers=12 hot=1485368 cold_segs=2 cold_live=165256235 elapsed=255779ms
+[ibd] height=968501 blocks=3500 txs=16599136 (9 blk/s, 44449 tx/s, 77307 in/s, 15.5 MB/s, avg 54158) peers=12 hot=2619045 cold_segs=2 cold_live=165256235 elapsed=306491ms
+[ibd] height=969005 blocks=4000 txs=19038934 (15 blk/s, 76300 tx/s, 123023 in/s, 24.3 MB/s, avg 56250) peers=12 hot=3479567 cold_segs=2 cold_live=165256235 elapsed=338468ms
+[ibd] height=969503 blocks=4500 txs=21191198 (14 blk/s, 61435 tx/s, 112634 in/s, 22.5 MB/s, avg 56736) peers=12 hot=4418757 cold_segs=2 cold_live=165256235 elapsed=373501ms
+[ibd] height=970006 blocks=5000 txs=23518226 (15 blk/s, 73368 tx/s, 125914 in/s, 24.7 MB/s, avg 58038) peers=12 hot=235110 cold_segs=3 cold_live=165069707 elapsed=405219ms
+[ibd] auto-scaling target peers to 14 (reorder=38/512)
+[ibd] topped up +2 peer(s) in-place (alive=14 at height=970308)
+[ibd] height=970506 blocks=5500 txs=25979893 (14 blk/s, 71616 tx/s, 116216 in/s, 22.8 MB/s, avg 59100) peers=14 hot=1677905 cold_segs=3 cold_live=165069707 elapsed=439592ms
+[ibd] height=971007 blocks=6000 txs=28364062 (12 blk/s, 60627 tx/s, 100677 in/s, 20.3 MB/s, avg 59225) peers=14 hot=2734525 cold_segs=3 cold_live=165069707 elapsed=478918ms
+[ibd] rotating slow peer #29 (11 blks vs avg 57 in 60s)
+[ibd] topped up +1 peer(s) in-place (alive=14 at height=971083)
+[ibd] height=971503 blocks=6500 txs=30847959 (18 blk/s, 92372 tx/s, 147340 in/s, 29.2 MB/s, avg 60987) peers=14 hot=3621436 cold_segs=3 cold_live=165069707 elapsed=505809ms
+[ibd] height=972001 blocks=7000 txs=33250676 (16 blk/s, 77227 tx/s, 125179 in/s, 25.4 MB/s, avg 61928) peers=14 hot=4465909 cold_segs=3 cold_live=165069707 elapsed=536921ms
+[ibd] height=972501 blocks=7500 txs=35472797 (10 blk/s, 48193 tx/s, 87309 in/s, 18.3 MB/s, avg 60842) peers=14 hot=947609 cold_segs=4 cold_live=164634519 elapsed=583030ms
+[ibd] height=973007 blocks=8000 txs=37907367 (16 blk/s, 78066 tx/s, 125560 in/s, 25.6 MB/s, avg 61716) peers=14 hot=2163953 cold_segs=4 cold_live=164634519 elapsed=614217ms
+[ibd] height=973507 blocks=8500 txs=40416335 (16 blk/s, 84391 tx/s, 130910 in/s, 27.3 MB/s, avg 62763) peers=14 hot=3046717 cold_segs=4 cold_live=164634519 elapsed=643948ms
+[ibd] height=974002 blocks=9000 txs=42477976 (12 blk/s, 52115 tx/s, 100322 in/s, 21.4 MB/s, avg 62147) peers=14 hot=4344260 cold_segs=4 cold_live=164634519 elapsed=683508ms
+[ibd] auto-scaling target peers to 16 (reorder=10/512)
+[ibd] topped up +2 peer(s) in-place (alive=16 at height=974182)
+[ibd] height=974503 blocks=9500 txs=44577675 (11 blk/s, 47547 tx/s, 87952 in/s, 19.8 MB/s, avg 61261) peers=15 hot=675236 cold_segs=5 cold_live=164010567 elapsed=727668ms
+[ibd] height=975004 blocks=10000 txs=46424013 (11 blk/s, 42334 tx/s, 89742 in/s, 19.5 MB/s, avg 60190) peers=15 hot=2505292 cold_segs=5 cold_live=164010567 elapsed=771281ms
+[ibd] height=975500 blocks=10500 txs=48454458 (11 blk/s, 47284 tx/s, 95534 in/s, 19.0 MB/s, avg 59510) peers=15 hot=3862954 cold_segs=5 cold_live=164010567 elapsed=814223ms
+[ibd] height=976002 blocks=11000 txs=50592849 (14 blk/s, 60698 tx/s, 110760 in/s, 23.6 MB/s, avg 59559) peers=15 hot=4984977 cold_segs=5 cold_live=164010567 elapsed=849453ms
+[ibd] height=976506 blocks=11500 txs=52881657 (12 blk/s, 59280 tx/s, 104162 in/s, 20.3 MB/s, avg 59547) peers=15 hot=1345631 cold_segs=6 cold_live=163249262 elapsed=888064ms
+[ibd] height=977005 blocks=12000 txs=54887943 (12 blk/s, 48523 tx/s, 92458 in/s, 19.7 MB/s, avg 59056) peers=15 hot=2675860 cold_segs=6 cold_live=163249262 elapsed=929411ms
+[ibd] height=977506 blocks=12500 txs=56734435 (12 blk/s, 44434 tx/s, 87996 in/s, 22.0 MB/s, avg 58430) peers=15 hot=3674887 cold_segs=6 cold_live=163249262 elapsed=970966ms
+[ibd] height=978007 blocks=13000 txs=58892647 (11 blk/s, 51155 tx/s, 96471 in/s, 19.4 MB/s, avg 58127) peers=15 hot=4723308 cold_segs=6 cold_live=163249262 elapsed=1013156ms
+[ibd] height=978501 blocks=13500 txs=60759821 (9 blk/s, 36451 tx/s, 79794 in/s, 16.7 MB/s, avg 57084) peers=15 hot=1322267 cold_segs=7 cold_live=162353712 elapsed=1064380ms
+[ibd] height=979000 blocks=14000 txs=62486836 (8 blk/s, 28809 tx/s, 69967 in/s, 13.9 MB/s, avg 55577) peers=15 hot=3352458 cold_segs=7 cold_live=162353712 elapsed=1124328ms
+[ibd] height=979503 blocks=14500 txs=64251444 (8 blk/s, 30913 tx/s, 69622 in/s, 15.3 MB/s, avg 54385) peers=15 hot=4833553 cold_segs=7 cold_live=162353712 elapsed=1181412ms
+[ibd] height=980006 blocks=15000 txs=66473300 (11 blk/s, 52626 tx/s, 98050 in/s, 20.2 MB/s, avg 54324) peers=15 hot=1299505 cold_segs=8 cold_live=161423048 elapsed=1223631ms
+[ibd] height=980500 blocks=15500 txs=68687283 (10 blk/s, 47621 tx/s, 88356 in/s, 18.0 MB/s, avg 54079) peers=15 hot=2581972 cold_segs=8 cold_live=161423048 elapsed=1270123ms
+[ibd] height=981004 blocks=16000 txs=70542317 (12 blk/s, 46977 tx/s, 96990 in/s, 24.1 MB/s, avg 53865) peers=15 hot=3679086 cold_segs=8 cold_live=161423048 elapsed=1309611ms
+[ibd] height=981501 blocks=16500 txs=72807173 (15 blk/s, 69948 tx/s, 128983 in/s, 25.7 MB/s, avg 54253) peers=15 hot=4535463 cold_segs=8 cold_live=161423048 elapsed=1341991ms
+[ibd] height=982004 blocks=17000 txs=75654943 (5 blk/s, 28764 tx/s, 43055 in/s, 7.9 MB/s, avg 52501) peers=15 hot=0 cold_segs=9 cold_live=160890219 elapsed=1440994ms
+IBD catch-up pass #1: checking peers for new blocks mined during IBD...
+[headers] syncing from height=982379 (peer_height=982382, peers=8)
+[headers] synced to height=982382 (total=3 headers, avg 6 hdr/s, elapsed=447ms)
+[ibd] connected 8 peers (8 full, hdr_tip=982382); syncing from height=982380...
+[ibd] assumevalid active up to height=981752 (full script verification resumes at height=981753)
+IBD catch-up pass #2: checking peers for new blocks mined during IBD...
+IBD complete: headers=3 blocks=17382 txs=77521511 tip=982382 (000000000000000000008efd94699ab565bc2ae2aaad8e44d00a1e90df92443d)
+Reached chain tip: compacting 4 cold seg(s) into a single WSEG0004 segment...
+Tip compaction complete: 1 cold seg, 160841035 live UTXOs in 73671ms.
+>>> Total elapsed: 1841s (rc=0)
+11G	/home/mutatrum/bm-au-965k-test
