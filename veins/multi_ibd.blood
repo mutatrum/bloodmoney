@@ -2046,41 +2046,6 @@ priv fn pop_decode_batch(
     raw_batch
 }
 
-priv fn run_sh_index_batch_job(move job: ShIndexBatchJob) -> ShIndexBatchResult needs { std.sys.Fs } {
-    let si = move job.si
-    let err_opt: Option<std.sys.IoError> = .None
-    let compact_job: Option<btc.bloodbank.ShCompactionJob> = .None
-    for bi in 0u64..job.blocks.len() {
-        let txids = Vec.with_capacity<[u8; 32]>(job.blocks[bi].prechecks.len())
-        for p in job.blocks[bi].prechecks {
-            txids.push(p.txid)
-        }
-        match try si.index_block_ibd(
-            job.blocks[bi].block,
-            txids.view_of(),
-            job.heights[bi],
-            job.spent[bi].view_of(),
-        ) {
-            .Ok(_) => {},
-            .Err(e) => {
-                err_opt = .Some(e)
-                break
-            },
-        }
-    }
-    if err_opt is .None && job.can_prepare_compact {
-        compact_job = match try si.prepare_compaction_job() {
-            .Ok(j) => j,
-            .Err(_) => .None,
-        }
-    }
-    ShIndexBatchResult {
-        si: move si,
-        err: err_opt,
-        compact_job: move compact_job,
-    }
-}
-
 priv fn drain_unit_tasks(
     move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
 ) needs { std.tasks.Tasks } {
@@ -2365,7 +2330,6 @@ pub fn sync_headers_multi_addrs(
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails {
     std.sys.IoError,
     P2pError,
-    btc.bloodline.HeaderError,
 } {
     let magic = header_chain.params.magic
     let dial_timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }

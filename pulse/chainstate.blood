@@ -398,7 +398,7 @@ priv enum BatchOverlayDelta {
 priv fn prefetch_one_block_all(
     utxo: btc.bloodbank.GenUtxoStore,
     pb: PrecheckedBlock,
-) -> Vec<PrefetchedInput> needs { std.sys.Fs } fails { btc.bloodbank.StoreError } {
+) -> Vec<PrefetchedInput> fails { btc.bloodbank.StoreError } {
     let n_ins = 0u64
     for ti in 1u64..pb.block.txs.len() {
         n_ins = n_ins + pb.block.txs[ti].inputs.len()
@@ -761,7 +761,7 @@ pub fn ChainState.connect_block_batch_parallel(
 priv fn prefetch_one_block_cold(
     utxo: btc.bloodbank.GenUtxoStore,
     pb: PrecheckedBlock,
-) -> Vec<Option<btc.bloodbank.ColdHit>> needs { std.sys.Fs } fails { btc.bloodbank.StoreError } {
+) -> Vec<Option<btc.bloodbank.ColdHit>> fails { btc.bloodbank.StoreError } {
     let n_ins = 0u64
     for ti in 1u64..pb.block.txs.len() {
         n_ins = n_ins + pb.block.txs[ti].inputs.len()
@@ -816,31 +816,6 @@ pub fn ChainState.prefetch_cold_batch(
         }
     }
     out
-}
-
-pub fn ChainState.connect_block_prechecked_deferred(
-    mut cs: ChainState,
-    pb: PrecheckedBlock,
-    blk_idx: u64,
-    height: u32,
-    halving_interval: u32,
-    block_flags: btc.bloodtest.BlockFlags,
-    verify_scripts: bool,
-    mut out_jobs: Vec<BatchScriptJob>,
-) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ConnectError } {
-    let one = Vec.with_capacity<PrecheckedBlock>(1u64)
-    one.push(pb.clone())
-    let prefetched = cs.prefetch_cold_batch(one.view_of())?
-    cs.connect_block_prechecked_with_prefetch(
-        pb,
-        blk_idx,
-        height,
-        halving_interval,
-        block_flags,
-        verify_scripts,
-        mut prefetched[0u64],
-        mut out_jobs,
-    )?
 }
 
 pub fn ChainState.connect_block_prechecked_with_prefetch(

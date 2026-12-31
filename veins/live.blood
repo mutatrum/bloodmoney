@@ -129,16 +129,6 @@ priv struct PendingBlockEntry {
     raw: Vec<u8>,
 }
 
-priv fn send_raw_frame(
-    fd: std.os.Fd,
-    magic: [u8; 4],
-    command: str,
-    payload: [u8],
-) needs { std.sys.Net } fails { std.sys.IoError } {
-    let frame = encode_raw_frame(magic, command, payload)
-    std.sys.Net.send(fd, frame.view_of())?
-}
-
 priv fn archive_put_if_some(
     mut archive_opt: Option<btc.bloodbank.BlockArchive>,
     bh: [u8; 32],
@@ -1869,43 +1859,6 @@ pub fn follow_tip_on_fds_full(
         compact_blocks_reconstructed,
         tip_height: chainstate.tip_height,
     }
-}
-
-/// Dials up to `max_peers` peers from `addrs` and follows the live chain tip continuously,
-/// reconnecting automatically if all peers disconnect.
-pub fn follow_tip_multi_addrs(
-    addrs: [std.sys.SocketAddr],
-    max_peers: u64,
-    mut header_chain: btc.bloodline.HeaderChain,
-    mut chainstate: btc.pulse.ChainState,
-    mut mempool: btc.newblood.Mempool,
-    mut archive_opt: Option<btc.bloodbank.BlockArchive>,
-    mut stratum_opt: Option<btc.stone.StratumServer>,
-    cfg: LiveConfig,
-) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
-    std.sys.IoError,
-    P2pError,
-    btc.bloodline.HeaderError,
-    btc.pulse.ConnectError,
-    btc.bloodbank.StoreError,
-} {
-    let no_shindex: Option<btc.bloodbank.ShIndex> = .None
-    let no_electrum: Option<ElectrumServer> = .None
-    defer {
-        if move no_electrum is .Some(e) { e.close() }
-    }
-    follow_tip_multi_addrs_full(
-        addrs,
-        max_peers,
-        mut header_chain,
-        mut chainstate,
-        mut mempool,
-        mut archive_opt,
-        mut stratum_opt,
-        mut no_shindex,
-        mut no_electrum,
-        cfg,
-    )?
 }
 
 /// Dials up to `max_peers` peers from `addrs` and follows the live chain tip continuously

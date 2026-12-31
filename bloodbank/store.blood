@@ -720,84 +720,12 @@ struct KeyedEntry {
     entry: UtxoEntry,
 }
 
-priv fn sort_keyed_entries(mut items: Vec<KeyedEntry>) {
-    // Simple bottom-up merge / quicksort-free in-place heapsort (O(N log N), zero recursion, zero extra alloc).
-    let n = items.len()
-    if n <= 1u64 { return }
-
-    // Build max-heap
-    let start = n / 2u64
-    while start > 0u64 {
-        start = start - 1u64
-        let root = start
-        loop {
-            let child = root * 2u64 + 1u64
-            if child >= n { break }
-            let swap_i = root
-            if std.Ord.cmp(items[swap_i].key, items[child].key) is .Less {
-                swap_i = child
-            }
-            if child + 1u64 < n && (std.Ord.cmp(items[swap_i].key, items[child + 1u64].key) is .Less) {
-                swap_i = child + 1u64
-            }
-            if swap_i == root { break }
-            let a = items[root].clone()
-            let b = items[swap_i].clone()
-            items[root] = move b
-            items[swap_i] = move a
-            root = swap_i
-        }
-    }
-
-    // Drain max-heap
-    let end = n - 1u64
-    while end > 0u64 {
-        let top = items[0u64].clone()
-        let last = items[end].clone()
-        items[0u64] = move last
-        items[end] = move top
-        let root = 0u64
-        loop {
-            let child = root * 2u64 + 1u64
-            if child >= end { break }
-            let swap_i = root
-            if std.Ord.cmp(items[swap_i].key, items[child].key) is .Less {
-                swap_i = child
-            }
-            if child + 1u64 < end && (std.Ord.cmp(items[swap_i].key, items[child + 1u64].key) is .Less) {
-                swap_i = child + 1u64
-            }
-            if swap_i == root { break }
-            let a = items[root].clone()
-            let b = items[swap_i].clone()
-            items[root] = move b
-            items[swap_i] = move a
-            root = swap_i
-        }
-        end = end - 1u64
-    }
-}
-
 priv const STREAM_BUF_BYTES: u64 = 1_048_576u64 // 1 MiB streaming write buffer
 
 priv fn flush_stream_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !buf.is_empty() {
         std.sys.Fs.write_all(fd, buf.view_of())?
         buf.clear()
-    }
-}
-
-priv fn stream_copy_file(src_path: str, dst_fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let src_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move src_fd)
-    let chunk = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
-    let pos = 0u64
-    loop {
-        chunk.clear()
-        let n = std.sys.Fs.read_at(src_fd, pos, STREAM_BUF_BYTES, mut chunk)?
-        if n == 0u64 { break }
-        std.sys.Fs.write_all(dst_fd, chunk.view_of())?
-        pos = pos + n
     }
 }
 
@@ -1176,7 +1104,7 @@ priv fn apply_shard_chunk(move work: ShardChunkWork) -> ShardChunkResult {
 pub fn GenUtxoStore.apply_shard_ops_parallel(
     mut store: GenUtxoStore,
     move ops_by_shard: Vec<Vec<ShardOp>>,
-) needs { std.tasks.Tasks } {
+) {
     if ops_by_shard.len() != HOT_SHARDS { return }
     let all_shards = std.mem.replace(mut store.hot.shards, Vec.new<Map<OutPointKey, HotDelta>>())
     let res = apply_shard_chunk(ShardChunkWork {
