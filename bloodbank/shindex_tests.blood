@@ -1,0 +1,120 @@
+namespace btc.bloodbank;
+
+priv fn make_sh_test_block(height: u32, spks: [btc.wire.ScriptBuf]) -> (btc.wire.Block, Vec<[u8; 32]>) {
+    let txs = Vec.with_capacity<btc.wire.Tx>(spks.len)
+    let txids = Vec.with_capacity<[u8; 32]>(spks.len)
+    for i in 0u64..spks.len {
+        let ss = [height.to_u8(), (height >> 8u32).to_u8(), i.to_u8(), (i >> 8u64).to_u8()].to_vec()
+        let prev_txid = [0u8; 32]
+        if i > 0u64 {
+            prev_txid[0u64] = (i & 0xffu64).to_u8()
+            prev_txid[1u64] = (height & 0xffu32).to_u8()
+        }
+        let inp = btc.wire.TxIn {
+            prevout: btc.wire.OutPoint {
+                txid: prev_txid,
+                vout: if i == 0u64 { btc.wire.NULL_OUTPOINT_VOUT } else { 0u32 },
+            },
+            script_sig: move ss,
+            sequence: 0xffff_ffffu32,
+            witness: btc.wire.WitnessStack.new(),
+        }
+        let tx = btc.wire.Tx {
+            version: 2i32,
+            inputs: [move inp].to_vec(),
+            outputs: [btc.wire.TxOut { value: 50_000i64, script_pubkey: spks[i].clone() }].to_vec(),
+            lock_time: 0u32,
+        }
+        txids.push(tx.txid())
+        txs.push(move tx)
+    }
+    let blk = btc.wire.Block {
+        header: btc.wire.Header {
+            version: 1i32,
+            prev_block: [0u8; 32],
+            merkle_root: [0u8; 32],
+            time: 1_700_000_000u32 + height,
+            bits: 0x1d00_ffffu32,
+            nonce: height,
+        },
+        txs: move txs,
+    }
+    (move blk, move txids)
+}
+
+test "SHSEG004 dense sorted inline 1-2 tx and external 3+ tx postings round-trip across flush, compaction, and reorg" {
+    provide { std.sys.MemFs } {
+        let idx = ShIndex.open_with_hot_limit("sh_v4_test", 10u64)?
+        let spk_1 = make_p2wpkh(0x11u8) // appears in 1 tx (tx_num == 0!)
+        let spk_2 = make_p2wpkh(0x22u8) // appears in 2 txs (inline2!)
+        let spk_5 = make_p2wpkh(0x55u8) // appears in 5 txs (external postings!)
+        let sh_1 = electrum_scripthash(spk_1.view_of())
+        let sh_2 = electrum_scripthash(spk_2.view_of())
+        let sh_5 = electrum_scripthash(spk_5.view_of())
+
+        let all_txids = Vec.new<[u8; 32]>()
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+
+        // Block 0: spk_1 (tx 0), spk_2 (tx 1), spk_5 (tx 2)
+        let (b0, t0) = make_sh_test_block(0u32, [spk_1.clone(), spk_2.clone(), spk_5.clone()])
+        idx.index_block_ibd(b0, t0.view_of(), 0u32, empty_spent.view_of())?
+        for tid in t0 { all_txids.push(tid) }
+        idx.flush_hot_only()?
+
+        // Block 1..4: spk_2 once more (total 2), spk_5 four more times (total 5), plus unique addresses
+        for h in 1u32..5u32 {
+            let spks = Vec.new<btc.wire.ScriptBuf>()
+            spks.push(spk_5.clone())
+            if h == 1u32 {
+                spks.push(spk_2.clone())
+            }
+            for k in 0u8..12u8 {
+                spks.push(make_p2tr(h.to_u8() * 16u8 + k))
+            }
+            let (bh, th) = make_sh_test_block(h, spks.view_of())
+            idx.index_block_ibd(bh, th.view_of(), h, empty_spent.view_of())?
+            for tid in th { all_txids.push(tid) }
+            idx.flush_hot_only()?
+        }
+
+        // Verify across multiple SHSEG004 cold segments before compaction
+        assert idx.cold_segs.len() == 5u64
+        assert idx.get_scripthash_tx_count(sh_1) == 1u64
+        assert idx.get_scripthash_tx_count(sh_2) == 2u64
+        assert idx.get_scripthash_tx_count(sh_5) == 5u64
+        let c0 = idx.find_tx_candidates(all_txids[0u64])
+        assert c0.len() == 1u64
+        assert c0[0u64].height == 0u32 && c0[0u64].tx_pos == 0u16
+
+        // Compact all 5 SHSEG004 segments into 1 SHSEG004 segment!
+        let job = ShCompactionJob {
+            dir: idx.dir.clone(),
+            merge_segs: idx.cold_segs.clone(),
+            orphaned_ranges: idx.orphaned_ranges.clone(),
+            new_id: idx.next_seg_id,
+        }
+        idx.next_seg_id = idx.next_seg_id + 1u32
+        let res = run_sh_compaction_job(job)?
+        idx.apply_compaction_result(res)?
+        assert idx.cold_segs.len() == 1u64
+
+        // Verify inline1 (tx 0!), inline2, external 5-tx, and tx_by_id after compaction
+        assert idx.get_scripthash_tx_count(sh_1) == 1u64
+        assert idx.get_scripthash_tx_count(sh_2) == 2u64
+        assert idx.get_scripthash_tx_count(sh_5) == 5u64
+        let pos_1 = idx.get_scripthash_tx_positions(sh_1)
+        assert pos_1.len() == 1u64 && pos_1[0u64].height == 0u32 && pos_1[0u64].tx_pos == 0u16
+        let pos_2 = idx.get_scripthash_tx_positions(sh_2)
+        assert pos_2.len() == 2u64 && pos_2[0u64].height == 0u32 && pos_2[1u64].height == 1u32
+        let pos_5 = idx.get_scripthash_tx_positions(sh_5)
+        assert pos_5.len() == 5u64
+        assert idx.find_tx_candidates(all_txids[0u64]).len() == 1u64
+        assert idx.find_tx_candidates(all_txids[all_txids.len() - 1u64]).len() == 1u64
+
+        // Verify reorg rollback filters inline2 and external postings cleanly
+        idx.disconnect_from_height(1u32)?
+        assert idx.get_scripthash_tx_count(sh_1) == 1u64
+        assert idx.get_scripthash_tx_count(sh_2) == 1u64
+        assert idx.get_scripthash_tx_count(sh_5) == 1u64
+    }
+}
