@@ -65,6 +65,7 @@ pub struct Mempool {
     pub max_bytes: u64,
     pub min_relay_feerate: u64,
     pub mempool_min_feerate: u64,
+    pub full_rbf: bool,
     pub fee_estimator: FeeEstimator,
 }
 
@@ -80,6 +81,7 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         max_bytes: cap,
         min_relay_feerate: min_r,
         mempool_min_feerate: min_r,
+        full_rbf: true, // matches Bitcoin Core v28+ default (mempoolfullrbf=1)
         fee_estimator: FeeEstimator.new(),
     }
 }
@@ -495,7 +497,7 @@ pub fn Mempool.accept_tx(
                     let _ = replaced_set.insert(dk, true)
                     replaced_keys.push(dk)
                     if mp.entries.get_view(dk) is .Some(de) {
-                        if !de.bip125_replaceable {
+                        if !mp.full_rbf && !de.bip125_replaceable {
                             fail MempoolError.RbfNotSignaled
                         }
                         replaced_fee = replaced_fee + de.fee

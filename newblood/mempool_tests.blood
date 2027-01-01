@@ -84,16 +84,23 @@ test "Mempool CPFP ancestor/descendant fees, BIP125 RBF, eviction, block confirm
         assert mp.contains(id_b1_rbf)
         assert mp.len() == 3u64
 
-        // Non-RBF-signaling B1_rbf cannot be replaced!
+        // Opt-in RBF mode: non-RBF-signaling B1_rbf cannot be replaced when full_rbf=false.
+        mp.full_rbf = false
         let tx_b1_bad = make_test_tx(op_b.txid, 0u32, 80_000i64, 0xffff_ffffu32)
         let bad_rbf = try {
-            let _ = mp.accept_tx(tx_b1_bad, cs, flags, 1_700_000_040u64)?
+            let _ = mp.accept_tx(tx_b1_bad.clone(), cs, flags, 1_700_000_040u64)?
             false
         } catch {
             MempoolError.RbfNotSignaled => true,
             _ => false,
         }
         assert bad_rbf
+        // Full-RBF (default, Core v28+): non-signaling B1_rbf CAN be replaced with higher fee.
+        mp.full_rbf = true
+        let id_b1_full = mp.accept_tx(tx_b1_bad, cs, flags, 1_700_000_045u64)?
+        assert !mp.contains(id_b1_rbf)
+        assert mp.contains(id_b1_full)
+        id_b1_rbf = id_b1_full
 
         // 4. Persist mempool.dat and reload into a fresh Mempool (topological CPFP order preserved!).
         mp.save_to_file("mempool.dat")?

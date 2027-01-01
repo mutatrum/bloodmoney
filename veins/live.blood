@@ -660,6 +660,8 @@ pub fn follow_tip_on_fds_full(
 
     let pending_blocks = Map.new<uint.U256, PendingBlockEntry>()
     let partial_compact = Map.new<uint.U256, PartiallyDownloadedBlock>()
+    // Bounded 128-tx orphan pool for out-of-order child transactions whose parent arrives shortly after.
+    let orphan_txs = Vec.with_capacity<(btc.wire.Tx, [u8; 32])>(128u64)
     let requested = Map.new<uint.U256, (u64, u64)>() // hash -> (sent_at_ns, peer_idx)
     let live_req_rr = 0u64
     let cached_active_tip: [u8; 32] = [0u8; 32]
@@ -1723,33 +1725,120 @@ pub fn follow_tip_on_fds_full(
                         } else {
                             (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
                         }
+                        let is_missing_inp = false
                         let accepted_opt: Option<[u8; 32]> = try {
-                            .Some(mempool.accept_tx(tx, chainstate, sflags, tx_now_u64)?)
+                            .Some(mempool.accept_tx(tx.clone(), chainstate, sflags, tx_now_u64)?)
                         } catch {
+                            btc.newblood.MempoolError.MissingInputs => {
+                                is_missing_inp = true
+                                .None
+                            },
                             _ => .None,
                         }
-                        if accepted_opt is .Some(txid) {
-                            txs_accepted = txs_accepted + 1u64
-                            let (twtxid, trate) = match mempool.relay_info(txid) {
-                                .Some(ri) => ri,
-                                .None => (txid, 0u64),
-                            }
-                            // Relay newly admitted tx to other alive peers respecting BIP133 feefilter
-                            // and BIP339 wtxidrelay negotiation.
-                            for oi in 0u64..peers.len() {
-                                if oi == pi || !peers[oi].alive { continue }
-                                if peer_feefilter[oi] > 0u64 && trate < peer_feefilter[oi] { continue }
-                                let ann = Vec.with_capacity<InvVector>(1u64)
-                                if peer_wtxid_relay[oi] {
-                                    ann.push(InvVector { kind: MSG_WTX, hash: twtxid })
-                                } else {
-                                    ann.push(InvVector { kind: MSG_TX, hash: txid })
+                        if is_missing_inp && !tx.is_coinbase() {
+                            let otid = tx.txid()
+                            let dup_o = false
+                            for (_, existing_tid) in orphan_txs {
+                                if existing_tid == otid {
+                                    dup_o = true
+                                    break
                                 }
-                                if !queue_peer_msg(mut peer_tx_bufs[oi], peer_tx_offs[oi], magic, P2pMessage.Inv(move ann))
-                                    || !flush_peer_tx(peers[oi].fd, mut peer_tx_bufs[oi], mut peer_tx_offs[oi])
-                                {
-                                    peers[oi].alive = false
-                                    if use_poller { deregister_quiet(mut poller, peers[oi].fd) }
+                            }
+                            if !dup_o {
+                                if orphan_txs.len() >= 128u64 {
+                                    let _ = try orphan_txs.remove(0u64)
+                                }
+                                // Request missing parent tx(s) from the announcing peer.
+                                let req_parents = Vec.new<InvVector>()
+                                for inp in tx.inputs {
+                                    let pid = inp.prevout.txid
+                                    if !mempool.contains(pid) {
+                                        let in_orph = false
+                                        for (_, existing_tid) in orphan_txs {
+                                            if existing_tid == pid {
+                                                in_orph = true
+                                                break
+                                            }
+                                        }
+                                        if !in_orph {
+                                            req_parents.push(InvVector { kind: MSG_WITNESS_TX, hash: pid })
+                                        }
+                                    }
+                                }
+                                orphan_txs.push((move tx, otid))
+                                if !req_parents.is_empty() && still_open {
+                                    if !queue_peer_msg(mut peer_tx_bufs[pi], peer_tx_offs[pi], magic, P2pMessage.GetData(move req_parents))
+                                        || !flush_peer_tx(peers[pi].fd, mut peer_tx_bufs[pi], mut peer_tx_offs[pi])
+                                    {
+                                        still_open = false
+                                    }
+                                }
+                            }
+                        }
+                        if accepted_opt is .Some(first_txid) {
+                            let newly_admitted = Vec.new<[u8; 32]>()
+                            newly_admitted.push(first_txid)
+                            let q_idx = 0u64
+                            while q_idx < newly_admitted.len() {
+                                let txid = newly_admitted[q_idx]
+                                q_idx = q_idx + 1u64
+                                txs_accepted = txs_accepted + 1u64
+                                let (twtxid, trate) = match mempool.relay_info(txid) {
+                                    .Some(ri) => ri,
+                                    .None => (txid, 0u64),
+                                }
+                                // Relay newly admitted tx to other alive peers respecting BIP133 feefilter
+                                // and BIP339 wtxidrelay negotiation.
+                                for oi in 0u64..peers.len() {
+                                    if oi == pi || !peers[oi].alive { continue }
+                                    if peer_feefilter[oi] > 0u64 && trate < peer_feefilter[oi] { continue }
+                                    let ann = Vec.with_capacity<InvVector>(1u64)
+                                    if peer_wtxid_relay[oi] {
+                                        ann.push(InvVector { kind: MSG_WTX, hash: twtxid })
+                                    } else {
+                                        ann.push(InvVector { kind: MSG_TX, hash: txid })
+                                    }
+                                    if !queue_peer_msg(mut peer_tx_bufs[oi], peer_tx_offs[oi], magic, P2pMessage.Inv(move ann))
+                                        || !flush_peer_tx(peers[oi].fd, mut peer_tx_bufs[oi], mut peer_tx_offs[oi])
+                                    {
+                                        peers[oi].alive = false
+                                        if use_poller { deregister_quiet(mut poller, peers[oi].fd) }
+                                    }
+                                }
+                                // Re-evaluate any buffered orphans waiting on `txid` as a parent.
+                                let oi_idx = 0u64
+                                while oi_idx < orphan_txs.len() {
+                                    let spends_parent = false
+                                    let (cand_tx, _) = orphan_txs[oi_idx]
+                                    for cinp in cand_tx.inputs {
+                                        if cinp.prevout.txid == txid {
+                                            spends_parent = true
+                                            break
+                                        }
+                                    }
+                                    if !spends_parent {
+                                        oi_idx = oi_idx + 1u64
+                                        continue
+                                    }
+                                    let still_missing = false
+                                    let child_ok: Option<[u8; 32]> = try {
+                                        .Some(mempool.accept_tx(cand_tx.clone(), chainstate, sflags, tx_now_u64)?)
+                                    } catch {
+                                        btc.newblood.MempoolError.MissingInputs => {
+                                            still_missing = true
+                                            .None
+                                        },
+                                        _ => .None,
+                                    }
+                                    if child_ok is .Some(ctid) {
+                                        let _ = try orphan_txs.remove(oi_idx)
+                                        newly_admitted.push(ctid)
+                                    } else if still_missing {
+                                        oi_idx = oi_idx + 1u64
+                                    } else {
+                                        // Permanently invalid orphan; drop it.
+                                        let _ = try orphan_txs.remove(oi_idx)
+                                    }
                                 }
                             }
                         }
