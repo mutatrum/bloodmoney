@@ -682,5 +682,5 @@ pub fn esplora_init_data_json(
         vs = vs + e.vsize
         tf = tf + e.fee
     }
-    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"transactions\":$txs_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j,\"conversions\":{\"time\":$now_unix,\"USD\":0},\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
+    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"transactions\":$txs_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j,\"backend\":\"esplora\",\"conversions\":{\"time\":$now_unix,\"USD\":0},\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
 }

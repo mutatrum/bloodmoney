@@ -1543,7 +1543,7 @@ priv fn handle_ws_client_message(
             }
         }
     }
-    if root.get_view("refreshBlocks") is .Some(_) {
+    if root.get_view("refreshBlocks") is .Some(_) || root.get_view("refresh-blocks") is .Some(_) {
         s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
         let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
         queue_client_ws_text(mut s, cid, snap)
