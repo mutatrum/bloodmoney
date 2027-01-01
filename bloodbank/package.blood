@@ -8,4 +8,10 @@ Package {
         Dep { name: "bloodtest", allow_ffi: true }
         Dep { name: "uint", source: .Blood }
     ]
+    ffi: Ffi {
+        symbols: [
+            "madvise",
+            "getpagesize",
+        ]
+    }
 }

@@ -104,6 +104,13 @@ priv fn close_map_quiet(move m: std.ReadMap) {
     let _ = ok
 }
 
+pub shareable extern service LibcMadvise {
+    priv fn madvise(@ptr addr: [u8], len: u64, advice: i32) -> i32 = "madvise";
+    priv fn getpagesize() -> i32 = "getpagesize";
+}
+
+priv const LINUX_MADV_WILLNEED: i32 = 3i32
+
 priv fn advise_map_quiet(m: std.ReadMap, advice: std.sys.AccessAdvice) {
     let ok = try {
         m.advise(advice)?
@@ -1452,6 +1459,78 @@ pub fn GenUtxoStore.get_cold_only(
     match store.get_cold_only_loc(key)? {
         .Some(hit) => .Some(move hit.entry),
         .None => .None,
+    }
+}
+
+/// Pass-1 RAM-only hash-bucket probe that issues async `madvise(MADV_WILLNEED)` for all
+/// cold UTXO records needed by `keys`, pushing NVMe random-read queue depth from ~4 to 32+
+/// before Pass-2 `par_map` decodes the records.
+priv fn ColdSegment.prefetch_willneed_batch(
+    seg: ColdSegment,
+    keys: [OutPointKey],
+) needs { LibcMadvise } {
+    if seg.count == 0u64 || seg.num_buckets == 0u64 || seg.map.len() < 16u64 * 1_048_576u64 {
+        return
+    }
+    let buf = seg.map.view_of()
+    let part_size = seg.num_buckets / seg.num_parts
+    let mask = part_size - 1u64
+    let ps_raw = LibcMadvise.getpagesize()
+    let page_sz = if ps_raw >= 4096i32 && (ps_raw & (ps_raw - 1i32)) == 0i32 {
+        ps_raw.to_u64()
+    } else {
+        16_384u64
+    }
+    let page_mask = 0xffff_ffff_ffff_ffffu64 - (page_sz - 1u64)
+    let last_page = 0xffff_ffff_ffff_ffffu64
+    for key in keys {
+        let h = hash_txid_v3(key.txid)
+        if !bloom_may_contain(seg.bloom.view_of(), seg.bloom_mask, h) {
+            continue
+        }
+        let part = if seg.num_parts == 1u64 { 0u64 } else { (h >> 60u64) & (seg.num_parts - 1u64) }
+        let part_base = part * part_size
+        let tag24 = (h >> 36u64) & 0x00ff_ffffu64
+        let local = h & mask
+        let step = 0u64
+        while step < part_size {
+            let bidx = part_base + ((local + step) & mask)
+            let bucket = read_u64_at(buf, seg.buckets_offset + bidx * 8u64)
+            if bucket == 0u64 { break }
+            if (bucket >> 40u64) == tag24 {
+                let rec_off = (bucket & 0x0000_00ff_ffff_ffffu64) - 1u64
+                if rec_off < seg.buckets_offset {
+                    let page_off = rec_off & page_mask
+                    if page_off != last_page {
+                        last_page = page_off
+                        let end_off = if page_off + page_sz <= seg.buckets_offset {
+                            page_off + page_sz
+                        } else {
+                            seg.buckets_offset
+                        }
+                        if end_off > page_off {
+                            let _ = LibcMadvise.madvise(buf[page_off..end_off], end_off - page_off, LINUX_MADV_WILLNEED)
+                        }
+                    }
+                }
+                break
+            }
+            step = step + 1u64
+        }
+    }
+}
+
+/// Issues async `madvise(MADV_WILLNEED)` across all large (`>= 16 MiB`) cold segments for
+/// `keys` using only their RAM-primed hash-bucket indexes (Pass 1 of 2-pass NVMe prefetching).
+pub fn GenUtxoStore.prefetch_cold_willneed(
+    store: GenUtxoStore,
+    keys: [OutPointKey],
+) needs { LibcMadvise } {
+    if keys.len < 32u64 || store.segments.is_empty() {
+        return
+    }
+    for si in 0u64..store.segments.len() {
+        store.segments[si].prefetch_willneed_batch(keys)
     }
 }
 

@@ -78,6 +78,7 @@ test "deterministic end-to-end IBD with out-of-order blocks over SimNet.pair and
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
         ShutdownSignal.None,
     } {
         let (client_fd, server_fd) = std.sim.SimNet.pair()?
@@ -167,6 +168,7 @@ test "Resumable IBD checkpoints headers.bin, reloads ChainState, and seeds block
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
         ShutdownSignal.None,
     } {
         // Session 1: sync headers + blocks 1..=3, checkpoint headers.bin, flush UTXO.
@@ -282,6 +284,7 @@ test "Multi-peer IBD downloads disjoint blocks across 2 SimNet peers and reorder
         std.sys.SystemStdio,
         std.tasks.Tasks.Deterministic,
         btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
         ShutdownSignal.None,
     } {
         let hc = btc.bloodline.HeaderChain.new(params)
@@ -477,6 +480,7 @@ test "Multi-peer pipelined IBD overlaps script batches and rejects invalid scrip
         std.sys.SystemStdio,
         std.tasks.PoolTasks,
         btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
         ShutdownSignal.None,
     } {
         // Case 1: 10 valid blocks across 2 pipelined batches (8 + 2) under PoolTasks.
@@ -674,6 +678,7 @@ test "Multi-peer IBD with rolling disk stage and direct Core archive staging" {
         std.sys.SystemStdio,
         std.tasks.PoolTasks,
         btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
         ShutdownSignal.None,
     } {
         // Case 1: Rolling disk stage with tiny RAM reorder budget (forces disk staging) + reverse delivery.

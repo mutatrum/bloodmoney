@@ -851,7 +851,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                     }
                 }
                 provide { std.tasks.PoolTasks } {
-                provide { CappedPoolTasks(worker_threads), btc.bloodtest.Sigs.Secp(ctx.handle()), btc.veins.ShutdownSignal.FromAtomic(shutdown_flag) } {
+                provide { CappedPoolTasks(worker_threads), btc.bloodtest.Sigs.Secp(ctx.handle()), btc.bloodbank.LibcMadvise, btc.veins.ShutdownSignal.FromAtomic(shutdown_flag) } {
                 scope {
                     let sig_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
                     defer {

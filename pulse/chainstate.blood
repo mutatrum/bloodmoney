@@ -398,10 +398,24 @@ priv enum BatchOverlayDelta {
 priv fn prefetch_one_block_all(
     utxo: btc.bloodbank.GenUtxoStore,
     pb: PrecheckedBlock,
-) -> Vec<PrefetchedInput> fails { btc.bloodbank.StoreError } {
+) -> Vec<PrefetchedInput> needs { btc.bloodbank.LibcMadvise } fails { btc.bloodbank.StoreError } {
     let n_ins = 0u64
     for ti in 1u64..pb.block.txs.len() {
         n_ins = n_ins + pb.block.txs[ti].inputs.len()
+    }
+    if !utxo.segments.is_empty() && n_ins >= 32u64 {
+        let cold_keys = Vec.with_capacity<btc.bloodbank.OutPointKey>(n_ins)
+        let ti0 = 1u64
+        while ti0 < pb.block.txs.len() {
+            for inp in pb.block.txs[ti0].inputs {
+                let key = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+                if utxo.hot.get_view(key) is .None {
+                    cold_keys.push(key)
+                }
+            }
+            ti0 = ti0 + 1u64
+        }
+        utxo.prefetch_cold_willneed(cold_keys.view_of())
     }
     let out = Vec.with_capacity<PrefetchedInput>(n_ins)
     let ti = 1u64
@@ -442,7 +456,7 @@ pub fn ChainState.connect_block_batch_parallel(
     verify_scripts_list: [bool],
     max_undo_list: [u64],
     mut out_jobs: Vec<BatchScriptJob>,
-) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ConnectError } {
+) needs { std.sys.Fs, std.tasks.Tasks, btc.bloodbank.LibcMadvise } fails { std.sys.IoError, ConnectError } {
     let any_bip30 = false
     for bf in block_flags_list {
         if bf.bip30 {

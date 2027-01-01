@@ -1552,7 +1552,7 @@ pub fn ibd_sync_multi_fds(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, btc.bloodbank.LibcMadvise, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -1572,7 +1572,7 @@ priv fn ibd_sync_multi_core(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, btc.bloodbank.LibcMadvise, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -2667,7 +2667,7 @@ pub fn ibd_sync_multi_addrs(
     mut header_chain: btc.bloodline.HeaderChain,
     mut chainstate: btc.pulse.ChainState,
     cfg: IbdConfig,
-) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+) -> IbdStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, btc.bloodbank.LibcMadvise, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
