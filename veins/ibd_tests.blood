@@ -604,3 +604,186 @@ test "Cached good peers round-trip and deduplicate via save_cached_peers / load_
         assert load_cached_peers("missing_peers.txt").is_empty()
     }
 }
+
+test "RollingBlockStage stores out-of-order payloads across rollovers and unlinks consumed files" {
+    provide { std.sys.MemFs } {
+        let .Some(st) = RollingBlockStage.open("stage_unit", 1024u64) else {
+            assert false
+            return
+        }
+        st.max_file_size = 16u64 // force frequent file rollovers
+
+        let k1 = uint.U256.from_u64(1u64)
+        let k2 = uint.U256.from_u64(2u64)
+        let k3 = uint.U256.from_u64(3u64)
+        let k4 = uint.U256.from_u64(4u64)
+        let p1 = std.bytes.of_str("block_0001_aaaaaaaaaa")
+        let p2 = std.bytes.of_str("block_0002_bbbbbbbbbb")
+        let p3 = std.bytes.of_str("block_0003_cccccccccc")
+        let p4 = std.bytes.of_str("block_0004_dddddddddd")
+
+        // Insert out of order (3, 1, 4, 2).
+        assert st.put(k3, p3.view_of())
+        assert st.put(k1, p1.view_of())
+        assert st.put(k4, p4.view_of())
+        assert st.put(k2, p2.view_of())
+        assert st.len() == 4u64
+        assert st.contains(k1) && st.contains(k4)
+        assert st.cur_file_num >= 3u32
+
+        // Pop in order (1, 2, 3, 4) and verify exact bytes + file reclamation.
+        assert st.take(k1) == .Some(p1.clone())
+        assert st.take(k2) == .Some(p2.clone())
+        assert st.take(k3) == .Some(p3.clone())
+        assert st.take(k4) == .Some(p4.clone())
+        assert st.len() == 0u64
+        assert st.stored_bytes == 0u64
+
+        // Earlier consumed files (stage_00000..stage_00002) should already be unlinked.
+        let rem = std.sys.Fs.list("stage_unit")?
+        assert rem.len() <= 1u64
+
+        st.cleanup()
+        let after_clean = std.sys.Fs.list("stage_unit")?
+        assert after_clean.is_empty()
+    }
+}
+
+test "Multi-peer IBD with rolling disk stage and direct Core archive staging" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let prev = params.genesis.block_hash()
+    let prev_time = params.genesis.time
+    let blocks = Vec.new<btc.wire.Block>()
+    let hdrs = Vec.new<btc.wire.Header>()
+    for h in 1u32..11u32 {
+        let b = mine_ibd_block(prev, h, prev_time + 1u32)
+        prev = b.header.block_hash()
+        prev_time = b.header.time
+        hdrs.push(b.header.clone())
+        blocks.push(move b)
+    }
+    let tip10 = prev
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        btc.bloodtest.Sigs.Fake,
+        ShutdownSignal.None,
+    } {
+        // Case 1: Rolling disk stage with tiny RAM reorder budget (forces disk staging) + reverse delivery.
+        let hc1 = btc.bloodline.HeaderChain.new(params)
+        let cs1 = btc.pulse.ChainState.open("disk_stage_utxo", 100u64, 288u64)?
+        defer cs1.close()
+
+        let (c1, s1) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        let fds1 = Vec.new<std.os.Fd>()
+        fds1.push_linear(move c1)
+        let s1_res = try {
+            send_msg(s1, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 41u64,
+                user_agent: "/mock-stage/",
+                start_height: 10i32,
+                relay: false,
+            }))?
+            send_msg(s1, magic, P2pMessage.Verack)?
+            send_msg(s1, magic, P2pMessage.Headers(hdrs.clone()))?
+            // Deliver in reverse order (10 down to 1) so blocks spill to RollingBlockStage.
+            for ri in 0u64..10u64 {
+                send_msg(s1, magic, P2pMessage.Block(blocks[9u64 - ri].clone()))?
+            }
+        }
+        if s1_res is .Err(e) {
+            close_fd_vec(move fds1)
+            fail e
+        }
+
+        let cfg_stage = IbdConfig {
+            batch_window: 16u64,
+            reorder_budget_bytes: 1u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: false,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "",
+            stage_dir: "ibd_stage_test",
+            stage_budget_bytes: 10_485_760u64,
+            max_reconnects: 0u64,
+        }
+        let st1 = ibd_sync_multi_fds(move fds1, mut hc1, mut cs1, cfg_stage)?
+        assert st1.blocks_connected == 10u64
+        assert st1.tip_height == 10u32
+        assert cs1.tip_hash == tip10
+        let left_stage = std.sys.Fs.list("ibd_stage_test")?
+        assert left_stage.is_empty()
+
+        // Case 2: Direct Core BlockArchive staging (out-of-order writes directly into blocks/blk00000.dat).
+        let hc2 = btc.bloodline.HeaderChain.new(params)
+        let cs2 = btc.pulse.ChainState.open("core_stage_utxo", 100u64, 288u64)?
+        defer cs2.close()
+
+        let (c2, s2) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move s2)
+        let fds2 = Vec.new<std.os.Fd>()
+        fds2.push_linear(move c2)
+        let s2_res = try {
+            send_msg(s2, magic, P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 42u64,
+                user_agent: "/mock-core-arch/",
+                start_height: 10i32,
+                relay: false,
+            }))?
+            send_msg(s2, magic, P2pMessage.Verack)?
+            send_msg(s2, magic, P2pMessage.Headers(hdrs.clone()))?
+            for ri in 0u64..10u64 {
+                send_msg(s2, magic, P2pMessage.Block(blocks[9u64 - ri].clone()))?
+            }
+        }
+        if s2_res is .Err(e) {
+            close_fd_vec(move fds2)
+            fail e
+        }
+
+        let cfg_core = IbdConfig {
+            batch_window: 16u64,
+            reorder_budget_bytes: 1u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: false,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "",
+            archive_dir: "core_stage_blocks",
+            archive_format: btc.bloodbank.ArchiveFormat.Core,
+            max_reconnects: 0u64,
+        }
+        let st2 = ibd_sync_multi_fds(move fds2, mut hc2, mut cs2, cfg_core)?
+        assert st2.blocks_connected == 10u64
+        assert st2.tip_height == 10u32
+        assert cs2.tip_hash == tip10
+
+        let arch = btc.bloodbank.BlockArchive.open_with_format(
+            "core_stage_blocks",
+            magic,
+            0u64,
+            btc.bloodbank.ArchiveFormat.Core,
+        )?
+        assert arch.len() == 10u64
+        assert arch.contains(tip10)
+    }
+}

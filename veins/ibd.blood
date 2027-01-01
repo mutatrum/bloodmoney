@@ -22,6 +22,8 @@ pub struct IbdConfig {
     pub shindex_dir: str = "",
     pub shindex_hot_limit: u64 = 0u64,
     pub max_peers_cap: u64 = 0u64, // > target_peers enables raw_reorder-driven peer auto-scaling
+    pub stage_dir: str = "",       // optional rolling disk staging dir for out-of-order IBD
+    pub stage_budget_bytes: u64 = 0u64, // max bytes for rolling disk staging (0 = 4 GiB default)
     pub max_reconnects: u64,
 }
 

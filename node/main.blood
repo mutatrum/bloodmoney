@@ -262,7 +262,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
         .None => false,
     }
     if use_dns_seeds {
-        let seed_addrs = btc.veins.resolve_seed_peers(chain_id, params.default_port, 64u64)
+        let seed_addrs = btc.veins.resolve_seed_peers(chain_id, params.default_port, 128u64)
         std.sys.Stdio.write_out("Resolved ${seed_addrs.len()} DNS seed peer(s) for $chain_name.\n")?
         for sa in seed_addrs {
             let dup = for a in addrs {
@@ -286,7 +286,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
     }
     let max_peers_cap = match max_peers_env {
         .Some(_) => max_peers, // respect explicit user bound
-        .None => 24u64,        // opinionated IBD auto-scaling up to 24 peers
+        .None => 48u64,        // opinionated IBD auto-scaling up to 48 peers
     }
     let live_max_peers = match max_peers_env {
         .Some(_) => max_peers,
@@ -732,6 +732,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
+            let stage_budget_bytes = match std.sys.Env.var("BLOODMONEY_STAGE_MB") {
+                .Some(s) => (std.num.parse_u64(s) ?? 4096u64) * 1_048_576u64,
+                .None => 4096u64 * 1_048_576u64,
+            }
+            let stage_dir = if stage_budget_bytes > 0u64 { "$datadir/ibd_stage" } else { "" }
             let now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
             let halving = if chain_id is btc.bloodline.ChainId.Regtest { 150u32 } else { 210_000u32 }
             let cfg = btc.veins.IbdConfig {
@@ -752,6 +757,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 shindex_dir: shindex_dir.clone(),
                 shindex_hot_limit,
                 max_peers_cap,
+                stage_dir,
+                stage_budget_bytes,
                 max_reconnects,
             }
 

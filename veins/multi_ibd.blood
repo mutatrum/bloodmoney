@@ -292,9 +292,9 @@ priv enum BatchDecodeErr {
 
 priv fn decode_and_precheck_work(w: RawBlockWork) -> DecodedBatchBlock fails { BatchDecodeErr } {
     let raw_len = w.frame.payload.len()
-    let blk = match try decode_raw_block_frame(w.frame) {
+    let blk = match try btc.wire.Block.decode_exact(w.frame.payload.view_of()) {
         .Ok(b) => b,
-        .Err(e) => fail BatchDecodeErr.P2p(e),
+        .Err(_) => fail BatchDecodeErr.P2p(P2pError.MalformedPayload),
     }
     if blk.txs.is_empty() {
         fail BatchDecodeErr.Rule(btc.bloodtest.BlockRuleError.EmptyBlock)
@@ -511,6 +511,179 @@ priv fn log_multi_ibd_progress(
     )?
 }
 
+priv const STAGE_MAX_FILE_SIZE: u64 = 67_108_864u64 // 64 MiB per rolling stage file
+priv const DEFAULT_STAGE_BUDGET_BYTES: u64 = 4_294_967_296u64 // 4 GiB default rolling disk stage
+
+@derive(Copy, std.Eq, std.Show)
+priv struct StageLoc {
+    file_num: u32,
+    offset: u64,
+    len: u32,
+}
+
+priv fn format_stage_filename(dir: str, file_num: u32) -> str {
+    let n = file_num.to_u64()
+    let d4 = (n / 10000u64) % 10u64
+    let d3 = (n / 1000u64) % 10u64
+    let d2 = (n / 100u64) % 10u64
+    let d1 = (n / 10u64) % 10u64
+    let d0 = n % 10u64
+    "$dir/stage_${d4}${d3}${d2}${d1}${d0}.dat"
+}
+
+/// Bounded rolling disk staging buffer for out-of-order IBD blocks (used in pruned and
+/// `ArchiveFormat.Compact` modes; `ArchiveFormat.Core` stages directly into `blocks/blkNNNNN.dat`).
+/// Unlinks each 64 MiB file as soon as all blocks in that file have been consumed.
+pub struct RollingBlockStage {
+    pub dir: str,
+    pub max_file_size: u64,
+    pub budget_bytes: u64,
+    pub cur_file_num: u32,
+    pub cur_file_size: u64,
+    pub stored_bytes: u64,
+    pub live_counts: Vec<u64>,
+    pub entries: Map<uint.U256, StageLoc>,
+}
+
+pub fn RollingBlockStage.open(dir: str, budget_bytes: u64) -> Option<RollingBlockStage> needs { std.sys.Fs } {
+    if dir == "" { return .None }
+    let _ = try {
+        std.sys.Fs.create_dir(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    // Remove any leftover stage_*.dat files from a prior interrupted IBD.
+    let existing: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if existing is .Some(ents) {
+        for ent in ents {
+            if ent.name.starts_with("stage_") && ent.name.ends_with(".dat") {
+                let _ = try {
+                    std.sys.Fs.remove("$dir/${ent.name}")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+    let eff_budget = if budget_bytes == 0u64 { DEFAULT_STAGE_BUDGET_BYTES } else { budget_bytes }
+    let live_counts = Vec.new<u64>()
+    live_counts.push(0u64)
+    .Some(RollingBlockStage {
+        dir: dir.clone(),
+        max_file_size: STAGE_MAX_FILE_SIZE,
+        budget_bytes: eff_budget,
+        cur_file_num: 0u32,
+        cur_file_size: 0u64,
+        stored_bytes: 0u64,
+        live_counts,
+        entries: Map.new<uint.U256, StageLoc>(),
+    })
+}
+
+pub fn RollingBlockStage.contains(st: RollingBlockStage, key: uint.U256) -> bool {
+    st.entries.get_view(key) is .Some(_)
+}
+
+pub fn RollingBlockStage.len(st: RollingBlockStage) -> u64 {
+    st.entries.len()
+}
+
+pub fn RollingBlockStage.put(
+    mut st: RollingBlockStage,
+    key: uint.U256,
+    payload: [u8],
+) -> bool needs { std.sys.Fs } {
+    if st.entries.get_view(key) is .Some(_) {
+        return true
+    }
+    let plen = payload.len
+    let fnum = st.cur_file_num
+    let fsize = st.cur_file_size
+    if fsize > 0u64 && fsize + plen > st.max_file_size {
+        fnum = fnum + 1u32
+        fsize = 0u64
+        while st.live_counts.len() <= fnum.to_u64() {
+            st.live_counts.push(0u64)
+        }
+    }
+    let path = format_stage_filename(st.dir, fnum)
+    let ok = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { return false }
+    st.cur_file_num = fnum
+    st.cur_file_size = fsize + plen
+    st.stored_bytes = st.stored_bytes + plen
+    let fidx = fnum.to_u64()
+    while st.live_counts.len() <= fidx {
+        st.live_counts.push(0u64)
+    }
+    st.live_counts[fidx] = st.live_counts[fidx] + 1u64
+    let _ = st.entries.insert(key, StageLoc { file_num: fnum, offset: fsize, len: plen.to_u32() })
+    true
+}
+
+pub fn RollingBlockStage.take(
+    mut st: RollingBlockStage,
+    key: uint.U256,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(loc) = st.entries.remove(key) else { return .None }
+    let path = format_stage_filename(st.dir, loc.file_num)
+    let want = loc.len.to_u64()
+    let data: Option<Vec<u8>> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let got = std.sys.Fs.read_at(fd, loc.offset, want, mut buf)?
+        if got == want {
+            .Some(buf.into_vec())
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    st.stored_bytes = st.stored_bytes.saturating_sub(want)
+    let fidx = loc.file_num.to_u64()
+    if fidx < st.live_counts.len() && st.live_counts[fidx] > 0u64 {
+        st.live_counts[fidx] = st.live_counts[fidx] - 1u64
+        if st.live_counts[fidx] == 0u64 && loc.file_num < st.cur_file_num {
+            let _ = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    data
+}
+
+pub fn RollingBlockStage.cleanup(mut st: RollingBlockStage) needs { std.sys.Fs } {
+    for fidx in 0u64..st.live_counts.len() {
+        let path = format_stage_filename(st.dir, fidx.to_u32())
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    st.entries.clear()
+    st.stored_bytes = 0u64
+}
+
 /// Runs multi-peer IBD over an already-connected vector of sockets `fds`.
 /// Handshakes all peers, syncs headers from the best peer, then downloads disjoint block
 /// windows across all alive peers in parallel (using `std.sys.Poll` on live OS sockets and
@@ -642,8 +815,43 @@ priv fn run_p2p_downloader(
     }
 
     let hash_to_height = Map.new<uint.U256, u64>()
-    let base_per_peer_win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
+    let direct_core_archive = cfg.archive_dir != "" && (cfg.archive_format is btc.bloodbank.ArchiveFormat.Core)
+    let dl_archive_opt: Option<btc.bloodbank.BlockArchive> = if direct_core_archive {
+        try {
+            .Some(btc.bloodbank.BlockArchive.open_with_format(cfg.archive_dir, magic, 0u64, btc.bloodbank.ArchiveFormat.Core)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            btc.bloodbank.ArchiveError.CorruptIndex => .None,
+            btc.bloodbank.ArchiveError.CorruptBlockFile => .None,
+        }
+    } else {
+        .None
+    }
+    let stage_opt: Option<RollingBlockStage> = if !direct_core_archive && cfg.stage_dir != "" {
+        RollingBlockStage.open(cfg.stage_dir, cfg.stage_budget_bytes)
+    } else {
+        .None
+    }
+    defer {
+        if std.mem.replace(mut stage_opt, .None) is .Some(st) {
+            st.cleanup()
+        }
+    }
+    let disk_staging_active = (dl_archive_opt is .Some(_)) || (stage_opt is .Some(_))
+    let batch_size = if cfg.reorder_budget_bytes >= 64u64 * 1_048_576u64 { 16u64 } else { 8u64 }
+    let base_per_peer_win = if cfg.batch_window == 0u64 {
+        if disk_staging_active { 64u64 } else { 32u64 }
+    } else {
+        cfg.batch_window
+    }
     let max_reorder = base_per_peer_win * peers.len() * 2u64 + 64u64
+    let max_lookahead = if dl_archive_opt is .Some(_) {
+        16_384u64
+    } else if stage_opt is .Some(_) {
+        4_096u64
+    } else {
+        max_reorder
+    }
     let raw_reorder = Map.new<uint.U256, RawP2pFrame>()
     let reorder_bytes = 0u64
     let avg_blk_bytes = 1_048_576u64
@@ -686,9 +894,12 @@ priv fn run_p2p_downloader(
             if pending_emit is .None && target_emit < target_end {
                 let b = pop_decode_batch(
                     mut raw_reorder,
+                    mut dl_archive_opt,
+                    mut stage_opt,
                     active_path.view_of(),
                     mut target_emit,
                     target_end,
+                    batch_size,
                     mut reorder_bytes,
                     mut avg_blk_bytes,
                     chain_id,
@@ -747,25 +958,37 @@ priv fn run_p2p_downloader(
 
         // 1a-pre. Opinionated IBD peer auto-scaling.
         let force_topup = false
+        let staged_count = match stage_opt {
+            .Some(st_ref) => st_ref.len(),
+            .None => 0u64,
+        }
+        let scale_interval_ns = if disk_staging_active { 15_000_000_000u64 } else { 30_000_000_000u64 }
         if cfg.max_peers_cap > dyn_target_peers
             && candidate_addrs.len() > dyn_target_peers
             && now_ns > last_scale_ns
-            && (now_ns - last_scale_ns) >= 30_000_000_000u64
+            && (now_ns - last_scale_ns) >= scale_interval_ns
         {
-            let bytes_low = if cfg.reorder_budget_bytes > 0u64 {
-                reorder_bytes * 4u64 < cfg.reorder_budget_bytes
+            let total_buffered = raw_reorder.len() + staged_count
+            let want_scale = if disk_staging_active {
+                let ahead_assigned = if next_assign > target_emit { next_assign - target_emit } else { 0u64 }
+                total_buffered < 256u64 && ahead_assigned < max_lookahead / 2u64
             } else {
-                true
+                let bytes_low = if cfg.reorder_budget_bytes > 0u64 {
+                    reorder_bytes * 4u64 < cfg.reorder_budget_bytes
+                } else {
+                    true
+                }
+                bytes_low && raw_reorder.len() * 4u64 < max_reorder
             }
-            let count_low = raw_reorder.len() * 4u64 < max_reorder
-            if bytes_low && count_low && alive_count >= dyn_target_peers.saturating_sub(1u64) {
-                let next_tp = dyn_target_peers + 2u64
+            if want_scale && alive_count >= dyn_target_peers.saturating_sub(1u64) {
+                let step = if disk_staging_active { 4u64 } else { 2u64 }
+                let next_tp = dyn_target_peers + step
                 dyn_target_peers = if next_tp > cfg.max_peers_cap { cfg.max_peers_cap } else { next_tp }
                 force_topup = true
                 if cfg.progress_every > 0u64 {
                     let _ = try {
                         std.sys.Stdio.write_out(
-                            "[ibd] auto-scaling target peers to $dyn_target_peers (reorder=${raw_reorder.len()}/$max_reorder)\n"
+                            "[ibd] auto-scaling target peers to $dyn_target_peers (buffered=$total_buffered/$max_lookahead)\n"
                         )?
                         true
                     } catch { std.sys.IoError { .. } => false }
@@ -966,6 +1189,8 @@ priv fn run_p2p_downloader(
         // 2. Assign disjoint block windows to hungry peers.
         let per_peer_win = if cfg.batch_window > 0u64 {
             cfg.batch_window
+        } else if disk_staging_active {
+            64u64
         } else if cfg.reorder_budget_bytes > 0u64 {
             let eff_peers = if alive_count > 0u64 { alive_count } else { 1u64 }
             let eff_blk = if avg_blk_bytes < 65_536u64 { 65_536u64 } else { avg_blk_bytes }
@@ -975,14 +1200,22 @@ priv fn run_p2p_downloader(
             32u64
         }
         let refill_at = per_peer_win / 2u64
+        let stage_full = match stage_opt {
+            .Some(st_ref) => st_ref.stored_bytes >= st_ref.budget_bytes,
+            .None => false,
+        }
         for i in 0u64..peers.len() {
             if !peers[i].alive { continue }
             let probe_mode = cfg.batch_window == 0u64 && peers.len() >= 4u64 && peers[i].blocks_delivered == 0u64
             let peer_win = if probe_mode { 1u64 } else { per_peer_win }
             let peer_refill = if probe_mode { 0u64 } else { refill_at }
             if peers[i].in_flight.len() > peer_refill { continue }
-            if raw_reorder.len() >= max_reorder { break }
-            if cfg.reorder_budget_bytes > 0u64 && reorder_bytes >= cfg.reorder_budget_bytes { break }
+            if !disk_staging_active {
+                if raw_reorder.len() >= max_reorder { break }
+                if cfg.reorder_budget_bytes > 0u64 && reorder_bytes >= cfg.reorder_budget_bytes { break }
+            } else if stage_full {
+                break
+            }
 
             let want_n = if peer_win > peers[i].in_flight.len() {
                 peer_win - peers[i].in_flight.len()
@@ -995,7 +1228,16 @@ priv fn run_p2p_downloader(
                 match try requeue.pop() {
                     .Ok(rh) => {
                         if rh >= target_emit && rh < target_end {
-                            batch.push(rh)
+                            let already_on_disk = match dl_archive_opt {
+                                .Some(arch_ref) => arch_ref.contains(active_path[rh]),
+                                .None => match stage_opt {
+                                    .Some(st_ref) => st_ref.contains(uint.U256.from_le_bytes(active_path[rh])),
+                                    .None => false,
+                                },
+                            }
+                            if !already_on_disk {
+                                batch.push(rh)
+                            }
                         }
                     },
                     .Err(_) => break,
@@ -1003,10 +1245,17 @@ priv fn run_p2p_downloader(
             }
             while batch.len() < want_n
                 && next_assign < target_end
-                && next_assign < target_emit + max_reorder
+                && next_assign < target_emit + max_lookahead
             {
-                batch.push(next_assign)
+                let h_cand = next_assign
                 next_assign = next_assign + 1u64
+                let already_on_disk = match dl_archive_opt {
+                    .Some(arch_ref) => arch_ref.contains(active_path[h_cand]),
+                    .None => false,
+                }
+                if !already_on_disk {
+                    batch.push(h_cand)
+                }
             }
             if batch.is_empty() { continue }
 
@@ -1189,11 +1438,47 @@ priv fn run_p2p_downloader(
                         remove_in_flight(mut peers[pi].in_flight, bh)
                         if bh >= target_emit {
                             let add_len = frame.payload.len()
-                            if raw_reorder.get_view(bkey) is .Some(old_f) {
-                                reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
+                            let ram_has_room = cfg.reorder_budget_bytes == 0u64 || reorder_bytes < cfg.reorder_budget_bytes
+                            let near_front = bh < target_emit + 64u64
+                            if std.mem.replace(mut dl_archive_opt, .None) is .Some(arch) {
+                                let _ = try {
+                                    let _ = arch.put_encoded_block(
+                                        hdr_hash,
+                                        frame.payload.view_of(),
+                                        btc.bloodbank.ArchiveFormat.Core,
+                                    )?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                                dl_archive_opt = .Some(move arch)
+                                if near_front && ram_has_room {
+                                    if raw_reorder.get_view(bkey) is .Some(old_f) {
+                                        reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
+                                    }
+                                    let _ = raw_reorder.insert(bkey, move frame)
+                                    reorder_bytes = reorder_bytes + add_len
+                                }
+                            } else if !(near_front && ram_has_room) && (stage_opt is .Some(_)) {
+                                let staged_ok = false
+                                if std.mem.replace(mut stage_opt, .None) is .Some(st) {
+                                    staged_ok = st.put(bkey, frame.payload.view_of())
+                                    stage_opt = .Some(move st)
+                                }
+                                if !staged_ok {
+                                    if raw_reorder.get_view(bkey) is .Some(old_f) {
+                                        reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
+                                    }
+                                    let _ = raw_reorder.insert(bkey, move frame)
+                                    reorder_bytes = reorder_bytes + add_len
+                                }
+                            } else {
+                                if raw_reorder.get_view(bkey) is .Some(old_f) {
+                                    reorder_bytes = reorder_bytes.saturating_sub(old_f.payload.len())
+                                }
+                                let _ = raw_reorder.insert(bkey, move frame)
+                                reorder_bytes = reorder_bytes + add_len
                             }
-                            let _ = raw_reorder.insert(bkey, move frame)
-                            reorder_bytes = reorder_bytes + add_len
                         }
                     }
                     continue
@@ -1640,7 +1925,10 @@ priv fn ibd_sync_multi_core(
         }
     }
 
-    let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" {
+    // In `ArchiveFormat.Core`, `run_p2p_downloader` writes blocks directly to `BlockArchive` on arrival
+    // (out-of-order, zero extra writes); only open `archive_opt` on the main thread for `Compact` BMB1.
+    let direct_core_archive = cfg.archive_dir != "" && (cfg.archive_format is btc.bloodbank.ArchiveFormat.Core)
+    let archive_opt: Option<btc.bloodbank.BlockArchive> = if cfg.archive_dir != "" && !direct_core_archive {
         try {
             .Some(btc.bloodbank.BlockArchive.open_with_format(cfg.archive_dir, magic, 0u64, cfg.archive_format)?)
         } catch {
@@ -1709,11 +1997,11 @@ priv fn ibd_sync_multi_core(
     let base_hot_bytes_limit = chainstate.utxo.hot_bytes_limit
     let mem_throttled = false
 
-    // Dedicated P2P downloader thread channels (up to 4 pre-buffered 8-block batches = 32 blocks).
+    // Dedicated P2P downloader thread channels (up to 6 pre-buffered 8-to-16-block batches).
     let archive_enabled = archive_opt is .Some(_)
     let dl_init_ch = std.sync.Channel.new<P2pDownloaderInit>(1u64)
     defer dl_init_ch.close_drain { move init => close_downloader_init(move init) }
-    let dl_ready_ch = std.sync.Channel.new<Vec<RawBlockWork>>(4u64)
+    let dl_ready_ch = std.sync.Channel.new<Vec<RawBlockWork>>(6u64)
     defer std.sync.Channel.release<Vec<RawBlockWork>>(move dl_ready_ch)
     let dl_err_ch = std.sync.Channel.new<Option<P2pError>>(1u64)
     defer std.sync.Channel.release<Option<P2pError>>(move dl_err_ch)
@@ -2176,21 +2464,48 @@ priv struct ShIndexBatchResult {
 
 priv fn pop_decode_batch(
     mut raw_reorder: Map<uint.U256, RawP2pFrame>,
+    mut dl_archive_opt: Option<btc.bloodbank.BlockArchive>,
+    mut stage_opt: Option<RollingBlockStage>,
     active_path: [[u8; 32]],
     mut target_decode: u64,
     target_end: u64,
+    batch_size: u64,
     mut reorder_bytes: u64,
     mut avg_blk_bytes: u64,
     chain_id: btc.bloodline.ChainId,
     encode_compact: bool,
     keep_raw_for_archive: bool,
-) -> Vec<RawBlockWork> {
-    let raw_batch = Vec.with_capacity<RawBlockWork>(8u64)
-    while raw_batch.len() < 8u64 && target_decode < target_end {
-        let want_key = uint.U256.from_le_bytes(active_path[target_decode])
-        if raw_reorder.remove(want_key) is .Some(rf) {
+) -> Vec<RawBlockWork> needs { std.sys.Fs } {
+    let raw_batch = Vec.with_capacity<RawBlockWork>(batch_size)
+    while raw_batch.len() < batch_size && target_decode < target_end {
+        let want_hash = active_path[target_decode]
+        let want_key = uint.U256.from_le_bytes(want_hash)
+        let frame_opt: Option<RawP2pFrame> = if raw_reorder.remove(want_key) is .Some(rf) {
+            reorder_bytes = reorder_bytes.saturating_sub(rf.payload.len())
+            .Some(move rf)
+        } else if std.mem.replace(mut dl_archive_opt, .None) is .Some(arch) {
+            let loaded: Option<Vec<u8>> = try {
+                arch.get_raw_block(want_hash)?
+            } catch {
+                _ => .None,
+            }
+            dl_archive_opt = .Some(move arch)
+            match move loaded {
+                .Some(raw) => .Some(RawP2pFrame { command: "block", checksum: [0u8; 4], payload: move raw }),
+                .None => .None,
+            }
+        } else if std.mem.replace(mut stage_opt, .None) is .Some(st) {
+            let loaded = st.take(want_key)
+            stage_opt = .Some(move st)
+            match move loaded {
+                .Some(raw) => .Some(RawP2pFrame { command: "block", checksum: [0u8; 4], payload: move raw }),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        if move frame_opt is .Some(rf) {
             let flen = rf.payload.len()
-            reorder_bytes = reorder_bytes.saturating_sub(flen)
             avg_blk_bytes = (avg_blk_bytes * 15u64 + flen) / 16u64
             let bf = block_flags_for_height(chain_id, target_decode.to_u32())
             raw_batch.push(RawBlockWork {

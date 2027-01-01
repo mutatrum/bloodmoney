@@ -81,7 +81,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_CHAIN` | `signet` | Network: `mainnet`, `testnet3`, `testnet4`, `testnet5`, `signet`, `regtest` |
 | `BLOODMONEY_PEER` / `BLOODMONEY_PEERS` | unset | Comma/space-separated `ip:port` peers (tried before cached/DNS peers) |
 | `BLOODMONEY_DNS_SEEDS` | `0` | Set `1` to resolve IPv4 DNS seed peers |
-| `BLOODMONEY_MAX_PEERS` | auto (`8 -> 16` IBD, `8` live) | Target concurrent peers (unset auto-scales up to 16 during IBD based on `raw_reorder` fill, then re-tunes to 8 at tip) |
+| `BLOODMONEY_MAX_PEERS` | auto (`8 -> 48` IBD, `8` live) | Target concurrent peers (unset auto-scales up to 48 during IBD with out-of-order disk staging, then re-tunes to 8 at tip) |
 | `BLOODMONEY_MEM_MB` | auto (25% `MemAvailable`, 128-32768 MiB) | Unified RAM budget (80% `utxo.hot` / 20% `raw_reorder`, or 60%/20%/20% with Electrum `shindex.hot`) |
 | `BLOODMONEY_MEMPOOL_MB` | `min(300, BLOODMONEY_MEM_MB)` | Max RAM budget (MiB) for the in-RAM mempool in live follow mode |
 | `BLOODMONEY_MIN_RELAY_FEERATE` | `100` (`0.1 sat/vB`) | Minimum mempool/relay fee rate in `sat/kvB` (matches Bitcoin Core v30 default) |
@@ -106,7 +106,8 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_HEADERS_ONLY` | `0` | Set `1` to sync headers only |
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |
 | `BLOODMONEY_HOT_LIMIT` | unset | Optional entry-count override for `utxo.hot` (disables byte-budget mode) |
-| `BLOODMONEY_BATCH_WINDOW` | `0` (auto) | Optional fixed per-peer in-flight block window override |
+| `BLOODMONEY_BATCH_WINDOW` | `0` (auto) | Optional fixed per-peer in-flight block window override (auto = up to 64 with disk staging) |
+| `BLOODMONEY_STAGE_MB` | `4096` (4 GiB) | Max rolling disk staging budget (MiB) in `$datadir/ibd_stage` for out-of-order IBD in pruned and `compact` modes (`0` disables rolling disk staging; `core` archival stages directly into `blocks/blkNNNNN.dat`) |
 
 ## License
 
