@@ -440,6 +440,34 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
         assert pop == 1u8
         let push_txt = (try std.text.from_utf8(ppay)).unwrap_or("")
         assert std.text.contains(push_txt, "\"mempoolInfo\":")
+
+        // Send masked `{"track-mempool-block":0}` for Mempool Goggles
+        let gog_msg = "{\"track-mempool-block\":0}"
+        let gb = std.bytes.of_str(gog_msg).view_of()
+        let gmf = Vec.new<u8>()
+        gmf.push(0x81u8)
+        gmf.push((0x80u64 | gb.len).to_u8())
+        for b in mk { gmf.push(b) }
+        for i in 0u64..gb.len { gmf.push(gb[i] ^ mk[i & 3u64]) }
+        std.sys.Net.send(ws_fd, gmf.view_of())?
+
+        let gog_buf = Vec.new<u8>()
+        for _ in 0u64..15u64 {
+            server.poll_once(hc, cs, mut mp, arch_opt, sh_opt, now_u, 24u64)
+            scr.clear()
+            if (try std.sys.Net.recv_upto(ws_fd, mut scr, 4096u64)) is .Ok(n) {
+                for b in scr.view_of() { gog_buf.push(b) }
+            }
+            if ws_try_decode_frame(gog_buf.view_of()) is .Some(_) { break }
+        }
+        let .Some((gop, gpay, _)) = ws_try_decode_frame(gog_buf.view_of()) else {
+            assert false
+            return
+        }
+        assert gop == 1u8
+        let gog_txt = (try std.text.from_utf8(gpay)).unwrap_or("")
+        assert std.text.contains(gog_txt, "\"projected-block-transactions\":")
+        assert std.text.contains(gog_txt, "\"blockTransactions\":[")
     }
 }
 

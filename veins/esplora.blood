@@ -496,10 +496,12 @@ pub linear struct EsploraClient {
     pub ws_want_stats: bool,
     pub ws_track_sh: Option<[u8; 32]>,
     pub ws_track_txid: Option<[u8; 32]>,
+    pub ws_track_mempool_block: Option<u64>,
+    pub ws_track_mb_seq: u64,
 }
 
 priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
-    let EsploraClient { id, fd, rx_buf, tx_buf, alive, is_ws, ws_want_blocks, ws_want_mempool_blocks, ws_want_stats, ws_track_sh, ws_track_txid } = move c
+    let EsploraClient { id, fd, rx_buf, tx_buf, alive, is_ws, ws_want_blocks, ws_want_mempool_blocks, ws_want_stats, ws_track_sh, ws_track_txid, ws_track_mempool_block, ws_track_mb_seq } = move c
     let _ = id
     let _ = rx_buf
     let _ = tx_buf
@@ -510,6 +512,8 @@ priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
     let _ = ws_want_stats
     let _ = ws_track_sh
     let _ = ws_track_txid
+    let _ = ws_track_mempool_block
+    let _ = ws_track_mb_seq
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -773,6 +777,14 @@ pub fn EsploraServer.push_ws_update(
         if s.clients[i].alive && s.clients[i].is_ws {
             if s.clients[i].tx_buf.len() + frame.len() <= ESPLORA_MAX_TX_BYTES {
                 for b in frame { s.clients[i].tx_buf.push(b) }
+            }
+            if s.clients[i].ws_track_mempool_block is .Some(bidx) {
+                s.clients[i].ws_track_mb_seq = s.clients[i].ws_track_mb_seq + 1u64
+                let mb_j = esplora_projected_block_txs_json(mempool, bidx, s.clients[i].ws_track_mb_seq)
+                let mb_frame = ws_encode_frame(1u8, std.bytes.of_str(mb_j).view_of())
+                if s.clients[i].tx_buf.len() + mb_frame.len() <= ESPLORA_MAX_TX_BYTES {
+                    for b in mb_frame { s.clients[i].tx_buf.push(b) }
+                }
             }
         }
     }
@@ -1555,6 +1567,24 @@ priv fn handle_ws_client_message(
             }
         }
     }
+    if root.get_view("track-mempool-block") is .Some(mbv) {
+        match mbv.as_i64() {
+            .Some(idx_i) => {
+                if idx_i >= 0i64 && idx_i < 8i64 {
+                    let bidx = idx_i.to_u64()
+                    s.clients[cidx].ws_track_mempool_block = .Some(bidx)
+                    s.clients[cidx].ws_track_mb_seq = s.clients[cidx].ws_track_mb_seq + 1u64
+                    let mb_j = esplora_projected_block_txs_json(mempool, bidx, s.clients[cidx].ws_track_mb_seq)
+                    queue_client_ws_text(mut s, cid, mb_j)
+                } else {
+                    s.clients[cidx].ws_track_mempool_block = .None
+                }
+            },
+            .None => {
+                s.clients[cidx].ws_track_mempool_block = .None
+            },
+        }
+    }
     if root.get_view("track-tx") is .Some(tv) {
         if tv.as_str() is .Some(th) {
             if parse_display_hash32(th) is .Some(tid) {
@@ -1597,6 +1627,8 @@ pub fn EsploraServer.poll_once(
                     ws_want_stats: false,
                     ws_track_sh: .None,
                     ws_track_txid: .None,
+                    ws_track_mempool_block: .None,
+                    ws_track_mb_seq: 0u64,
                 })
             },
             .Err(_) => break,

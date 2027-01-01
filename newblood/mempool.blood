@@ -26,10 +26,14 @@ pub enum MempoolError {
 
 @derive(Copy, std.Eq)
 pub struct MempoolSummary {
+    pub txid: [u8; 32],
     pub fee: i64,
     pub vsize: u64,
     pub weight: u64,
     pub approx_bytes: u64,
+    pub output_value: i64,
+    pub added_time: u64,
+    pub flags: u64,
     pub ancestor_fee: i64,
     pub ancestor_vsize: u64,
 }
@@ -930,11 +934,18 @@ priv fn sift_down_summaries(mut a: Vec<MempoolSummary>, start: u64, end: u64) {
 pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSummary> {
     let out = Vec.with_capacity<MempoolSummary>(mp.entries.len())
     for (_, e) in mp.entries.entries() {
+        let out_val = 0i64
+        for o in e.tx.outputs { out_val = out_val + o.value }
+        let fl = if e.bip125_replaceable { 16u64 } else { 0u64 }
         out.push(MempoolSummary {
+            txid: e.txid,
             fee: e.fee,
             vsize: e.vsize,
             weight: e.weight,
             approx_bytes: e.approx_bytes,
+            output_value: out_val,
+            added_time: e.added_time,
+            flags: fl,
             ancestor_fee: e.ancestor_fee,
             ancestor_vsize: e.ancestor_vsize,
         })

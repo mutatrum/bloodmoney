@@ -480,6 +480,59 @@ pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
     }
 }
 
+/// Formats `{"projected-block-transactions":{"index":...,"sequence":...,"blockTransactions":[...]}}`
+/// for `mempool-frontend`'s Mempool Goggles (`{"track-mempool-block": <idx>}`).
+pub fn esplora_projected_block_txs_json(
+    mp: btc.newblood.Mempool,
+    block_index: u64,
+    seq: u64,
+) -> str {
+    let head = "{\"projected-block-transactions\":{\"index\":$block_index,\"sequence\":$seq,\"blockTransactions\":["
+    if mp.entries.is_empty() || block_index >= MAX_PROJ_BLOCKS {
+        return "$head]}}"
+    }
+    let ranked = mp.top_summaries_by_ancestor_feerate()
+    let idx = 0u64
+    let blk_n = 0u64
+    while idx < ranked.len() && blk_n < block_index {
+        let blk_weight = 0u64
+        let blk_ntx = 0u64
+        while idx < ranked.len() {
+            let e = ranked[idx]
+            if blk_ntx > 0u64 && blk_weight + e.weight > MAX_PROJ_BLOCK_WEIGHT {
+                break
+            }
+            blk_weight = blk_weight + e.weight
+            blk_ntx = blk_ntx + 1u64
+            idx = idx + 1u64
+        }
+        blk_n = blk_n + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_bytes(std.bytes.of_str(head).view_of())
+    let blk_weight = 0u64
+    let blk_ntx = 0u64
+    while idx < ranked.len() {
+        let e = ranked[idx]
+        if blk_ntx > 0u64 && blk_weight + e.weight > MAX_PROJ_BLOCK_WEIGHT {
+            break
+        }
+        if blk_ntx > 0u64 { out.push_byte(0x2cu8) }
+        let hx = hash32_display_hex(e.txid)
+        let rate = if e.vsize > 0u64 { e.fee.to_f64() / e.vsize.to_f64() } else { 1.0 }
+        let row = "[\"$hx\",${e.fee},${e.vsize},${e.output_value},$rate,${e.flags},${e.added_time},0]"
+        out.push_bytes(std.bytes.of_str(row).view_of())
+        blk_weight = blk_weight + e.weight
+        blk_ntx = blk_ntx + 1u64
+        idx = idx + 1u64
+    }
+    out.push_bytes(std.bytes.of_str("]}}").view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "$head]}}",
+    }
+}
+
 /// Formats `GET /api/v1/fees/recommended` JSON (`{ fastestFee, halfHourFee, hourFee, economyFee, minimumFee }`).
 pub fn esplora_recommended_fees_json(mp: btc.newblood.Mempool) -> str {
     let fastest = (mp.estimate_fee_sat_kvb(1u32) + 999u64) / 1000u64
