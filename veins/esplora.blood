@@ -754,7 +754,8 @@ pub fn EsploraServer.refresh_caches(
         let count = if tip_h.to_u64() + 1u64 < 15u64 { tip_h.to_u64() + 1u64 } else { 15u64 }
         for i in 0u64..count {
             if i > 0u64 { out.push_byte(0x2cu8) }
-            let idx = header_chain.ancestor_idx(header_chain.best_idx, i.to_u32())
+            let back = (count - 1u64) - i
+            let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
             let node = header_chain.nodes[idx]
             let mtp = header_node_mediantime(header_chain, idx)
             let item = if archive_opt is .Some(arch) {
@@ -772,7 +773,7 @@ pub fn EsploraServer.refresh_caches(
                 let sub = btc.bloodtest.block_subsidy(node.height, 210_000u32)
                 esplora_block_json(node, mtp, 0u64, 80u64, 320u64, true, 0i64, sub)
             }
-            if i == 0u64 {
+            if back == 0u64 {
                 s.cached_tip_block = item.clone()
             }
             out.push_bytes(std.bytes.of_str(item).view_of())

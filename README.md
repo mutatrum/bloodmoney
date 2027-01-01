@@ -20,14 +20,17 @@ Full IBD, archival, mempool, Stratum Local mining, Electrum 1.4, and Esplora / `
 
 ## Node modes & storage
 
-Two independent toggles (`BLOODMONEY_ARCHIVE` and `BLOODMONEY_ELECTRUM_TCP` / `BLOODMONEY_HTTP_TCP`) define four node roles. `BLOODMONEY_LOAD_UTXO` (AssumeUTXO: file, stdin `-`, or `unix://` socket) is an orthogonal fast-start accelerator that streams a Bitcoin Core `utxo.dat` snapshot directly into `WSEG0005` (~2 minutes) on top of any mode, optionally embedding the ~1.75 GiB `SHX` live-UTXO scripthash index so Mode 1 can serve instant spendable Electrum/Esplora UTXOs without `blocks/` or `shindex/`.
+Select a node role with **`BLOODMONEY_MODE`** (`pruned`, `wallet`, `indexed`, `archival`, or `explorer`). When unset, `bloodmoney` infers the mode automatically from `BLOODMONEY_ARCHIVE`, `BLOODMONEY_ELECTRUM_TCP` / `BLOODMONEY_HTTP_TCP`, and `BLOODMONEY_LOAD_UTXO`. `BLOODMONEY_LOAD_UTXO` (AssumeUTXO: file, stdin `-`, or `unix://` socket) streams a Bitcoin Core `utxo.dat` snapshot directly into `WSEG0005` (~2 minutes), verifying the hardcoded `hash_serialized_3` anchor.
 
-| Mode | Role | Flags | Mainnet Disk | On Disk | Mining / Live / BIP152 | Electrum & Esplora |
-|---|---|---|---|---|---|---|
-| **1. Pruned** *(default)* | Minimal validating / mining / fast-start wallet node | `ARCHIVE=0`, optional `UTXO_SHX=1` (`utxo.dat` or genesis) | **~12 to 14 GiB** | `headers.bin`, `utxo/` (`WSEG0005` + optional `SHX`) | Yes | Off, or `< 1 ms` live balances & UTXOs via `WSEG0005` `SHX` (no spent history) |
-| **2. Pruned + Indexed** | Personal full-history wallet + mining node | `ARCHIVE=0`, `ELECTRUM_TCP` / `HTTP_TCP` | **~85 GiB** | Mode 1 + `shindex/` (`SHSEG004`) + sparse `blocks/` cache | Yes | Full history (on-demand P2P + decoys) + `< 1 ms` live UTXOs via `WSEG0005` `SHX` |
-| **3. Archival** | Pure block seeder / archival relay | `ARCHIVE=1`, no Electrum/HTTP | **~515 GiB** (`compact`) / **~720 GiB** (`core`) | Mode 1 + full `blocks/` (`BMB1` or `core`) | Yes + serves `getdata` | Off |
-| **4. Archival + Explorer** | Full sovereign node (`mempool-frontend` + Sparrow) | `ARCHIVE=1`, `ELECTRUM_TCP`, `HTTP_TCP` | **~590 GiB** (`compact`) / **~795 GiB** (`core`) | Mode 1 + full `blocks/` + `shindex/` (`SHSEG004`) | Yes + serves `getdata` | Full history (100% local) + `mempool.space` UI/WS + `< 1 ms` mega-address UTXOs |
+| Mode (`BLOODMONEY_MODE`) | Role | Mainnet Disk | On Disk | `utxo.dat` Fast-Start | Electrum & Esplora |
+|---|---|---|---|---|---|
+| **`pruned`** *(default)* | Minimal validating / Stratum Local mining node | **~12 GiB** | `headers.bin`, `utxo/` (`WSEG0005`) | Native (~2 min) | Off |
+| **`wallet`** | Fast-start live-UTXO wallet + mining node | **~14 GiB** | `pruned` + `WSEG0005` `SHX` (~1.75 GiB) | Native (~2 min) | `< 1 ms` live balances & UTXOs + mempool (no spent pre-history) |
+| **`indexed`** | Personal full-history wallet + mining node | **~85 GiB** | `wallet` + `shindex/` (`SHSEG004`) + sparse `blocks/` cache | Genesis IBD* | Full history (on-demand P2P + decoys) + `< 1 ms` live UTXOs |
+| **`archival`** | Pure block seeder / archival relay | **~515 GiB** (`compact`) / **~720 GiB** (`core`) | `pruned` + full `blocks/` (`BMB1` or `core`) | Genesis IBD* | Off (serves P2P `getdata`) |
+| **`explorer`** | Full sovereign node (`mempool-frontend` + Sparrow) | **~590 GiB** (`compact`) / **~795 GiB** (`core`) | `archival` + `WSEG0005` `SHX` + `shindex/` (`SHSEG004`) | Genesis IBD* | Full history (100% local) + `mempool.space` UI/WS + `< 1 ms` mega-address UTXOs |
+
+*\*`indexed`, `archival`, and `explorer` require blocks `0..snapshot_height` for complete history until background genesis-to-snapshot IBD is added.*
 
 ## Workspace layout
 
@@ -84,13 +87,13 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_MIN_RELAY_FEERATE` | `100` (`0.1 sat/vB`) | Minimum mempool/relay fee rate in `sat/kvB` (matches Bitcoin Core v30 default) |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
 | `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/` and `shindex/`) |
-| `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist 128 MiB `blocks/blkNNNNN.dat` + `block_index.bin` and serve `getdata` |
+| `BLOODMONEY_MODE` | auto (`pruned`) | Node storage/index role: `pruned`, `wallet`, `indexed`, `archival`, or `explorer` (when unset, inferred from `BLOODMONEY_ARCHIVE`, Electrum/HTTP listeners, and `BLOODMONEY_LOAD_UTXO`) |
+| `BLOODMONEY_ARCHIVE` | `0` | Legacy shorthand for `BLOODMONEY_MODE=archival` (or `explorer` when Electrum/HTTP is enabled); ignored if `BLOODMONEY_MODE` is set |
 | `BLOODMONEY_ARCHIVE_FORMAT` | `compact` (when archive enabled) | `compact` (`BMB1` selective witness compression, ~23% smaller) or `core` (raw uncompressed Bitcoin Core `blkNNNNN.dat`); both coexist transparently |
 | `BLOODMONEY_FOLLOW` | `0` | Set `1` to stay connected after IBD, following live tip blocks and handling automatic reorgs |
 | `BLOODMONEY_COMPACT` | `0` | Set `1` to run offline full compaction into a single `WSEG0005` base segment and exit |
 | `BLOODMONEY_DUMP_UTXO` | unset | Export live UTXO set to a Bitcoin Core-compatible `dumptxoutset` v2 (`utxo.dat`) file (printing `hash_serialized_3` and `MuHash3072`) and exit |
-| `BLOODMONEY_LOAD_UTXO` | unset | Stream-import a Bitcoin Core `dumptxoutset` v2 (`utxo.dat`) file, `-` (stdin pipe), or `unix:///path/to/utxo.sock` (raw stream or `curl --unix-socket ... -T`) directly into `WSEG0005`, verify `hash_serialized_3`, and sync delta blocks to tip |
-| `BLOODMONEY_UTXO_SHX` | auto (`1` if Electrum/HTTP enabled) | Set `1` to embed the ~1.75 GiB 64-partition `SHX` live-UTXO scripthash index inside `WSEG0005` on snapshot import and live flushes/compactions |
+| `BLOODMONEY_LOAD_UTXO` | unset | Stream-import a Bitcoin Core `dumptxoutset` v2 (`utxo.dat`) file, `-` (stdin pipe), or `unix:///path/to/utxo.sock` (raw stream or `curl --unix-socket ... -T`) directly into `WSEG0005`, verify `hash_serialized_3`, and sync delta blocks to tip (embeds `SHX` automatically in `wallet`/`indexed`/`explorer` modes) |
 | `BLOODMONEY_LOAD_UTXO_UNSAFE` | `0` | Set `1` to allow `BLOODMONEY_LOAD_UTXO` with custom or regtest snapshots not in hardcoded AssumeUTXO params (still verifies header-chain membership) |
 | `BLOODMONEY_STRATUM_TCP` | unset | Bind Stratum Local Direct Framed TCP listener (e.g. `127.0.0.1:3332`) in follow mode |
 | `BLOODMONEY_STRATUM_UNIX` | unset | Bind Stratum Local Unix domain socket IPC path (e.g. `/tmp/bloodmoney-stratum.sock`) in follow mode |
