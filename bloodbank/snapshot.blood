@@ -552,6 +552,30 @@ pub fn import_txoutset_v2(
 ) -> SnapshotImportStats needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, StoreError, SnapshotError } {
     let open_path = if in_path == "-" { "/dev/stdin" } else { in_path }
     let fd = std.sys.Fs.open(open_path, std.sys.OpenHow.Read)?
+    import_txoutset_v2_from_fd(
+        utxo_dir,
+        network_magic,
+        move fd,
+        false,
+        secp_ctx_raw,
+        resolve_meta,
+        on_progress,
+    )?
+}
+
+/// Streams a Bitcoin Core v2 `utxo.dat` snapshot from an already-open file, pipe, or Unix socket `fd`.
+/// When `strip_http_hdr` is true (e.g. `unix://` listener), transparently accepts either raw
+/// snapshot bytes (`socat`/`nc -U`) or an HTTP `PUT`/`POST` upload (`curl --unix-socket ... -T`),
+/// replying `100 Continue` if requested and `200 OK` on successful commit.
+pub fn import_txoutset_v2_from_fd(
+    utxo_dir: str,
+    network_magic: [u8; 4],
+    move fd: std.os.Fd,
+    strip_http_hdr: bool,
+    secp_ctx_raw: u64,
+    resolve_meta: (SnapshotMetadata) -> Option<(u32, Option<[u8; 32]>)>,
+    on_progress: (u64, u64, u64) -> (),
+) -> SnapshotImportStats needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, StoreError, SnapshotError } {
     let reader = SnapshotReader {
         fd: move fd,
         buf: std.bytes.Bytes.with_capacity(SNAPSHOT_BUF_BYTES),
@@ -560,6 +584,59 @@ pub fn import_txoutset_v2(
         bytes_read: 0u64,
     }
     defer reader.close()
+
+    let is_http = false
+    if strip_http_hdr {
+        if !reader.ensure(4u64)? { fail SnapshotError.UnexpectedEof }
+        let p = reader.buf.view_of()
+        let is_put = p[0u64] == 0x50u8 && p[1u64] == 0x55u8 && p[2u64] == 0x54u8 && p[3u64] == 0x20u8
+        let is_post = p[0u64] == 0x50u8 && p[1u64] == 0x4fu8 && p[2u64] == 0x53u8 && p[3u64] == 0x54u8
+        if is_put || is_post {
+            is_http = true
+            let hdr_end = 0u64
+            loop {
+                let bv = reader.buf.view_of()
+                let found = false
+                if bv.len >= 4u64 {
+                    for i in 0u64..(bv.len - 3u64) {
+                        if bv[i] == 0x0du8 && bv[i + 1u64] == 0x0au8 && bv[i + 2u64] == 0x0du8 && bv[i + 3u64] == 0x0au8 {
+                            hdr_end = i + 4u64
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if found { break }
+                if bv.len >= 16_384u64 { fail SnapshotError.BadMagic }
+                if !reader.ensure(bv.len + 1u64)? { fail SnapshotError.UnexpectedEof }
+            }
+            // If curl sent `Expect: 100-continue`, reply immediately so upload starts with 0ms delay.
+            let hdr_slice = reader.buf.view_of()[0u64..hdr_end]
+            let needle = std.bytes.of_str("100-continue").view_of()
+            let wants_100 = false
+            if hdr_slice.len >= needle.len {
+                for i in 0u64..(hdr_slice.len - needle.len + 1u64) {
+                    let m = true
+                    for j in 0u64..needle.len {
+                        let c = hdr_slice[i + j]
+                        let lc = if c >= 0x41u8 && c <= 0x5au8 { c + 32u8 } else { c }
+                        if lc != needle[j] {
+                            m = false
+                            break
+                        }
+                    }
+                    if m {
+                        wants_100 = true
+                        break
+                    }
+                }
+            }
+            if wants_100 {
+                let _ = try { std.sys.Fs.write_all(reader.fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+            }
+            reader.off = hdr_end
+        }
+    }
 
     // 1. Read and validate 51-byte SnapshotMetadata v2 header.
     let magic_bytes = reader.read_exact_vec(5u64)?
@@ -784,6 +861,17 @@ pub fn import_txoutset_v2(
     write_single_seg_manifest(utxo_dir, base_blockhash, base_height, seg_id)?
     cleanup_tmp = false
 
+    if is_http {
+        let _ = try {
+            std.sys.Fs.write_all(
+                reader.fd,
+                std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOK\n").view_of(),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
     SnapshotImportStats {
         coins_loaded: written_count,
         txs_loaded: written_txs,
