@@ -57,6 +57,50 @@ pub fn header_node_mediantime(header_chain: btc.bloodline.HeaderChain, node_idx:
     times[times.len() / 2u64]
 }
 
+priv fn bytes_contains_ascii(haystack: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle).view_of()
+    if nb.len == 0u64 || nb.len > haystack.len { return false }
+    let lim = haystack.len - nb.len + 1u64
+    for i in 0u64..lim {
+        let ok = true
+        for j in 0u64..nb.len {
+            if haystack[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Identifies major Bitcoin mining pools from coinbase scriptSig ASCII tags.
+pub fn identify_mining_pool(cb_sig: [u8]) -> (str, str) {
+    if bytes_contains_ascii(cb_sig, "Foundry USA") { return ("Foundry USA", "foundryusa") }
+    if bytes_contains_ascii(cb_sig, "AntPool") || bytes_contains_ascii(cb_sig, "Mined by AntPool") { return ("AntPool", "antpool") }
+    if bytes_contains_ascii(cb_sig, "ViaBTC") { return ("ViaBTC", "viabtc") }
+    if bytes_contains_ascii(cb_sig, "f2pool") || bytes_contains_ascii(cb_sig, "F2Pool") || bytes_contains_ascii(cb_sig, "七彩神仙鱼") { return ("F2Pool", "f2pool") }
+    if bytes_contains_ascii(cb_sig, "MARA Pool") || bytes_contains_ascii(cb_sig, "MaraPool") { return ("MARA Pool", "marapool") }
+    if bytes_contains_ascii(cb_sig, "SpiderPool") { return ("SpiderPool", "spiderpool") }
+    if bytes_contains_ascii(cb_sig, "Luxor") { return ("Luxor", "luxor") }
+    if bytes_contains_ascii(cb_sig, "SECPOOL") { return ("SECPOOL", "secpool") }
+    if bytes_contains_ascii(cb_sig, "slush") || bytes_contains_ascii(cb_sig, "Braiins") { return ("Braiins Pool", "braiinspool") }
+    if bytes_contains_ascii(cb_sig, "SBICrypto") || bytes_contains_ascii(cb_sig, "SBI Crypto") { return ("SBI Crypto", "sbicrypto") }
+    if bytes_contains_ascii(cb_sig, "OCEAN.XYZ") || bytes_contains_ascii(cb_sig, "OCEAN") { return ("OCEAN", "ocean") }
+    if bytes_contains_ascii(cb_sig, "Binance") { return ("Binance Pool", "binancepool") }
+    if bytes_contains_ascii(cb_sig, "BTC.com") || bytes_contains_ascii(cb_sig, "BTC.COM") { return ("BTC.com", "btccom") }
+    if bytes_contains_ascii(cb_sig, "poolin") || bytes_contains_ascii(cb_sig, "Poolin") { return ("Poolin", "poolin") }
+    if bytes_contains_ascii(cb_sig, "ULTIMUS") { return ("ULTIMUSPOOL", "ultimuspool") }
+    if bytes_contains_ascii(cb_sig, "WhitePool") { return ("WhitePool", "whitepool") }
+    if bytes_contains_ascii(cb_sig, "BtcTools") || bytes_contains_ascii(cb_sig, "BTC.TOP") { return ("BTC.TOP", "btctop") }
+    if bytes_contains_ascii(cb_sig, "BitFury") || bytes_contains_ascii(cb_sig, "bitfury") { return ("BitFury", "bitfury") }
+    if bytes_contains_ascii(cb_sig, "EMCD") { return ("EMCDPool", "emcdpool") }
+    if bytes_contains_ascii(cb_sig, "Carbon Negative") || bytes_contains_ascii(cb_sig, "DMND") { return ("DEMAND", "demand") }
+    if bytes_contains_ascii(cb_sig, "ckpool") || bytes_contains_ascii(cb_sig, "solo.ckpool") { return ("Solo CK", "solock") }
+    if bytes_contains_ascii(cb_sig, "Public-Pool") { return ("Public Pool", "publicpool") }
+    ("Unknown", "unknown")
+}
+
 /// Formats an Esplora `/api/block/:hash` (or `/api/v1/blocks` with `include_extras=true`) JSON object.
 pub fn esplora_block_json(
     node: btc.bloodline.HeaderNode,
@@ -67,6 +111,22 @@ pub fn esplora_block_json(
     include_extras: bool,
     total_fees: i64,
     reward: i64,
+) -> str {
+    esplora_block_json_with_pool(node, mediantime, tx_count, size, weight, include_extras, total_fees, reward, "Unknown", "unknown")
+}
+
+/// Formats an Esplora `/api/block/:hash` or `/api/v1/block/:hash` JSON object with mining pool attribution.
+pub fn esplora_block_json_with_pool(
+    node: btc.bloodline.HeaderNode,
+    mediantime: u32,
+    tx_count: u64,
+    size: u64,
+    weight: u64,
+    include_extras: bool,
+    total_fees: i64,
+    reward: i64,
+    pool_name: str,
+    pool_slug: str,
 ) -> str {
     let id_hex = hash32_display_hex(node.hash)
     let mr_hex = hash32_display_hex(node.header.merkle_root)
@@ -84,7 +144,91 @@ pub fn esplora_block_json(
     let avg_fee: i64 = if tx_count > 1u64 { total_fees / (tx_count - 1u64).to_i64() } else { 0i64 }
     let avg_rate: i64 = if vsize > 0u64 { total_fees / vsize.to_i64() } else { 0i64 }
     let med_rate = avg_rate
-    "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff,\"extras\":{\"totalFees\":$total_fees,\"medianFee\":$med_rate,\"feeRange\":[$med_rate,$med_rate],\"reward\":$reward,\"pool\":{\"id\":0,\"name\":\"Unknown\",\"slug\":\"unknown\"},\"avgFee\":$avg_fee,\"avgFeeRate\":$avg_rate}}"
+    "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff,\"extras\":{\"totalFees\":$total_fees,\"medianFee\":$med_rate,\"feeRange\":[$med_rate,$med_rate],\"reward\":$reward,\"pool\":{\"id\":0,\"name\":\"$pool_name\",\"slug\":\"$pool_slug\"},\"avgFee\":$avg_fee,\"avgFeeRate\":$avg_rate}}"
+}
+
+/// Formats `GET /api/block/:hash/status` JSON (`{ in_best_chain, height, next_best }`).
+pub fn esplora_block_status_json(
+    in_best_chain: bool,
+    height: u32,
+    next_best_opt: Option<[u8; 32]>,
+) -> str {
+    if !in_best_chain {
+        return "{\"in_best_chain\":false}"
+    }
+    match next_best_opt {
+        .Some(nb) => {
+            let nb_hex = hash32_display_hex(nb)
+            "{\"in_best_chain\":true,\"height\":$height,\"next_best\":\"$nb_hex\"}"
+        },
+        .None => "{\"in_best_chain\":true,\"height\":$height,\"next_best\":null}",
+    }
+}
+
+/// Computes `GET /api/tx/:txid/merkle-proof` JSON (`{ block_height, merkle: [...], pos }`).
+pub fn esplora_merkle_proof_json(txids: [[u8; 32]], pos: u64, block_height: u32) -> str {
+    let level = Vec.with_capacity<[u8; 32]>(txids.len)
+    for h in txids { level.push(h) }
+    let idx = pos
+    let siblings = Vec.new<[u8; 32]>()
+    while level.len() > 1u64 {
+        let sib_idx = if (idx & 1u64) == 0u64 {
+            if idx + 1u64 < level.len() { idx + 1u64 } else { idx }
+        } else {
+            idx - 1u64
+        }
+        siblings.push(level[sib_idx])
+        let next = Vec.with_capacity<[u8; 32]>((level.len() + 1u64) / 2u64)
+        let i = 0u64
+        while i < level.len() {
+            let left = level[i]
+            let right = if i + 1u64 < level.len() { level[i + 1u64] } else { left }
+            let pair: [u8; 64] = [0u8; 64]
+            for k in 0u64..32u64 {
+                pair[k] = left[k]
+                pair[32u64 + k] = right[k]
+            }
+            let pv: [u8] = pair
+            next.push(btc.wire.sha256d(pv))
+            i = i + 2u64
+        }
+        level = move next
+        idx = idx >> 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(siblings.len() * 68u64 + 64u64)
+    let head = "{\"block_height\":$block_height,\"merkle\":["
+    out.push_bytes(std.bytes.of_str(head).view_of())
+    for i in 0u64..siblings.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let hx = hash32_display_hex(siblings[i])
+        let q = "\"$hx\""
+        out.push_bytes(std.bytes.of_str(q).view_of())
+    }
+    let tail = "],\"pos\":$pos}"
+    out.push_bytes(std.bytes.of_str(tail).view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "{}",
+    }
+}
+
+/// Formats `GET /api/v1/validate-address/:addr` JSON (used by `mempool-frontend` search bar).
+pub fn esplora_validate_address_json(addr: str, chain_id: btc.bloodline.ChainId) -> str {
+    let .Some(spk) = address_to_script_pubkey(addr, chain_id) else {
+        return "{\"isvalid\":false}"
+    }
+    let spk_v = spk.view_of()
+    let spk_hex = std.enc.hex_str(spk_v)
+    let spk_type = classify_esplora_spk_type(spk_v)
+    let is_script = if spk_type == "p2sh" || spk_type == "v0_p2wsh" { "true" } else { "false" }
+    let is_wit = spk_type == "v0_p2wpkh" || spk_type == "v0_p2wsh" || spk_type == "v1_p2tr"
+    if is_wit && spk_v.len >= 2u64 {
+        let wver = if spk_v[0u64] == 0x00u8 { 0u32 } else { (spk_v[0u64] - 0x50u8).to_u32() }
+        let wprog = std.enc.hex_str(spk_v[2u64..spk_v.len])
+        "{\"isvalid\":true,\"address\":\"$addr\",\"scriptPubKey\":\"$spk_hex\",\"isscript\":$is_script,\"iswitness\":true,\"witness_version\":$wver,\"witness_program\":\"$wprog\"}"
+    } else {
+        "{\"isvalid\":true,\"address\":\"$addr\",\"scriptPubKey\":\"$spk_hex\",\"isscript\":$is_script,\"iswitness\":false}"
+    }
 }
 
 /// Formats Esplora `status` JSON object for a transaction.
@@ -393,6 +537,109 @@ pub fn esplora_backend_info_json(chain_id: btc.bloodline.ChainId) -> str {
         _ => "testnet",
     }
     "{\"hostname\":\"bloodmoney\",\"gitCommit\":\"bloodmoney\",\"version\":\"0.1.0\",\"network\":\"$net\"}"
+}
+
+/// Formats `GET /api/v1/mining/difficulty-adjustments` directly from `HeaderChain`.
+/// Each entry is `[timestamp, height, difficulty, adjustment_pct]`.
+pub fn esplora_mining_difficulty_adjustments_json(
+    header_chain: btc.bloodline.HeaderChain,
+    max_epochs: u64,
+) -> str {
+    let tip_h = header_chain.tip_height()
+    let period = 2016u32
+    let last_epoch_h = (tip_h / period) * period
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(0x5bu8)
+    let wrote = 0u64
+    let cur_h = last_epoch_h
+    while wrote < max_epochs {
+        let idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - cur_h)
+        let n = header_chain.nodes[idx]
+        let diff = bits_to_difficulty_f64(n.header.bits)
+        let pct = 1.0
+        if cur_h >= period {
+            let prev_idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - (cur_h - period))
+            let prev_d = bits_to_difficulty_f64(header_chain.nodes[prev_idx].header.bits)
+            if prev_d > 0.0 {
+                pct = diff / prev_d
+            }
+        }
+        if wrote > 0u64 { out.push_byte(0x2cu8) }
+        let item = "[${n.header.time},${n.height},$diff,$pct]"
+        out.push_bytes(std.bytes.of_str(item).view_of())
+        wrote = wrote + 1u64
+        if cur_h < period { break }
+        cur_h = cur_h - period
+    }
+    out.push_byte(0x5du8)
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "[]",
+    }
+}
+
+/// Formats `GET /api/v1/mining/hashrate` directly from `HeaderChain` (daily samples of estimated network hashrate).
+pub fn esplora_mining_hashrate_json(
+    header_chain: btc.bloodline.HeaderChain,
+    max_days: u64,
+) -> str {
+    let tip_h = header_chain.tip_height()
+    let step = 144u32
+    let points = Vec.with_capacity<(u32, f64, u32, f64)>(max_days)
+    let cur_h = tip_h
+    let count = 0u64
+    while count < max_days {
+        let idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - cur_h)
+        let n = header_chain.nodes[idx]
+        let diff = bits_to_difficulty_f64(n.header.bits)
+        // Expected hashrate (H/s) = difficulty * 2^32 / 600
+        let hr = diff * 4294967296.0 / 600.0
+        points.push((n.header.time, hr, n.height, diff))
+        count = count + 1u64
+        if cur_h < step { break }
+        cur_h = cur_h - step
+    }
+    let cur_hr = if !points.is_empty() {
+        let (_, hr0, _, _) = points[0u64]
+        hr0
+    } else {
+        0.0
+    }
+    let cur_diff = if !points.is_empty() {
+        let (_, _, _, d0) = points[0u64]
+        d0
+    } else {
+        1.0
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_bytes(std.bytes.of_str("{\"hashrates\":[").view_of())
+    let pi = points.len()
+    let first = true
+    while pi > 0u64 {
+        pi = pi - 1u64
+        let (ts, hr, _, _) = points[pi]
+        if !first { out.push_byte(0x2cu8) }
+        first = false
+        let it = "{\"timestamp\":$ts,\"avgHashrate\":$hr}"
+        out.push_bytes(std.bytes.of_str(it).view_of())
+    }
+    out.push_bytes(std.bytes.of_str("],\"difficulty\":[").view_of())
+    let di = points.len()
+    let dfirst = true
+    while di > 0u64 {
+        di = di - 1u64
+        let (ts, _, h, d) = points[di]
+        if !dfirst { out.push_byte(0x2cu8) }
+        dfirst = false
+        let it = "{\"time\":$ts,\"difficulty\":$d,\"height\":$h,\"adjustment\":1}"
+        out.push_bytes(std.bytes.of_str(it).view_of())
+    }
+    let tail = "],\"currentHashrate\":$cur_hr,\"currentDifficulty\":$cur_diff}"
+    out.push_bytes(std.bytes.of_str(tail).view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "{\"hashrates\":[],\"difficulty\":[],\"currentHashrate\":0,\"currentDifficulty\":1}",
+    }
 }
 
 /// Formats `GET /api/v1/init-data` (and WebSocket initial snapshot) for `mempool-frontend`.

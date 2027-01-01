@@ -222,11 +222,12 @@ priv fn notify_esplora_if_some(
     mut esplora_opt: Option<EsploraServer>,
     header_chain: btc.bloodline.HeaderChain,
     mempool: btc.newblood.Mempool,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
     now_unix: u64,
     now_ns: u64,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Fs } {
     if std.mem.replace(mut esplora_opt, .None) is .Some(hsrv) {
-        hsrv.push_ws_update(header_chain, mempool, now_unix, now_ns)
+        hsrv.push_ws_update(header_chain, mempool, archive_opt, now_unix, now_ns)
         let prev = std.mem.replace(mut esplora_opt, .Some(move hsrv))
         if move prev is .Some(ps) { ps.close() }
     }
@@ -971,7 +972,7 @@ pub fn follow_tip_on_fds_full(
                             pass_touched.view_of(),
                         )
                         let tip_now_u = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                        notify_esplora_if_some(mut esplora_opt, header_chain, mempool, tip_now_u, std.sys.Clock.now())
+                        notify_esplora_if_some(mut esplora_opt, header_chain, mempool, archive_opt, tip_now_u, std.sys.Clock.now())
                     }
                 } else {
                     // Case 2: Competing heavier branch -> check if every block in the new branch has arrived.

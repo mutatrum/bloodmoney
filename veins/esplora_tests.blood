@@ -344,11 +344,55 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
 
         let r_init = http_exchange(listen_addr, "GET /api/v1/init-data HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
         assert std.text.contains(http_body_of(r_init), "\"mempoolInfo\":")
+        assert std.text.contains(http_body_of(r_init), "\"tx_count\":1")
 
-        // 6. WebSocket upgrade + `want` push
+        // 5b. Additional zero-index Esplora + mempool-frontend routes
+        let r_bst = http_exchange(listen_addr, "GET /api/block/$b1_hex/status HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_bst), "\"in_best_chain\":true")
+        assert std.text.contains(http_body_of(r_bst), "\"height\":1")
+
+        let r_btx0 = http_exchange(listen_addr, "GET /api/block/$b1_hex/txid/0 HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert http_body_of(r_btx0) == b1_tx_hex
+
+        let r_mpf = http_exchange(listen_addr, "GET /api/tx/$b1_tx_hex/merkle-proof HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_mpf), "\"block_height\":1")
+        assert std.text.contains(http_body_of(r_mpf), "\"pos\":0")
+
+        let r_osp0 = http_exchange(listen_addr, "GET /api/tx/$b1_tx_hex/outspend/0 HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert http_body_of(r_osp0) == "{\"spent\":false}"
+
+        let sh_hex = std.enc.hex_str(btc.bloodbank.electrum_scripthash(p2wpkh_spk.view_of()))
+        let r_sh = http_exchange(listen_addr, "GET /api/scripthash/$sh_hex HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_sh), "\"tx_count\":3")
+
+        let r_am = http_exchange(listen_addr, "GET /api/address/$miner_addr/txs/mempool HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert http_body_of(r_am) == "[]"
+
+        let r_va = http_exchange(listen_addr, "GET /api/v1/validate-address/$miner_addr HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_va), "\"isvalid\":true")
+        assert std.text.contains(http_body_of(r_va), "\"iswitness\":true")
+
+        let r_bulk = http_exchange(listen_addr, "GET /api/v1/blocks-bulk/1/3 HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_bulk), "\"height\":3")
+        assert std.text.contains(http_body_of(r_bulk), "\"height\":1")
+
+        let r_mda = http_exchange(listen_addr, "GET /api/v1/mining/difficulty-adjustments HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.starts_with(http_body_of(r_mda), "[[")
+
+        let r_mhr = http_exchange(listen_addr, "GET /api/v1/mining/hashrate/1m HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_mhr), "\"currentHashrate\":")
+
+        let r_st = http_exchange(listen_addr, "GET /status HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_st), "\"tip_height\":3")
+
+        // Pool attribution helper unit check
+        let (pn, ps) = identify_mining_pool(std.bytes.of_str("/Foundry USA Pool #dropgold/").view_of())
+        assert pn == "Foundry USA" && ps == "foundryusa"
+
+        // 6. WebSocket upgrade on `/` (nginx-proxied `/api/v1/ws`) + `want` push
         let ws_fd = std.sys.Net.connect(listen_addr, .None)?
         defer { let _ = try std.sys.Net.close(ws_fd) }
-        let ws_req = "GET /api/v1/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let ws_req = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         std.sys.Net.send(ws_fd, std.bytes.of_str(ws_req).view_of())?
         std.sys.Net.set_nonblocking(ws_fd, true)?
         let ws_buf = Vec.new<u8>()

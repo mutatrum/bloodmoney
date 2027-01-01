@@ -641,12 +641,17 @@ pub fn http_try_parse_request(buf: [u8]) -> Option<(HttpRequest, u64)> {
 /// Builds an HTTP/1.1 response with CORS headers and `Content-Length`.
 pub fn http_build_response(status: str, content_type: str, body: str) -> Vec<u8> {
     let body_b = std.bytes.of_str(body)
-    let blen = body_b.len()
+    http_build_binary_response(status, content_type, body_b.view_of())
+}
+
+/// Builds an HTTP/1.1 response with raw binary body bytes and CORS headers.
+pub fn http_build_binary_response(status: str, content_type: str, body: [u8]) -> Vec<u8> {
+    let blen = body.len
     let hdr = "HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: $blen\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: keep-alive\r\n\r\n"
     let hb = std.bytes.of_str(hdr)
     let out = std.bytes.Bytes.with_capacity(hb.len() + blen)
     out.push_bytes(hb.view_of())
-    out.push_bytes(body_b.view_of())
+    out.push_bytes(body)
     out.into_vec()
 }
 
