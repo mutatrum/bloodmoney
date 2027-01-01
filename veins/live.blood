@@ -1726,6 +1726,7 @@ pub fn follow_tip_on_fds_full(
                             (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
                         }
                         let is_missing_inp = false
+                        let is_fee_below_min = false
                         let accepted_opt: Option<[u8; 32]> = try {
                             .Some(mempool.accept_tx(tx.clone(), chainstate, sflags, tx_now_u64)?)
                         } catch {
@@ -1733,10 +1734,49 @@ pub fn follow_tip_on_fds_full(
                                 is_missing_inp = true
                                 .None
                             },
+                            btc.newblood.MempoolError.FeeBelowMin { .. } => {
+                                is_fee_below_min = true
+                                .None
+                            },
                             _ => .None,
+                        }
+                        let newly_admitted = Vec.new<[u8; 32]>()
+                        if is_fee_below_min && !tx.is_coinbase() {
+                            // Keep low-fee tx in BIP152 extra_txn ring buffer, and attempt opportunistic
+                            // 1-parent-1-child (1p1c) package acceptance if an orphan child spends it!
+                            let low_tid = tx.txid()
+                            mempool.record_extra_tx(tx.clone(), tx.wtxid())
+                            let pkg_i = 0u64
+                            while pkg_i < orphan_txs.len() {
+                                let (cand_child, _) = orphan_txs[pkg_i]
+                                let spends_low = false
+                                for cinp in cand_child.inputs {
+                                    if cinp.prevout.txid == low_tid {
+                                        spends_low = true
+                                        break
+                                    }
+                                }
+                                if !spends_low {
+                                    pkg_i = pkg_i + 1u64
+                                    continue
+                                }
+                                let pkg_ok: Option<([u8; 32], [u8; 32])> = try {
+                                    .Some(mempool.accept_package_1p1c(tx.clone(), cand_child.clone(), chainstate, sflags, tx_now_u64)?)
+                                } catch {
+                                    _ => .None,
+                                }
+                                if pkg_ok is .Some((ptid, ctid)) {
+                                    let _ = try orphan_txs.remove(pkg_i)
+                                    newly_admitted.push(ptid)
+                                    newly_admitted.push(ctid)
+                                    break
+                                }
+                                pkg_i = pkg_i + 1u64
+                            }
                         }
                         if is_missing_inp && !tx.is_coinbase() {
                             let otid = tx.txid()
+                            mempool.record_extra_tx(tx.clone(), tx.wtxid())
                             let dup_o = false
                             for (_, existing_tid) in orphan_txs {
                                 if existing_tid == otid {
@@ -1776,8 +1816,9 @@ pub fn follow_tip_on_fds_full(
                             }
                         }
                         if accepted_opt is .Some(first_txid) {
-                            let newly_admitted = Vec.new<[u8; 32]>()
                             newly_admitted.push(first_txid)
+                        }
+                        if !newly_admitted.is_empty() {
                             let q_idx = 0u64
                             while q_idx < newly_admitted.len() {
                                 let txid = newly_admitted[q_idx]

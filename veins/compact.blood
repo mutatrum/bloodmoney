@@ -323,9 +323,10 @@ pub fn begin_compact_reconstruct(
     }
     if sid_cursor != cb.short_ids.len() { return .None }
 
-    // 3. Scan `mempool.entries` once, hashing each `wtxid` with SipHash-2-4(k0, k1).
-    //    If two distinct mempool txs collide on the same short ID, clear the slot and request via `getblocktxn`.
-    if !sid_to_slot.is_empty() && !mempool.entries.is_empty() {
+    // 3. Scan `mempool.entries` (and `mempool.extra_txs` ring buffer of recently evicted/replaced/low-fee txs)
+    //    once, hashing each `wtxid` with SipHash-2-4(k0, k1).
+    //    If two distinct txs collide on the same short ID, clear the slot and request via `getblocktxn`.
+    if !sid_to_slot.is_empty() && (!mempool.entries.is_empty() || !mempool.extra_txs.is_empty()) {
         let (k0, k1) = compact_short_id_keys(cb.header.clone(), cb.nonce)
         for (_, me) in mempool.entries.entries() {
             let sid = compact_short_id(k0, k1, me.wtxid)
@@ -337,6 +338,17 @@ pub fn begin_compact_reconstruct(
                     let _ = sid_to_slot.remove(sid)
                 } else {
                     txs[slot] = .Some(me.tx.clone())
+                }
+            }
+        }
+        // Check `extra_txs` only for slots still missing after checking live mempool entries.
+        for (etx, ewtxid) in mempool.extra_txs {
+            let sid = compact_short_id(k0, k1, ewtxid)
+            if sid_to_slot.get_view(sid) is .Some(slot_v) {
+                let slot = slot_v
+                if txs[slot] is .None {
+                    txs[slot] = .Some(etx.clone())
+                    let _ = sid_to_slot.remove(sid)
                 }
             }
         }

@@ -4,6 +4,7 @@ namespace btc.newblood;
 
 pub const DEFAULT_MAX_MEMPOOL_BYTES: u64 = 300_000_000u64 // 300 MiB
 pub const DEFAULT_MIN_RELAY_FEERATE: u64 = 100u64        // 100 sat/kvB (0.1 sat/vB, matching Core v30)
+pub const DEFAULT_EXTRA_TXN_MAX: u64 = 1024u64           // BIP152 compact-block extra_txn ring buffer cap
 pub const MAX_ANCESTOR_COUNT: u64 = 25u64
 pub const MAX_DESCENDANT_COUNT: u64 = 25u64
 priv const MEMPOOL_MAGIC: [u8; 8] = [0x42u8, 0x4du8, 0x4du8, 0x50u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "BMMP0001"
@@ -71,6 +72,10 @@ pub struct Mempool {
     pub mempool_min_feerate: u64,
     pub full_rbf: bool,
     pub fee_estimator: FeeEstimator,
+    /// Bounded 1,024-entry ring buffer of recently RBF-replaced, evicted, or low-fee txs
+    /// used by BIP152 compact-block reconstruction (`veins/compact.blood`).
+    pub extra_txs: Vec<(btc.wire.Tx, [u8; 32])>,
+    pub extra_txs_next: u64,
 }
 
 pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
@@ -87,7 +92,21 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         mempool_min_feerate: min_r,
         full_rbf: true, // matches Bitcoin Core v28+ default (mempoolfullrbf=1)
         fee_estimator: FeeEstimator.new(),
+        extra_txs: Vec.new<(btc.wire.Tx, [u8; 32])>(),
+        extra_txs_next: 0u64,
     }
+}
+
+/// Records a recently evicted, RBF-replaced, or low-fee tx into the bounded 1,024-entry
+/// BIP152 `extra_txn` ring buffer (O(1) overwrite, ~0.5 to 1 MiB max RAM).
+pub fn Mempool.record_extra_tx(mut mp: Mempool, tx: btc.wire.Tx, wtxid: [u8; 32]) {
+    if mp.extra_txs.len() < DEFAULT_EXTRA_TXN_MAX {
+        mp.extra_txs.push((tx.clone(), wtxid))
+    } else {
+        let slot = mp.extra_txs_next % DEFAULT_EXTRA_TXN_MAX
+        mp.extra_txs[slot] = (tx.clone(), wtxid)
+    }
+    mp.extra_txs_next = mp.extra_txs_next + 1u64
 }
 
 /// O(1) lookup of all unconfirmed mempool transaction keys touching Electrum scripthash `sh`
@@ -374,7 +393,8 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
     affected
 }
 
-/// Removes `root_key` and all of its in-mempool descendants, recomputing stats on surviving ancestors.
+/// Removes `root_key` and all of its in-mempool descendants, recording evicted/replaced txs
+/// into `mp.extra_txs` for BIP152 compact-block reconstruction and recomputing surviving ancestors.
 priv fn remove_with_descendants(mut mp: Mempool, root_key: uint.U256) {
     let descs = collect_descendants(mp, root_key)
     let to_recompute = Vec.new<uint.U256>()
@@ -382,6 +402,9 @@ priv fn remove_with_descendants(mut mp: Mempool, root_key: uint.U256) {
     let i = descs.len()
     while i > 0u64 {
         i = i - 1u64
+        if mp.entries.get_view(descs[i]) is .Some(re) {
+            mp.record_extra_tx(re.tx.clone(), re.wtxid)
+        }
         let aff = remove_single_entry(mut mp, descs[i])
         for ak in aff {
             to_recompute.push(ak)
@@ -443,13 +466,74 @@ priv fn evict_to_limit(mut mp: Mempool) {
 }
 
 /// Validates and admits `tx` into `mp` against `chainstate.utxo` and existing in-mempool parents.
-/// Supports CPFP chains, BIP125 RBF, full script verification, and bounded-RAM eviction.
+/// Supports CPFP chains, full/BIP125 RBF, full script verification, and bounded-RAM eviction.
 pub fn Mempool.accept_tx(
     mut mp: Mempool,
     tx: btc.wire.Tx,
     chainstate: btc.pulse.ChainState,
     flags: btc.bloodtest.ScriptFlags,
     now_unix: u64,
+) -> [u8; 32] needs { btc.bloodtest.Sigs } fails { MempoolError } {
+    accept_tx_inner(mut mp, tx, chainstate, flags, now_unix, false)?
+}
+
+/// Opportunistic 1-parent-1-child (1p1c) package acceptance (Core v28+ parity):
+/// validates a low/zero-fee `parent` together with a fee-bumping `child` spending `parent`,
+/// requiring the combined package fee-rate `(parent.fee + child.fee) / (parent.vsize + child.vsize)`
+/// to meet `eff_min_rate`, and rolls back `parent` cleanly if `child` or package fee-rate fails.
+pub fn Mempool.accept_package_1p1c(
+    mut mp: Mempool,
+    parent: btc.wire.Tx,
+    child: btc.wire.Tx,
+    chainstate: btc.pulse.ChainState,
+    flags: btc.bloodtest.ScriptFlags,
+    now_unix: u64,
+) -> ([u8; 32], [u8; 32]) needs { btc.bloodtest.Sigs } fails { MempoolError } {
+    let p_txid = accept_tx_inner(mut mp, parent, chainstate, flags, now_unix, true)?
+    let p_key = uint.U256.from_le_bytes(p_txid)
+    let c_res = try accept_tx_inner(mut mp, child, chainstate, flags, now_unix, true)
+    let c_txid = match c_res {
+        .Ok(cid) => cid,
+        .Err(e) => {
+            remove_with_descendants(mut mp, p_key)
+            fail e
+        },
+    }
+    let c_key = uint.U256.from_le_bytes(c_txid)
+    let p_fee = 0i64
+    let p_vsize = 0u64
+    let c_fee = 0i64
+    let c_vsize = 0u64
+    if mp.entries.get_view(p_key) is .Some(pe) {
+        p_fee = pe.fee
+        p_vsize = pe.vsize
+    }
+    if mp.entries.get_view(c_key) is .Some(ce) {
+        c_fee = ce.fee
+        c_vsize = ce.vsize
+    }
+    let pkg_fee = p_fee + c_fee
+    let pkg_vsize = p_vsize + c_vsize
+    let eff_min_rate = if mp.mempool_min_feerate > mp.min_relay_feerate {
+        mp.mempool_min_feerate
+    } else {
+        mp.min_relay_feerate
+    }
+    let min_fee = min_fee_for_vsize(pkg_vsize, eff_min_rate)
+    if pkg_fee < min_fee {
+        remove_with_descendants(mut mp, p_key)
+        fail MempoolError.FeeBelowMin { fee: pkg_fee, min_fee }
+    }
+    (p_txid, c_txid)
+}
+
+priv fn accept_tx_inner(
+    mut mp: Mempool,
+    tx: btc.wire.Tx,
+    chainstate: btc.pulse.ChainState,
+    flags: btc.bloodtest.ScriptFlags,
+    now_unix: u64,
+    allow_zero_fee: bool,
 ) -> [u8; 32] needs { btc.bloodtest.Sigs } fails { MempoolError } {
     if tx.is_coinbase() {
         fail MempoolError.CoinbaseNotAllowed
@@ -583,7 +667,7 @@ pub fn Mempool.accept_tx(
         mp.min_relay_feerate
     }
     let min_fee = min_fee_for_vsize(vsize, eff_min_rate)
-    if fee < min_fee {
+    if !allow_zero_fee && fee < min_fee {
         fail MempoolError.FeeBelowMin { fee, min_fee }
     }
     if !replaced_keys.is_empty() {

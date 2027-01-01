@@ -364,5 +364,44 @@ test "Mempool scripthash_index tracks admit, spend, RBF, eviction, and block con
         let _ = tiny_mp.accept_tx(tx3, cs, flags, 4u64)?
         assert tiny_mp.txids_for_scripthash(out_sh_a).is_empty()
         assert tiny_mp.txids_for_scripthash(out_sh_b).len() == 1u64
+        // Evicted tx2 is preserved in extra_txs for BIP152 compact block reconstruction.
+        assert tiny_mp.extra_txs.len() >= 1u64
+    }
+}
+
+test "Mempool opportunistic 1p1c package acceptance and rollback" {
+    let flags = btc.bloodtest.ScriptFlags.genesis()
+    provide {
+        std.sys.MemFs,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let cs = btc.pulse.ChainState.open("mp_1p1c_utxo", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_height = 100u32
+
+        let op_p = seed_utxo(mut cs, 0x81u8, 100_000i64)
+        let mp = Mempool.new(10_000_000u64, 1_000u64)
+
+        // Zero-fee parent fails individual accept_tx with FeeBelowMin
+        let parent_tx = make_test_tx(op_p.txid, 0u32, 100_000i64, 0xffff_ffffu32)
+        let p_tid = parent_tx.txid()
+        let low_child = make_test_tx(p_tid, 0u32, 99_999i64, 0xffff_ffffu32)
+        let low_pkg_failed = try {
+            let _ = mp.accept_package_1p1c(parent_tx.clone(), low_child, cs, flags, 10u64)?
+            false
+        } catch {
+            MempoolError.FeeBelowMin { .. } => true,
+            _ => false,
+        }
+        assert low_pkg_failed
+        assert mp.len() == 0u64
+
+        // High-fee child paying for both parent and child succeeds atomically
+        let high_child = make_test_tx(p_tid, 0u32, 95_000i64, 0xffff_ffffu32)
+        let (admitted_p, admitted_c) = mp.accept_package_1p1c(parent_tx, high_child, cs, flags, 11u64)?
+        assert admitted_p == p_tid
+        assert mp.contains(admitted_p)
+        assert mp.contains(admitted_c)
+        assert mp.len() == 2u64
     }
 }
