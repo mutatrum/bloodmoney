@@ -845,8 +845,14 @@ priv fn run_p2p_downloader(
         cfg.batch_window
     }
     let max_reorder = base_per_peer_win * peers.len() * 2u64 + 64u64
+    let eff_arch_stage_budget = if cfg.stage_budget_bytes > 0u64 {
+        cfg.stage_budget_bytes
+    } else {
+        1_073_741_824u64 // 1 GiB default cap so staged blocks stay hot in RAM page cache
+    }
+    let arch_staged_bytes = 0u64
     let max_lookahead = if dl_archive_opt is .Some(_) {
-        16_384u64
+        2_048u64
     } else if stage_opt is .Some(_) {
         4_096u64
     } else {
@@ -901,6 +907,7 @@ priv fn run_p2p_downloader(
                     target_end,
                     batch_size,
                     mut reorder_bytes,
+                    mut arch_staged_bytes,
                     mut avg_blk_bytes,
                     chain_id,
                     encode_compact,
@@ -1202,7 +1209,11 @@ priv fn run_p2p_downloader(
         let refill_at = per_peer_win / 2u64
         let stage_full = match stage_opt {
             .Some(st_ref) => st_ref.stored_bytes >= st_ref.budget_bytes,
-            .None => false,
+            .None => if dl_archive_opt is .Some(_) {
+                arch_staged_bytes >= eff_arch_stage_budget
+            } else {
+                false
+            },
         }
         for i in 0u64..peers.len() {
             if !peers[i].alive { continue }
@@ -1458,6 +1469,8 @@ priv fn run_p2p_downloader(
                                     }
                                     let _ = raw_reorder.insert(bkey, move frame)
                                     reorder_bytes = reorder_bytes + add_len
+                                } else {
+                                    arch_staged_bytes = arch_staged_bytes + add_len
                                 }
                             } else if !(near_front && ram_has_room) && (stage_opt is .Some(_)) {
                                 let staged_ok = false
@@ -2481,6 +2494,7 @@ priv fn pop_decode_batch(
     target_end: u64,
     batch_size: u64,
     mut reorder_bytes: u64,
+    mut arch_staged_bytes: u64,
     mut avg_blk_bytes: u64,
     chain_id: btc.bloodline.ChainId,
     encode_compact: bool,
@@ -2501,7 +2515,10 @@ priv fn pop_decode_batch(
             }
             dl_archive_opt = .Some(move arch)
             match move loaded {
-                .Some(raw) => .Some(RawP2pFrame { command: "block", checksum: [0u8; 4], payload: move raw }),
+                .Some(raw) => {
+                    arch_staged_bytes = arch_staged_bytes.saturating_sub(raw.len())
+                    .Some(RawP2pFrame { command: "block", checksum: [0u8; 4], payload: move raw })
+                },
                 .None => .None,
             }
         } else if std.mem.replace(mut stage_opt, .None) is .Some(st) {
