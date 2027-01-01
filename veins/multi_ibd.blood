@@ -2273,27 +2273,37 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
-            // Stage C: run `ShIndex.index_block_ibd` (reusing precomputed txids, zero touched_seen)
-            // on the main thread so `ShIndex` hot-map allocations and `flush_hot_only()` frees stay
-            // in the same `std.rt` slab thread cache (avoiding cross-thread 1 MiB slab retention).
+            // Stage C: hash all output + spent-input scripthashes across the 16-block batch in
+            // parallel via `par_map`, then apply `ShIndex.index_block_ibd_prehashed` on the main
+            // thread so `ShIndex` hot-map allocations stay thread-local (avoiding `#2670`).
             if shindex_enabled {
                 if !pending_sh_compact.is_empty() && sh_compact_done.load(std.sync.Ordering.Acquire) != 0u64 {
                     await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
                     sh_compact_done.store(0u64, std.sync.Ordering.Release)
                 }
-                if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-                    let sync_err: Option<std.sys.IoError> = .None
-                    for bi in 0u64..prechecked_blocks.len() {
+                let sh_idxs = Vec.with_capacity<u64>(prechecked_blocks.len())
+                for bi in 0u64..prechecked_blocks.len() {
+                    sh_idxs.push(bi)
+                }
+                let prehashed_sh = std.tasks.par_map(
+                    sh_idxs.view_of(),
+                    { bi: u64 =>
                         let txids = Vec.with_capacity<[u8; 32]>(prechecked_blocks[bi].prechecks.len())
                         for p in prechecked_blocks[bi].prechecks {
                             txids.push(p.txid)
                         }
-                        match try si.index_block_ibd(
+                        btc.bloodbank.prehash_block_for_shindex(
                             prechecked_blocks[bi].block,
                             txids.view_of(),
                             sh_heights[bi],
                             sh_spent[bi].view_of(),
-                        ) {
+                        )
+                    },
+                )
+                if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                    let sync_err: Option<std.sys.IoError> = .None
+                    for ph in move prehashed_sh {
+                        match try si.index_block_ibd_prehashed(ph) {
                             .Ok(_) => {},
                             .Err(e) => {
                                 sync_err = .Some(e)
