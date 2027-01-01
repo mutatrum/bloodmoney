@@ -2749,6 +2749,8 @@ pub fn ibd_sync_multi_addrs(
             shindex_dir: cfg.shindex_dir.clone(),
             shindex_hot_limit: cfg.shindex_hot_limit,
             max_peers_cap: cfg.max_peers_cap,
+            stage_dir: cfg.stage_dir.clone(),
+            stage_budget_bytes: cfg.stage_budget_bytes,
             max_reconnects: cfg.max_reconnects,
         }
 
