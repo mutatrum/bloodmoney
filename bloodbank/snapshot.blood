@@ -550,6 +550,18 @@ pub fn import_txoutset_v2(
     resolve_meta: (SnapshotMetadata) -> Option<(u32, Option<[u8; 32]>)>,
     on_progress: (u64, u64, u64) -> (),
 ) -> SnapshotImportStats needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, StoreError, SnapshotError } {
+    import_txoutset_v2_with_shx(utxo_dir, network_magic, in_path, false, secp_ctx_raw, resolve_meta, on_progress)?
+}
+
+pub fn import_txoutset_v2_with_shx(
+    utxo_dir: str,
+    network_magic: [u8; 4],
+    in_path: str,
+    build_shx: bool,
+    secp_ctx_raw: u64,
+    resolve_meta: (SnapshotMetadata) -> Option<(u32, Option<[u8; 32]>)>,
+    on_progress: (u64, u64, u64) -> (),
+) -> SnapshotImportStats needs { std.sys.Fs, btc.bloodtest.SecpNative } fails { std.sys.IoError, StoreError, SnapshotError } {
     let open_path = if in_path == "-" { "/dev/stdin" } else { in_path }
     let fd = std.sys.Fs.open(open_path, std.sys.OpenHow.Read)?
     import_txoutset_v2_from_fd(
@@ -557,6 +569,7 @@ pub fn import_txoutset_v2(
         network_magic,
         move fd,
         false,
+        build_shx,
         secp_ctx_raw,
         resolve_meta,
         on_progress,
@@ -567,11 +580,14 @@ pub fn import_txoutset_v2(
 /// When `strip_http_hdr` is true (e.g. `unix://` listener), transparently accepts either raw
 /// snapshot bytes (`socat`/`nc -U`) or an HTTP `PUT`/`POST` upload (`curl --unix-socket ... -T`),
 /// replying `100 Continue` if requested and `200 OK` on successful commit.
+/// When `build_shx` is true, appends a 64-partition `SHX` live-UTXO scripthash index inside
+/// the `WSEG0005` segment (~1.75 GiB for 165.7M coins) in the same single pass.
 pub fn import_txoutset_v2_from_fd(
     utxo_dir: str,
     network_magic: [u8; 4],
     move fd: std.os.Fd,
     strip_http_hdr: bool,
+    build_shx: bool,
     secp_ctx_raw: u64,
     resolve_meta: (SnapshotMetadata) -> Option<(u32, Option<[u8; 32]>)>,
     on_progress: (u64, u64, u64) -> (),
@@ -701,10 +717,12 @@ pub fn import_txoutset_v2_from_fd(
     {
         let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move bin_fd)
-        let hdr_placeholder = std.bytes.Bytes.zeroed(SEG_V3_HEADER_LEN)
+        let hdr_placeholder = std.bytes.Bytes.zeroed(SEG_V5_HEADER_LEN)
         std.sys.Fs.write_all(bin_fd, hdr_placeholder.view_of())?
-        let bin_written = SEG_V3_HEADER_LEN
+        let bin_written = SEG_V5_HEADER_LEN
         let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES + 65_536u64)
+        let shx = UtxoShxBuilder.new(utxo_dir, seg_id, coins_count, build_shx)?
+        defer shx.cleanup()
 
         let group_outs = Vec.new<(u64, u64, Vec<u8>)>()
         let next_progress = 5_000_000u64
@@ -748,6 +766,9 @@ pub fn import_txoutset_v2_from_fd(
                 write_uvarint(mut bin_buf, vout)
                 write_uvarint(mut bin_buf, comp_amt)
                 write_compressed_script(mut bin_buf, btc.wire.ScriptBuf.from_slice(spk.view_of()))
+                if build_shx {
+                    shx.push_spk(spk.view_of(), rec_off)?
+                }
             }
             written_count = written_count + n_coins
             written_txs = written_txs + 1u64
@@ -852,7 +873,8 @@ pub fn import_txoutset_v2_from_fd(
                 write_buckets_chunked(bin_fd, buckets.view_of())?
             }
         }
-        write_v4_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset)?
+        let shx_off = shx.finish_and_append(bin_fd, buckets_offset + eff_buckets * 8u64)?
+        write_v5_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset, shx_off)?
     }
 
     std.sys.Fs.rename(bin_tmp, seg_bin_path(utxo_dir, seg_id))?

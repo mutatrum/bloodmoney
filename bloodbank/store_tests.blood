@@ -328,7 +328,7 @@ test "WSEG0003 groups multi-output txids into single records, handles partial sp
         }
         store.flush([3u8; 32], 500_001u32)?
         assert store.segments.len() == 1u64
-        assert store.segments[0u64].version == 4u8
+        assert store.segments[0u64].version == 5u8
         assert store.segments[0u64].count == 25u64
         // Only 2 distinct txids -> hash table is sized for 2 txids (32 buckets), NOT 25 outputs (64 buckets)!
         assert store.segments[0u64].num_buckets == 32u64
@@ -352,13 +352,13 @@ test "WSEG0003 groups multi-output txids into single records, handles partial sp
         store.flush([4u8; 32], 500_002u32)?
         store.compact()?
         assert store.segments.len() == 1u64
-        assert store.segments[0u64].version == 4u8
+        assert store.segments[0u64].version == 5u8
         assert store.segments[0u64].count == 10u64 // only the 10 odd vouts of tx 42 remain
 
         // Reload and verify surviving odd vouts hit and spent even vouts + tx 99 miss.
         let reloaded = GenUtxoStore.open("utxo_v3_grouped", 10_000u64)?
         defer reloaded.close()
-        assert reloaded.segments[0u64].version == 4u8
+        assert reloaded.segments[0u64].version == 5u8
         for v in 0u32..20u32 {
             let got = reloaded.get(make_outpoint(42u32, v))?
             if (v % 2u32) == 0u32 {
@@ -396,5 +396,78 @@ test "Bitcoin Core CompressAmount / DecompressAmount round-trips edge cases and 
     ]
     for amt in cases {
         assert decompress_amount(compress_amount(amt)) == amt
+    }
+}
+
+test "WSEG0005 trailing SHX index supports O(1) live UTXO lookup, hot overlay, spent filtering, reload, and compaction" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_wseg5_shx", 10_000u64)?
+        defer store.close()
+        store.build_shx = true
+
+        // Address A: 1 UTXO (inline 1-UTXO slot in SHX)
+        let spk_a = Vec.with_capacity<u8>(22u64)
+        spk_a.push(0x00u8)
+        spk_a.push(0x14u8)
+        for i in 0u64..20u64 { spk_a.push((0x11u64 + i).to_u8()) }
+        let sh_a = electrum_scripthash(spk_a.view_of())
+
+        // Address B: 3 UTXOs across 3 txs (delta-varint external postings slab in SHX)
+        let spk_b = Vec.with_capacity<u8>(22u64)
+        spk_b.push(0x00u8)
+        spk_b.push(0x14u8)
+        for i in 0u64..20u64 { spk_b.push((0x41u64 + i).to_u8()) }
+        let sh_b = electrum_scripthash(spk_b.view_of())
+
+        let op_a1 = make_outpoint(1u32, 0u32)
+        let op_b1 = make_outpoint(2u32, 0u32)
+        let op_b2 = make_outpoint(3u32, 1u32)
+        let op_b3 = make_outpoint(4u32, 0u32)
+
+        store.put(op_a1, UtxoEntry { value: 50_000i64, height: 10u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_a.view_of()) })
+        store.put(op_b1, UtxoEntry { value: 10_000i64, height: 10u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_b.view_of()) })
+        store.put(op_b2, UtxoEntry { value: 20_000i64, height: 11u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_b.view_of()) })
+        store.put(op_b3, UtxoEntry { value: 30_000i64, height: 12u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_b.view_of()) })
+        store.flush([1u8; 32], 12u32)?
+
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].version == 5u8
+        assert store.segments[0u64].shx_offset > 0u64
+
+        // Cold-segment O(1) lookup for inline A and multi-UTXO B
+        let .Some(ua) = store.get_utxos_by_scripthash(sh_a) else { assert false; return }
+        assert ua.len() == 1u64
+        assert ua[0u64].0 == op_a1 && ua[0u64].1.value == 50_000i64
+
+        let .Some(ub) = store.get_utxos_by_scripthash(sh_b) else { assert false; return }
+        assert ub.len() == 3u64
+        let sum_b = 0i64
+        for (_, e) in ub { sum_b = sum_b + e.value }
+        assert sum_b == 60_000i64
+
+        // Spend op_b2 in hot tier and add op_b4 in hot tier: hot overlay must filter op_b2 and include op_b4
+        let op_b4 = make_outpoint(5u32, 0u32)
+        store.spend(op_b2)?
+        store.put(op_b4, UtxoEntry { value: 40_000i64, height: 13u32, is_coinbase: false, script_pubkey: btc.wire.ScriptBuf.from_slice(spk_b.view_of()) })
+        let .Some(ub2) = store.get_utxos_by_scripthash(sh_b) else { assert false; return }
+        assert ub2.len() == 3u64
+        let sum_b2 = 0i64
+        for (_, e) in ub2 { sum_b2 = sum_b2 + e.value }
+        assert sum_b2 == 80_000i64 // 10k + 30k + 40k (20k spent!)
+
+        // Flush segment 2 + compact_all -> verify WSEG0005 SHX survives compaction and reload
+        store.flush([2u8; 32], 13u32)?
+        store.compact_all()?
+        assert store.segments.len() == 1u64
+        assert store.segments[0u64].version == 5u8
+        assert store.segments[0u64].shx_offset > 0u64
+
+        let reloaded = GenUtxoStore.open("utxo_wseg5_shx", 10_000u64)?
+        defer reloaded.close()
+        let .Some(ub3) = reloaded.get_utxos_by_scripthash(sh_b) else { assert false; return }
+        assert ub3.len() == 3u64
+        let sum_b3 = 0i64
+        for (_, e) in ub3 { sum_b3 = sum_b3 + e.value }
+        assert sum_b3 == 80_000i64
     }
 }

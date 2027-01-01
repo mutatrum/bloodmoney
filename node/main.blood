@@ -364,6 +364,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         header_chain.save_to_file(headers_path)?
                         let active_path = header_chain.active_path_hashes()
                         let lt0 = std.sys.Clock.now()
+                        let want_shx_import = match std.sys.Env.var("BLOODMONEY_UTXO_SHX") {
+                            .Some(v) => v == "1" || v == "true",
+                            .None => {
+                                let has_el = match std.sys.Env.var("BLOODMONEY_ELECTRUM_TCP") { .Some(s) => s.len > 0u64, .None => false }
+                                let has_http = match std.sys.Env.var("BLOODMONEY_HTTP_TCP") { .Some(s) => s.len > 0u64, .None => false }
+                                has_el || has_http
+                            },
+                        }
                         let load_res: Option<btc.bloodbank.SnapshotImportStats> = provide { btc.bloodtest.SecpNative } {
                             let ctx = match try btc.bloodtest.SecpContext.open() {
                                 .Ok(c) => c,
@@ -395,6 +403,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                         params.magic,
                                         move cfd,
                                         true,
+                                        want_shx_import,
                                         ctx.handle(),
                                         { meta: btc.bloodbank.SnapshotMetadata =>
                                             let found_h: Option<u32> = .None
@@ -436,10 +445,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                         },
                                     )?
                                 } else {
-                                    btc.bloodbank.import_txoutset_v2(
+                                    btc.bloodbank.import_txoutset_v2_with_shx(
                                         utxo_dir,
                                         params.magic,
                                         load_path,
+                                        want_shx_import,
                                         ctx.handle(),
                                         { meta: btc.bloodbank.SnapshotMetadata =>
                                             let found_h: Option<u32> = .None
@@ -941,6 +951,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             if cs.utxo.hot_limit > 50_000u64 {
                                 cs.utxo.hot_limit = 50_000u64
                             }
+                            cs.utxo.build_shx = enable_electrum || enable_http
                             let live_shindex_hot = if shindex_hot_limit > 100_000u64 { 100_000u64 } else { shindex_hot_limit }
                             let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_electrum || enable_http {
                                 try {

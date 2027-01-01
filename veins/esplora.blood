@@ -1455,6 +1455,57 @@ pub fn EsploraServer.handle_http_request(
             return
         }
 
+        // O(1) <1ms WSEG0005 SHX fast path for /utxo (works in Mode 1 pruned/utxo.dat with zero
+        // ShIndex/BlockArchive AND handles 100k-tx mega-addresses without scanning historical blocks!).
+        if action == "utxo" {
+            if chainstate.utxo.get_utxos_by_scripthash(sh) is .Some(live_utxos) {
+                let out = std.bytes.Bytes.with_capacity(1024u64)
+                out.push_byte(0x5bu8)
+                let wrote = 0u64
+                for (op, entry) in live_utxos {
+                    if mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .Some(_) {
+                        continue
+                    }
+                    if wrote > 0u64 { out.push_byte(0x2cu8) }
+                    let th = hash32_display_hex(op.txid)
+                    let bh_hex = match block_hash_at_height(header_chain, entry.height) {
+                        .Some(bh) => hash32_display_hex(bh),
+                        .None => "",
+                    }
+                    let btime = match block_hash_at_height(header_chain, entry.height) {
+                        .Some(bh) => match header_chain.index.get_view(uint.U256.from_le_bytes(bh)) {
+                            .Some(ni) => header_chain.nodes[ni].header.time,
+                            .None => 0u32,
+                        },
+                        .None => 0u32,
+                    }
+                    let st = esplora_tx_status_json(true, entry.height, bh_hex, btime)
+                    let item = "{\"txid\":\"$th\",\"vout\":${op.vout},\"status\":$st,\"value\":${entry.value}}"
+                    out.push_bytes(std.bytes.of_str(item).view_of())
+                    wrote = wrote + 1u64
+                }
+                for (mtx, mtid, _) in mp_txs {
+                    for vi in 0u64..mtx.outputs.len() {
+                        if btc.bloodbank.electrum_scripthash(mtx.outputs[vi].script_pubkey.view_of()) == sh {
+                            let op = btc.wire.OutPoint { txid: mtid, vout: vi.to_u32() }
+                            if mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .Some(_) {
+                                continue
+                            }
+                            if wrote > 0u64 { out.push_byte(0x2cu8) }
+                            let th = hash32_display_hex(mtid)
+                            let item = "{\"txid\":\"$th\",\"vout\":$vi,\"status\":{\"confirmed\":false},\"value\":${mtx.outputs[vi].value}}"
+                            out.push_bytes(std.bytes.of_str(item).view_of())
+                            wrote = wrote + 1u64
+                        }
+                    }
+                }
+                out.push_byte(0x5du8)
+                let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+                return
+            }
+        }
+
         let .Some(si) = shindex_opt else {
             queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Address index disabled").view_of())
             return

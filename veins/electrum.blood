@@ -1226,6 +1226,48 @@ priv fn handle_electrum_req_obj(
         let .Some(sh) = parse_display_hash32(sh_hex) else {
             return (.None, .Some(json_err(id_json, -32602i32, "invalid scripthash")), false)
         }
+        // O(1) <1ms WSEG0005 SHX fast path (works in Mode 1 pruned/utxo.dat with zero ShIndex
+        // or BlockArchive, and answers 100k-tx mega-addresses without scanning historical blocks!).
+        if chainstate.utxo.get_utxos_by_scripthash(sh) is .Some(live_utxos) {
+            let utxos = Vec.new<(str, u32, i64, i64)>()
+            for (op, entry) in live_utxos {
+                if mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .Some(_) {
+                    continue
+                }
+                utxos.push((hash32_display_hex(op.txid), op.vout, entry.height.to_i64(), entry.value))
+            }
+            for tk in mempool.txids_for_scripthash(sh) {
+                if mempool.entries.get_view(tk) is .Some(me) {
+                    for vi in 0u64..me.tx.outputs.len() {
+                        if btc.bloodbank.electrum_scripthash(me.tx.outputs[vi].script_pubkey.view_of()) == sh {
+                            let op = btc.wire.OutPoint { txid: me.txid, vout: vi.to_u32() }
+                            if mempool.spent_outpoints.get_view(btc.bloodbank.OutPointKey.from_outpoint(op)) is .None {
+                                utxos.push((hash32_display_hex(me.txid), vi.to_u32(), 0i64, me.tx.outputs[vi].value))
+                            }
+                        }
+                    }
+                }
+            }
+            if method == "blockchain.scripthash.get_balance" {
+                let conf = 0i64
+                let unconf = 0i64
+                for (_, _, h, val) in utxos {
+                    if h > 0i64 { conf = conf + val } else { unconf = unconf + val }
+                }
+                return (.None, .Some(json_ok(id_json, "{\"confirmed\":$conf,\"unconfirmed\":$unconf}")), false)
+            } else {
+                let arr = std.bytes.Bytes.new()
+                arr.push_byte(0x5bu8)
+                for i in 0u64..utxos.len() {
+                    if i > 0u64 { arr.push_byte(0x2cu8) }
+                    let (th, vout, h, val) = utxos[i]
+                    arr.push_bytes(std.bytes.of_str("{\"tx_hash\":\"$th\",\"tx_pos\":$vout,\"height\":$h,\"value\":$val}").view_of())
+                }
+                arr.push_byte(0x5du8)
+                let body = match try std.text.from_utf8(arr.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
+                return (.None, .Some(json_ok(id_json, body)), false)
+            }
+        }
         if lookup_limit > 0u64 {
             if shindex_opt is .Some(si) {
                 if si.get_scripthash_tx_count(sh) > lookup_limit {

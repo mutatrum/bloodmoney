@@ -6,8 +6,10 @@ namespace btc.bloodbank;
 
 priv const SEG_MAGIC_V3: [u8; 8] = [0x57u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x30u8, 0x33u8] // "WSEG0003"
 priv const SEG_MAGIC_V4: [u8; 8] = [0x57u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x30u8, 0x34u8] // "WSEG0004"
+priv const SEG_MAGIC_V5: [u8; 8] = [0x57u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x30u8, 0x35u8] // "WSEG0005"
 priv const MANIFEST_MAGIC: [u8; 8] = [0x57u8, 0x4du8, 0x41u8, 0x4eu8, 0x30u8, 0x30u8, 0x30u8, 0x31u8] // "WMAN0001"
 priv const SEG_V3_HEADER_LEN: u64 = 40u64 // 8 magic + 8 count + 8 num_buckets + 8 num_parts + 8 buckets_offset
+priv const SEG_V5_HEADER_LEN: u64 = 48u64 // v4 header + 8 shx_offset (0 when omitted)
 pub const MAX_COLD_SEGMENTS: u64 = 8u64
 
 @derive(Copy, std.Eq, std.Show)
@@ -76,6 +78,7 @@ pub enum HotDelta {
 /// spent bitset, and an optional in-RAM Bloom filter (non-base segments).
 /// - `version == 3` (`WSEG0003`): per-output `slot_idx: u32` + raw value varint (read-only, upgrades on compaction).
 /// - `version == 4` (`WSEG0004`): per-txid `base_slot: u32` (`slot = base_slot + i`) + Core `CompressAmount`.
+/// - `version == 5` (`WSEG0005`): `WSEG0004` + optional trailing 64-partition `SHX` live-UTXO scripthash index (`shx_offset`).
 pub linear struct ColdSegment {
     pub id: u64,
     pub version: u8,
@@ -87,6 +90,7 @@ pub linear struct ColdSegment {
     pub num_buckets: u64,
     pub num_parts: u64,
     pub buckets_offset: u64,
+    pub shx_offset: u64,
     pub map: std.ReadMap,
 }
 
@@ -133,7 +137,7 @@ priv fn create_dir_if_missing(dir: str) needs { std.sys.Fs } {
 pub fn ColdSegment.close_quiet(move seg: ColdSegment) {
     let ColdSegment {
         id, version, count, spent_count, spent_bits, bloom, bloom_mask,
-        num_buckets, num_parts, buckets_offset, map,
+        num_buckets, num_parts, buckets_offset, shx_offset, map,
     } = seg
     let _ = id
     let _ = version
@@ -145,6 +149,7 @@ pub fn ColdSegment.close_quiet(move seg: ColdSegment) {
     let _ = num_buckets
     let _ = num_parts
     let _ = buckets_offset
+    let _ = shx_offset
     close_map_quiet(move map)
 }
 
@@ -311,11 +316,11 @@ pub fn decompress_amount(x_in: u64) -> u64 {
     n
 }
 
-priv fn build_bloom_v4(buf: [u8], buckets_offset: u64, count: u64) -> (Vec<u8>, u64) fails { StoreError } {
+priv fn build_bloom_v4(buf: [u8], hdr_len: u64, buckets_offset: u64, count: u64) -> (Vec<u8>, u64) fails { StoreError } {
     let est_txs = if count > 100u64 { (count * 6u64) / 10u64 } else { count }
     let (bloom, mask) = bloom_alloc(est_txs)
     if bloom.is_empty() { return (bloom, 0u64) }
-    let cur = btc.wire.Cursor.at(SEG_V3_HEADER_LEN)
+    let cur = btc.wire.Cursor.at(hdr_len)
     while cur.offset < buckets_offset {
         if cur.offset + 36u64 > buckets_offset { fail StoreError.CorruptSegment }
         let tx_off = cur.offset
@@ -543,7 +548,7 @@ priv fn ColdSegment.lookup_v3_or_v4(seg: ColdSegment, key: OutPointKey) -> Optio
     let local = h & mask
     let key_tx = key.txid.to_le_bytes()
     let want_vout = key.vout.to_u64()
-    let is_v4 = seg.version == 4u8
+    let is_v4 = seg.version >= 4u8
 
     let step = 0u64
     while step < part_size {
@@ -632,7 +637,7 @@ priv fn ColdSegment.open_internal(
     let fd = std.sys.Fs.open(seg_bin_path(dir, id), std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let map = std.sys.Fs.mmap_ro_fd(fd)?
-    let (version, count, num_buckets, num_parts, buckets_offset) = {
+    let (version, count, num_buckets, num_parts, buckets_offset, shx_offset) = {
         let buf = map.view_of()
         if buf.len < SEG_V3_HEADER_LEN {
             close_map_quiet(move map)
@@ -640,11 +645,15 @@ priv fn ColdSegment.open_internal(
         }
         let is_v3 = true
         let is_v4 = true
+        let is_v5 = true
         for i in 0u64..8u64 {
             if buf[i] != SEG_MAGIC_V3[i] { is_v3 = false }
             if buf[i] != SEG_MAGIC_V4[i] { is_v4 = false }
+            if buf[i] != SEG_MAGIC_V5[i] { is_v5 = false }
         }
-        let ver = if is_v4 {
+        let ver = if is_v5 {
+            5u8
+        } else if is_v4 {
             4u8
         } else if is_v3 {
             3u8
@@ -652,15 +661,25 @@ priv fn ColdSegment.open_internal(
             close_map_quiet(move map)
             fail StoreError.CorruptSegment
         }
+        let min_hdr = if ver >= 5u8 { SEG_V5_HEADER_LEN } else { SEG_V3_HEADER_LEN }
+        if buf.len < min_hdr {
+            close_map_quiet(move map)
+            fail StoreError.CorruptSegment
+        }
         let c = read_u64_at(buf, 8u64)
         let nb = read_u64_at(buf, 16u64)
         let np = read_u64_at(buf, 24u64)
         let bo = read_u64_at(buf, 32u64)
-        if np == 0u64 || nb == 0u64 || (nb % np) != 0u64 || bo < SEG_V3_HEADER_LEN || bo + nb * 8u64 > buf.len {
+        let so = if ver >= 5u8 { read_u64_at(buf, 40u64) } else { 0u64 }
+        if np == 0u64 || nb == 0u64 || (nb % np) != 0u64 || bo < min_hdr || bo + nb * 8u64 > buf.len {
             close_map_quiet(move map)
             fail StoreError.CorruptSegment
         }
-        (ver, c, nb, np, bo)
+        if so > 0u64 && (so < bo + nb * 8u64 || so + UTXO_SHX_DIR_LEN > buf.len) {
+            close_map_quiet(move map)
+            fail StoreError.CorruptSegment
+        }
+        (ver, c, nb, np, bo, so)
     }
 
     let bits_raw = std.bytes.Bytes.new()
@@ -687,8 +706,9 @@ priv fn ColdSegment.open_internal(
         (prebuilt_bloom, prebuilt_mask)
     } else if build_bloom && count > 0u64 {
         advise_map_quiet(map, std.sys.AccessAdvice.Sequential)
-        let bm_res = if version == 4u8 {
-            try build_bloom_v4(map.view_of(), buckets_offset, count)
+        let bm_res = if version >= 4u8 {
+            let hdr_len = if version >= 5u8 { SEG_V5_HEADER_LEN } else { SEG_V3_HEADER_LEN }
+            try build_bloom_v4(map.view_of(), hdr_len, buckets_offset, count)
         } else {
             try build_bloom_v3(map.view_of(), buckets_offset, count)
         }
@@ -706,7 +726,7 @@ priv fn ColdSegment.open_internal(
     advise_map_quiet(map, std.sys.AccessAdvice.Random)
     ColdSegment {
         id, version, count, spent_count, spent_bits, bloom, bloom_mask,
-        num_buckets, num_parts, buckets_offset, map,
+        num_buckets, num_parts, buckets_offset, shx_offset, map,
     }
 }
 
@@ -770,31 +790,35 @@ priv fn write_buckets_chunked(dst_fd: std.os.Fd, buckets: [u64]) needs { std.sys
     flush_stream_buf(dst_fd, mut out)?
 }
 
-priv fn write_v4_header(
+priv fn write_v5_header(
     bin_fd: std.os.Fd,
     count: u64,
     num_buckets: u64,
     num_parts: u64,
     buckets_offset: u64,
+    shx_offset: u64,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let hdr = std.bytes.Bytes.with_capacity(SEG_V3_HEADER_LEN)
-    let mag: [u8] = SEG_MAGIC_V4
+    let hdr = std.bytes.Bytes.with_capacity(SEG_V5_HEADER_LEN)
+    let mag: [u8] = SEG_MAGIC_V5
     hdr.push_bytes(mag)
     hdr.push_u64_le(count)
     hdr.push_u64_le(num_buckets)
     hdr.push_u64_le(num_parts)
     hdr.push_u64_le(buckets_offset)
+    hdr.push_u64_le(shx_offset)
     let _ = std.sys.Fs.write_at(bin_fd, 0u64, hdr.view_of())?
 }
 
-/// Writes a brand-new `WSEG0004` per-txid grouped cold segment (stores `txid`, `base_slot: u32`,
+/// Writes a brand-new `WSEG0005` per-txid grouped cold segment (stores `txid`, `base_slot: u32`,
 /// and `height|coinbase` once per transaction, compresses amounts with Core `CompressAmount`,
-/// indexes hash table and Bloom filter by `txid`, single-pass record write).
+/// indexes hash table and Bloom filter by `txid`, and optionally appends a 64-partition `SHX`
+/// live-UTXO scripthash index when `build_shx` is true).
 priv fn write_cold_segment(
     dir: str,
     id: u64,
     mut items: Vec<KeyedEntry>,
     build_bloom: bool,
+    build_shx: bool,
 ) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let count = items.len()
     // Group outputs by txid in O(N) using index lists.
@@ -826,11 +850,13 @@ priv fn write_cold_segment(
         let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move bin_fd)
 
-        let zero_hdr = std.bytes.Bytes.zeroed(SEG_V3_HEADER_LEN)
+        let zero_hdr = std.bytes.Bytes.zeroed(SEG_V5_HEADER_LEN)
         std.sys.Fs.write_all(bin_fd, zero_hdr.view_of())?
-        let bin_written = SEG_V3_HEADER_LEN
+        let bin_written = SEG_V5_HEADER_LEN
         let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
         let next_slot = 0u64
+        let shx = UtxoShxBuilder.new(dir, id, count, build_shx)?
+        defer shx.cleanup()
 
         if num_parts == 1u64 {
             let buckets = Vec.with_capacity<u64>(num_buckets)
@@ -851,6 +877,9 @@ priv fn write_cold_segment(
                     write_uvarint(mut bin_buf, it.key.vout.to_u64())
                     write_uvarint(mut bin_buf, compress_amount(it.entry.value.to_u64()))
                     write_compressed_script(mut bin_buf, it.entry.script_pubkey)
+                    if build_shx {
+                        shx.push_spk(it.entry.script_pubkey.view_of(), rec_off)?
+                    }
                 }
                 next_slot = next_slot + idxs.len()
                 if bin_buf.len() >= STREAM_BUF_BYTES {
@@ -867,7 +896,8 @@ priv fn write_cold_segment(
             flush_stream_buf(bin_fd, mut bin_buf)?
             let buckets_offset = bin_written
             write_buckets_chunked(bin_fd, buckets.view_of())?
-            write_v4_header(bin_fd, count, num_buckets, 1u64, buckets_offset)?
+            let shx_off = shx.finish_and_append(bin_fd, buckets_offset + num_buckets * 8u64)?
+            write_v5_header(bin_fd, count, num_buckets, 1u64, buckets_offset, shx_off)?
         } else {
             let part_fds = Vec.new_linear<std.os.Fd>()
             defer { part_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) } }
@@ -893,6 +923,9 @@ priv fn write_cold_segment(
                     write_uvarint(mut bin_buf, it.key.vout.to_u64())
                     write_uvarint(mut bin_buf, compress_amount(it.entry.value.to_u64()))
                     write_compressed_script(mut bin_buf, it.entry.script_pubkey)
+                    if build_shx {
+                        shx.push_spk(it.entry.script_pubkey.view_of(), rec_off)?
+                    }
                 }
                 next_slot = next_slot + idxs.len()
                 if bin_buf.len() >= STREAM_BUF_BYTES {
@@ -947,7 +980,8 @@ priv fn write_cold_segment(
                 remove_file_quiet(ppath)
                 write_buckets_chunked(bin_fd, buckets.view_of())?
             }
-            write_v4_header(bin_fd, count, num_buckets, num_parts, buckets_offset)?
+            let shx_off = shx.finish_and_append(bin_fd, buckets_offset + num_buckets * 8u64)?
+            write_v5_header(bin_fd, count, num_buckets, num_parts, buckets_offset, shx_off)?
         }
     }
 
@@ -963,6 +997,7 @@ pub struct CompactionJob {
     pub dir: str,
     pub new_id: u64,
     pub source_ids: Vec<u64>,
+    pub build_shx: bool,
 }
 
 /// Completed background compaction output ready to be installed into `GenUtxoStore`.
@@ -1182,12 +1217,15 @@ pub linear struct GenUtxoStore {
     pub segments: Vec<ColdSegment>,
     pub compacting_ids: Vec<u64>,
     pub compaction_delta_log: Vec<(OutPointKey, bool)>,
+    /// When true (live mode with Electrum/Esplora enabled), newly written/compacted `WSEG0005`
+    /// segments include the trailing 64-partition `SHX` live-UTXO scripthash index.
+    pub build_shx: bool,
 }
 
 pub fn GenUtxoStore.close(move store: GenUtxoStore) {
     let GenUtxoStore {
         dir, tip_hash, tip_height, next_seg_id, hot_limit, hot_bytes, hot_bytes_limit, hot, segments,
-        compacting_ids, compaction_delta_log,
+        compacting_ids, compaction_delta_log, build_shx,
     } = store
     let _ = dir
     let _ = tip_hash
@@ -1199,6 +1237,7 @@ pub fn GenUtxoStore.close(move store: GenUtxoStore) {
     let _ = hot
     let _ = compacting_ids
     let _ = compaction_delta_log
+    let _ = build_shx
     segments.drain_with { move seg => seg.close_quiet() }
 }
 
@@ -1271,6 +1310,7 @@ pub fn GenUtxoStore.open(
                 segments: Vec.new_linear<ColdSegment>(),
                 compacting_ids: Vec.new<u64>(),
                 compaction_delta_log: Vec.new<(OutPointKey, bool)>(),
+                build_shx: false,
             }
         },
         .Ok(_) => {},
@@ -1326,7 +1366,58 @@ pub fn GenUtxoStore.open(
         segments,
         compacting_ids: Vec.new<u64>(),
         compaction_delta_log: Vec.new<(OutPointKey, bool)>(),
+        build_shx: false,
     }
+}
+
+/// Returns all live UTXOs matching Electrum scripthash `sh` directly from `WSEG0005` `SHX`
+/// cold segments + hot-tier overlay in O(1) (< 1 ms, zero block archive or `ShIndex` needed).
+/// Returns `.None` if any non-empty cold segment lacks an `SHX` section (e.g. legacy `WSEG0004`
+/// or IBD-flushed segment with `shx_offset == 0`).
+pub fn GenUtxoStore.get_utxos_by_scripthash(
+    store: GenUtxoStore,
+    sh: [u8; 32],
+) -> Option<Vec<(btc.wire.OutPoint, UtxoEntry)>> {
+    if !store.build_shx && store.segments.is_empty() {
+        return .None
+    }
+    for i in 0u64..store.segments.len() {
+        if store.segments[i].count > 0u64 && store.segments[i].shx_offset == 0u64 {
+            return .None
+        }
+    }
+    let cold_out = Vec.new<(btc.wire.OutPoint, UtxoEntry)>()
+    for i in 0u64..store.segments.len() {
+        store.segments[i].lookup_utxos_by_sh(sh, mut cold_out)
+    }
+    let out = Vec.with_capacity<(btc.wire.OutPoint, UtxoEntry)>(cold_out.len())
+    // Filter out cold UTXOs that were spent in the hot tier.
+    for (op, entry) in cold_out {
+        let k = OutPointKey.from_outpoint(op)
+        if store.hot.get_view(k) is .Some(d) {
+            if d is HotDelta.Spent { .. } { continue }
+        }
+        out.push((op, entry.clone()))
+    }
+    // Append any live un-flushed hot-tier UTXOs matching `sh`.
+    for s in 0u64..store.hot.shards.len() {
+        for (k, d) in store.hot.shards[s].entries() {
+            match d {
+                HotDelta.Put(e) => {
+                    if electrum_scripthash(e.script_pubkey.view_of()) == sh {
+                        out.push((k.to_outpoint(), e.clone()))
+                    }
+                },
+                HotDelta.Restore(e) => {
+                    if electrum_scripthash(e.script_pubkey.view_of()) == sh {
+                        out.push((k.to_outpoint(), e.clone()))
+                    }
+                },
+                HotDelta.Spent { .. } => {},
+            }
+        }
+    }
+    .Some(move out)
 }
 
 /// Looks up an unspent output in cold segments only (newest-to-oldest), returning
@@ -1342,7 +1433,7 @@ pub fn GenUtxoStore.get_cold_only_loc(
             if bit_is_set(store.segments[i].spent_bits.view_of(), slot) {
                 return .None
             }
-            let entry = if store.segments[i].version == 4u8 {
+            let entry = if store.segments[i].version >= 4u8 {
                 decode_v4_entry_at(store.segments[i].map.view_of(), hc, val_script_off)?
             } else {
                 decode_v3_entry_at(store.segments[i].map.view_of(), hc, val_script_off)?
@@ -1617,9 +1708,10 @@ priv fn merge_cold_segments_to_disk(
     new_id: u64,
     segments: [ColdSegment],
     start_seg: u64,
+    build_shx: bool,
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let never = std.sync.Atomic.new<u64>(0u64)
-    let (has_out, _) = merge_cold_segments_to_disk_cancellable(dir, new_id, segments, start_seg, never)?
+    let (has_out, _) = merge_cold_segments_to_disk_cancellable(dir, new_id, segments, start_seg, build_shx, never)?
     has_out
 }
 
@@ -1628,6 +1720,7 @@ priv fn merge_cold_segments_to_disk_cancellable(
     new_id: u64,
     segments: [ColdSegment],
     start_seg: u64,
+    build_shx: bool,
     cancel_flag: std.sync.Atomic<u64>,
 ) -> (bool, bool) needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     let live_total = 0u64
@@ -1649,10 +1742,12 @@ priv fn merge_cold_segments_to_disk_cancellable(
         let bin_fd = std.sys.Fs.open(bin_tmp, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close_quiet(move bin_fd)
 
-        let zero_hdr = std.bytes.Bytes.zeroed(SEG_V3_HEADER_LEN)
+        let zero_hdr = std.bytes.Bytes.zeroed(SEG_V5_HEADER_LEN)
         std.sys.Fs.write_all(bin_fd, zero_hdr.view_of())?
-        let bin_written = SEG_V3_HEADER_LEN
+        let bin_written = SEG_V5_HEADER_LEN
         let bin_buf = std.bytes.Bytes.with_capacity(STREAM_BUF_BYTES)
+        let shx = UtxoShxBuilder.new(dir, new_id, live_total, build_shx)?
+        defer shx.cleanup()
 
         let single_pairs = Vec.new<(u64, u64)>()
 
@@ -1677,9 +1772,10 @@ priv fn merge_cold_segments_to_disk_cancellable(
         while seg_i > start_seg && !cancelled {
             seg_i = seg_i - 1u64
             let buf = segments[seg_i].map.view_of()
-            let cur = btc.wire.Cursor.at(SEG_V3_HEADER_LEN)
+            let seg_hdr_len = if segments[seg_i].version >= 5u8 { SEG_V5_HEADER_LEN } else { SEG_V3_HEADER_LEN }
+            let cur = btc.wire.Cursor.at(seg_hdr_len)
             let end_off = segments[seg_i].buckets_offset
-            let is_v4 = segments[seg_i].version == 4u8
+            let is_v4 = segments[seg_i].version >= 4u8
             while cur.offset < end_off {
                 scan_ticks = scan_ticks + 1u64
                 if (scan_ticks & 16_383u64) == 0u64 && cancel_flag.load(std.sync.Ordering.Acquire) != 0u64 {
@@ -1716,6 +1812,12 @@ priv fn merge_cold_segments_to_disk_cancellable(
                         for (vout_u64, vs_start, vs_end) in live_slices {
                             write_uvarint(mut bin_buf, vout_u64)
                             bin_buf.push_bytes(buf[vs_start..vs_end])
+                            if build_shx {
+                                let sc = btc.wire.Cursor.at(vs_start)
+                                let _ = read_uvarint(buf, mut sc)?
+                                let spk = read_compressed_script(buf, mut sc)?
+                                shx.push_spk(spk.view_of(), rec_off)?
+                            }
                         }
                         written_count = written_count + live_slices.len()
                         if bin_buf.len() >= STREAM_BUF_BYTES {
@@ -1763,6 +1865,11 @@ priv fn merge_cold_segments_to_disk_cancellable(
                             write_uvarint(mut bin_buf, vout_u64)
                             write_uvarint(mut bin_buf, compress_amount(val_u64))
                             bin_buf.push_bytes(buf[sc_start..sc_end])
+                            if build_shx {
+                                let sc = btc.wire.Cursor.at(sc_start)
+                                let spk = read_compressed_script(buf, mut sc)?
+                                shx.push_spk(spk.view_of(), rec_off)?
+                            }
                         }
                         written_count = written_count + live_v3.len()
                         if bin_buf.len() >= STREAM_BUF_BYTES {
@@ -1860,7 +1967,8 @@ priv fn merge_cold_segments_to_disk_cancellable(
             }
         }
         if !cancelled {
-            write_v4_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset)?
+            let shx_off = shx.finish_and_append(bin_fd, buckets_offset + eff_buckets * 8u64)?
+            write_v5_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset, shx_off)?
         }
         }
     }
@@ -1886,8 +1994,9 @@ priv fn merge_cold_segments(
     new_id: u64,
     segments: [ColdSegment],
     start_seg: u64,
+    build_shx: bool,
 ) -> Option<ColdSegment> needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
-    if !merge_cold_segments_to_disk(dir, new_id, segments, start_seg)? {
+    if !merge_cold_segments_to_disk(dir, new_id, segments, start_seg, build_shx)? {
         return .None
     }
     .Some(ColdSegment.open(dir, new_id, start_seg > 0u64)?)
@@ -1915,7 +2024,7 @@ pub fn run_compaction_job_cancellable(
         advise_map_quiet(seg.map, std.sys.AccessAdvice.Sequential)
         segs.push_linear(move seg)
     }
-    let (has_output, cancelled) = merge_cold_segments_to_disk_cancellable(job.dir, job.new_id, segs.view_of(), 0u64, cancel_flag)?
+    let (has_output, cancelled) = merge_cold_segments_to_disk_cancellable(job.dir, job.new_id, segs.view_of(), 0u64, job.build_shx, cancel_flag)?
     for i in 0u64..segs.len() {
         advise_map_quiet(segs[i].map, std.sys.AccessAdvice.DontNeed)
     }
@@ -2002,7 +2111,7 @@ priv fn GenUtxoStore.compact_from(mut store: GenUtxoStore, start_seg: u64) needs
 
     let new_id = store.next_seg_id
     store.next_seg_id = store.next_seg_id + 1u64
-    let merged_opt = merge_cold_segments(store.dir, new_id, store.segments.view_of(), start_seg)?
+    let merged_opt = merge_cold_segments(store.dir, new_id, store.segments.view_of(), start_seg, store.build_shx)?
 
     let old_segs = std.mem.replace(mut store.segments, Vec.new_linear<ColdSegment>())
     let obsolete_ids = Vec.new<u64>()
@@ -2237,7 +2346,7 @@ pub fn GenUtxoStore.flush_defer_compact(
         let seg_id = store.next_seg_id
         store.next_seg_id = store.next_seg_id + 1u64
         let build_bloom = prev_seg_count > 0u64
-        let seg = write_cold_segment(store.dir, seg_id, mut new_puts, build_bloom)?
+        let seg = write_cold_segment(store.dir, seg_id, mut new_puts, build_bloom, store.build_shx)?
         store.segments.push_linear(move seg)
     }
     new_puts.clear()
@@ -2273,6 +2382,7 @@ pub fn GenUtxoStore.flush_defer_compact(
             dir: store.dir.clone(),
             new_id,
             source_ids,
+            build_shx: store.build_shx,
         })
     }
 
@@ -2326,7 +2436,8 @@ pub fn GenUtxoStore.collect_live_bucket(
         let buf = store.segments[seg_i].map.view_of()
         let ver = store.segments[seg_i].version
         let end_off = store.segments[seg_i].buckets_offset
-        let cur = btc.wire.Cursor { offset: SEG_V3_HEADER_LEN }
+        let seg_hdr_len = if ver >= 5u8 { SEG_V5_HEADER_LEN } else { SEG_V3_HEADER_LEN }
+        let cur = btc.wire.Cursor { offset: seg_hdr_len }
         while cur.offset < end_off {
             if cur.offset + 32u64 > end_off { fail StoreError.CorruptSegment }
             let tx_start = cur.offset

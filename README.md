@@ -4,7 +4,7 @@ A Bitcoin full node focused on Initial Block Download (IBD), written in [Blood](
 
 ## Status
 
-Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`66/66` workspace tests passing on `blood 0.0.25`), live-validated on Bitcoin mainnet from **genesis to tip (`981,752`)** (`160.9M` live UTXOs compacted into a single **12.0 GB** `WSEG0004` segment) with full `libsecp256k1` script validation (`verify_scripts=true`, `assumevalid=0`), sustaining `12,000` to `25,000+ tx/s` across 6 cores (~80% of CPU cycles inside `libsecp256k1` per `perf`), plus live `testnet5` Stratum Local mining and Sparrow Wallet Electrum 1.4 serving on Raspberry Pi 5 (`aarch64`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
+Full IBD, archival, mempool, Stratum Local mining, Electrum 1.4, and Esplora / `mempool.space` frontend node (`83/83` workspace tests passing on `blood 0.0.30`), live-validated on Bitcoin mainnet from **genesis to tip (`982,640+`)** (`165.7M` live UTXOs in **~11 to 13 GiB** `WSEG0005`, full archival + `SHSEG004` running live on both x86_64 and Raspberry Pi 5 `aarch64`), plus `1m 51s` cold-start AssumeUTXO import (`mainnet-965000-utxos.dat`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
 
 ## Architecture
 
@@ -13,21 +13,21 @@ Full IBD, archival, mempool, Stratum Local mining, and Electrum 1.4 node (`66/66
 - **Pure consensus core via Blood static services (`needs` / `provide`)**: `wire`, `bloodline`, and `bloodtest` declare zero I/O. `Coins` and `Sigs` are resolved statically at compile time, so the exact same node code runs deterministically in tests over `SimNet` + `MemFs` with zero dynamic dispatch.
 - **Staged ownership pipeline (no global `cs_main` lock)**: each mutable state (`HeaderChain`, P2P download scheduler, `ChainState`, `ShIndex`) has a single owner. Parallelism (`par_map` / `fork`) is strictly for pure or read-only stages: 8-block parallel P2P decode + Zstd + tx prechecks, 8-block parallel cold UTXO prefetching, pipelined `libsecp256k1` script verification, and background compactions.
 - **Custom generational `mmap` LSM storage (zero LevelDB/RocksDB)**:
-  - **UTXOs (`WSEG0004`)**: byte-tracked hot RAM map + immutable `mmap_ro_fd` partitioned open-addressed hash-indexed cold segments (per-txid grouped records, Core `CompressAmount` + compressed scripts, in-RAM spent bitsets + Bloom filters, constant-RAM background streaming compaction; **12.0 GB** for `160.9M` live mainnet UTXOs).
-  - **Blocks & Electrum (`SHSEG003`)**: Core-compatible `blkNNNNN.dat` with transparent per-block pure-Blood Zstd framing (`BLOODMONEY_ARCHIVE_ZSTD`, toggleable live), paired with a 64-partition constant-RAM streaming scripthash index (`block_spans.bin` binary search, zero `tx_locs` table), or **pruned + indexed** mode with Neutrino-style on-demand P2P fetches, era-matched decoy blocks, and a sparse Zstd disk cache.
-- **In-process services on one `epoll` loop**: mempool (`newblood`), native `bip-stratum-local` mining (`stone`), and Electrum 1.4 JSON-RPC (`veins`) read `ChainState` directly in-process with zero RPC polling or external indexer daemon.
+  - **UTXOs (`WSEG0005`)**: byte-tracked hot RAM map + immutable `mmap_ro_fd` partitioned open-addressed hash-indexed cold segments (per-txid grouped records, Core `CompressAmount` + compressed scripts, in-RAM spent bitsets + Bloom filters, cancellable background streaming compaction; **~11 GiB** base for `165.7M` live mainnet UTXOs), plus an optional trailing 64-partition **`SHX`** live-UTXO scripthash index (**~1.75 GiB**) for O(1) `< 1 ms` live balance/UTXO queries with zero block reads.
+  - **Blocks & Electrum (`BMB1` + `SHSEG004`)**: Core-compatible `blkNNNNN.dat` with selectable `BLOODMONEY_ARCHIVE_FORMAT=core|compact` (`BMB1` selective witness compression, ~23% smaller and 2.8x faster than raw Zstd), paired with dense radix-bucketed `SHSEG004` scripthash segments (~73 GiB for full mainnet history, zero-Map k-way merge compaction), or **pruned + indexed** mode with Neutrino-style on-demand P2P fetches and decoy blocks.
+- **In-process services on one `epoll` loop**: mempool (`newblood`, full-RBF + opportunistic 1p1c + 1,024-tx BIP152 `extra_txs`), native `bip-stratum-local` mining (`stone`), Electrum 1.4 JSON-RPC (`veins/electrum.blood`), and Esplora + `mempool.space` HTTP/1.1 + WebSocket backend (`veins/esplora.blood`) read `ChainState` directly in-process with zero RPC polling or external database.
 - **Opinionated IBD auto-tuning with steady-state tip down-tuning**: auto-sizes RAM to `25%` of Linux `MemAvailable` (`128..32768` MiB) with dynamic pressure throttling, auto-scales IBD peers (`8 -> 16`) from `raw_reorder` fill with 1-block unproven-peer probing and 60s slow-peer rotation, then re-tunes down to lean steady-state limits (`8` peers, `32` MiB `utxo.hot`, `100k` `shindex.hot`) upon reaching tip.
 
 ## Node modes & storage
 
-Two independent toggles (`BLOODMONEY_ARCHIVE` and `BLOODMONEY_ELECTRUM_TCP`) define four node roles. `BLOODMONEY_LOAD_UTXO` (AssumeUTXO) is an orthogonal fast-start accelerator that streams a Bitcoin Core `utxo.dat` snapshot (file or stdin pipe `-`) directly into `WSEG0004` on top of any mode.
+Two independent toggles (`BLOODMONEY_ARCHIVE` and `BLOODMONEY_ELECTRUM_TCP` / `BLOODMONEY_HTTP_TCP`) define four node roles. `BLOODMONEY_LOAD_UTXO` (AssumeUTXO: file, stdin `-`, or `unix://` socket) is an orthogonal fast-start accelerator that streams a Bitcoin Core `utxo.dat` snapshot directly into `WSEG0005` (~2 minutes) on top of any mode, optionally embedding the ~1.75 GiB `SHX` live-UTXO scripthash index so Mode 1 can serve instant spendable Electrum/Esplora UTXOs without `blocks/` or `shindex/`.
 
-| Mode | Role | Flags | Mainnet Disk | On Disk | Mining / Live / BIP152 | Electrum (Sparrow) |
+| Mode | Role | Flags | Mainnet Disk | On Disk | Mining / Live / BIP152 | Electrum & Esplora |
 |---|---|---|---|---|---|---|
-| **1. Pruned** *(default)* | Minimal mining / validating node | `ARCHIVE=0`, no Electrum | **~12 GiB** | `headers.bin`, `utxo/` (`WSEG0004`), `undo.bin` (32 blks) | Yes | Off |
-| **2. Pruned + Electrum** | Personal wallet + mining node | `ARCHIVE=0`, `ELECTRUM_TCP` | **~65 GiB** | Mode 1 + `shindex/` (`SHSEG003`) + sparse Zstd `blocks/` cache | Yes | Full history (on-demand P2P + decoys) |
-| **3. Archival** | Pure block seeder / archival relay | `ARCHIVE=1`, no Electrum | **~600 GiB** | Mode 1 + full Zstd `blocks/` | Yes + serves `getdata` | Off |
-| **4. Archival + Electrum** | Full sovereign node | `ARCHIVE=1`, `ELECTRUM_TCP` | **~660 GiB** | Mode 1 + full Zstd `blocks/` + `shindex/` | Yes + serves `getdata` | Full history (100% local, zero P2P) |
+| **1. Pruned** *(default)* | Minimal validating / mining / fast-start wallet node | `ARCHIVE=0`, optional `UTXO_SHX=1` (`utxo.dat` or genesis) | **~12 to 14 GiB** | `headers.bin`, `utxo/` (`WSEG0005` + optional `SHX`) | Yes | Off, or `< 1 ms` live balances & UTXOs via `WSEG0005` `SHX` (no spent history) |
+| **2. Pruned + Indexed** | Personal full-history wallet + mining node | `ARCHIVE=0`, `ELECTRUM_TCP` / `HTTP_TCP` | **~85 GiB** | Mode 1 + `shindex/` (`SHSEG004`) + sparse `blocks/` cache | Yes | Full history (on-demand P2P + decoys) + `< 1 ms` live UTXOs via `WSEG0005` `SHX` |
+| **3. Archival** | Pure block seeder / archival relay | `ARCHIVE=1`, no Electrum/HTTP | **~515 GiB** (`compact`) / **~720 GiB** (`core`) | Mode 1 + full `blocks/` (`BMB1` or `core`) | Yes + serves `getdata` | Off |
+| **4. Archival + Explorer** | Full sovereign node (`mempool-frontend` + Sparrow) | `ARCHIVE=1`, `ELECTRUM_TCP`, `HTTP_TCP` | **~590 GiB** (`compact`) / **~795 GiB** (`core`) | Mode 1 + full `blocks/` + `shindex/` (`SHSEG004`) | Yes + serves `getdata` | Full history (100% local) + `mempool.space` UI/WS + `< 1 ms` mega-address UTXOs |
 
 ## Workspace layout
 
@@ -45,7 +45,7 @@ Two independent toggles (`BLOODMONEY_ARCHIVE` and `BLOODMONEY_ELECTRUM_TCP`) def
 
 ## Build and test
 
-Requires Blood `0.0.25` (pinned in `workspace.blood`), Clang 18+, and `libsecp256k1.a` (e.g. from a local Bitcoin Core build).
+Requires Blood `0.0.30` (pinned in `workspace.blood`), Clang 18+, and `libsecp256k1.a` (e.g. from a local Bitcoin Core build).
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -84,20 +84,22 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_MIN_RELAY_FEERATE` | `100` (`0.1 sat/vB`) | Minimum mempool/relay fee rate in `sat/kvB` (matches Bitcoin Core v30 default) |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
 | `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/` and `shindex/`) |
-| `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist 128 MiB `blocks/blkNNNNN.dat` (Zstd-compressed by default) + `block_index.bin` and serve `getdata` |
-| `BLOODMONEY_ARCHIVE_ZSTD` | `1` (when archive enabled) | Set `0` to write uncompressed Bitcoin Core-format `blkNNNNN.dat` instead of per-block `std.compress.zstd` (safe to toggle `0`/`1` at any time without re-syncing; raw and Zstd blocks coexist transparently) |
+| `BLOODMONEY_ARCHIVE` | `0` | Set `1` to persist 128 MiB `blocks/blkNNNNN.dat` + `block_index.bin` and serve `getdata` |
+| `BLOODMONEY_ARCHIVE_FORMAT` | `compact` (when archive enabled) | `compact` (`BMB1` selective witness compression, ~23% smaller) or `core` (raw uncompressed Bitcoin Core `blkNNNNN.dat`); both coexist transparently |
 | `BLOODMONEY_FOLLOW` | `0` | Set `1` to stay connected after IBD, following live tip blocks and handling automatic reorgs |
-| `BLOODMONEY_COMPACT` | `0` | Set `1` to run offline full compaction into a single `WSEG0004` base segment and exit |
+| `BLOODMONEY_COMPACT` | `0` | Set `1` to run offline full compaction into a single `WSEG0005` base segment and exit |
 | `BLOODMONEY_DUMP_UTXO` | unset | Export live UTXO set to a Bitcoin Core-compatible `dumptxoutset` v2 (`utxo.dat`) file (printing `hash_serialized_3` and `MuHash3072`) and exit |
-| `BLOODMONEY_LOAD_UTXO` | unset | Stream-import a Bitcoin Core `dumptxoutset` v2 (`utxo.dat`) file or `-` (stdin pipe) directly into `WSEG0004` on a fresh datadir, verify `hash_serialized_3` against hardcoded AssumeUTXO params, and sync only delta blocks to tip |
+| `BLOODMONEY_LOAD_UTXO` | unset | Stream-import a Bitcoin Core `dumptxoutset` v2 (`utxo.dat`) file, `-` (stdin pipe), or `unix:///path/to/utxo.sock` (raw stream or `curl --unix-socket ... -T`) directly into `WSEG0005`, verify `hash_serialized_3`, and sync delta blocks to tip |
+| `BLOODMONEY_UTXO_SHX` | auto (`1` if Electrum/HTTP enabled) | Set `1` to embed the ~1.75 GiB 64-partition `SHX` live-UTXO scripthash index inside `WSEG0005` on snapshot import and live flushes/compactions |
 | `BLOODMONEY_LOAD_UTXO_UNSAFE` | `0` | Set `1` to allow `BLOODMONEY_LOAD_UTXO` with custom or regtest snapshots not in hardcoded AssumeUTXO params (still verifies header-chain membership) |
 | `BLOODMONEY_STRATUM_TCP` | unset | Bind Stratum Local Direct Framed TCP listener (e.g. `127.0.0.1:3332`) in follow mode |
 | `BLOODMONEY_STRATUM_UNIX` | unset | Bind Stratum Local Unix domain socket IPC path (e.g. `/tmp/bloodmoney-stratum.sock`) in follow mode |
 | `BLOODMONEY_STRATUM_PAYOUT` | unset | Hex-encoded coinbase payout `scriptPubKey` for Stratum Local templates |
-| `BLOODMONEY_ELECTRUM_TCP` | unset | Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. `0.0.0.0:50001`) in follow mode; enables `$datadir/shindex`. With `BLOODMONEY_ARCHIVE=0` (default), runs in **pruned + indexed** mode (~65 GB mainnet SSD) using on-demand P2P `getdata` + sparse Zstd `blocks/` cache; with `BLOODMONEY_ARCHIVE=1`, serves 100% locally from full Zstd `blocks/` (~615 GB) |
+| `BLOODMONEY_ELECTRUM_TCP` | unset | Bind built-in Electrum 1.4 JSON-RPC TCP server (e.g. `0.0.0.0:50001`) in follow mode |
+| `BLOODMONEY_HTTP_TCP` | unset | Bind built-in Esplora + `mempool.space` HTTP/1.1 + WebSocket (`/api/v1/ws` and `/`) backend (e.g. `0.0.0.0:8999`) in follow mode |
 | `BLOODMONEY_ELECTRUM_DECOYS` | `2` (pruned) / `0` (archival) | Neutrino-style era-matched decoy block fetches per on-demand P2P historical block lookup in pruned + indexed Electrum mode |
-| `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` | `5000` | Max confirmed txs per scripthash query (`0` = unlimited), protecting HDD reads and live latency on high-reuse addresses |
-| `BLOODMONEY_ASSUMEVALID` | `0` | `0` = verify all scripts (default); `64-char block hash` = skip scripts up to that active-chain ancestor (Core style); `height` = skip scripts `<= height`; `1` = skip IBD scripts (live tip blocks always verify) |
+| `BLOODMONEY_ELECTRUM_LOOKUP_LIMIT` | `5000` | Max confirmed txs per scripthash query (`0` = unlimited), protecting disk reads and live latency on high-reuse addresses |
+| `BLOODMONEY_ASSUMEVALID` | mainnet block `982,634` | Default mainnet hash `000000000000000000007ad0130c16ef4a99593e3a89fbc1b90c106c4a40454a`; set `0` for full script verification from genesis, `64-char hash` or `height` for custom cutoff, or `1` to skip IBD scripts (live tip blocks always verify) |
 | `BLOODMONEY_HEADERS_ONLY` | `0` | Set `1` to sync headers only |
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |
 | `BLOODMONEY_HOT_LIMIT` | unset | Optional entry-count override for `utxo.hot` (disables byte-budget mode) |

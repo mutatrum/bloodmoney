@@ -1,0 +1,431 @@
+/// Optional trailing 64-partition live-UTXO scripthash index (`SHX`) embedded inside `WSEG0005`
+/// cold segments (`utxo/seg_NNNNNN.bin`).
+///
+/// Layout starting at `shx_offset` (right after the `txid` hash buckets):
+/// - Partition directory: `64 * 16 = 1024` bytes (`(part_rel_off: u64, rec_count: u64)`).
+/// - Each non-empty partition `p = sh[0] & 63`:
+///   - Adaptive radix bucket directory: `[bbits: u32][(2^bbits + 1) * u32]`
+///   - `rec_count` sorted 20-byte records: `[sh_lo: u64][sh_hi: u32][payload: u64]`
+///     - `bit 63 == 0` (inline 1-UTXO, ~90% of addresses): `payload = group_off` (byte offset in segment)
+///     - `bit 63 == 1` (multi-UTXO): `bit 63 | ((rel_post_off & 0x7f_ffff_ffff) << 24) | (byte_len & 0xff_ffff)`
+///   - Postings slab: delta-varint encoded sorted unique `group_off: u64` offsets.
+///
+/// Footprint: ~1.75 GiB for all 165.7M live mainnet UTXOs (~11 B/UTXO, zero duplicate txids).
+namespace btc.bloodbank;
+
+priv const UTXO_SHX_PARTS: u64 = 64u64
+priv const UTXO_SHX_DIR_LEN: u64 = UTXO_SHX_PARTS * 16u64 // 1024 bytes
+priv const UTXO_SHX_REC_LEN: u64 = 20u64                  // 8 sh_lo + 4 sh_hi + 8 payload
+priv const UTXO_SHX_EXT_FLAG: u64 = 0x8000_0000_0000_0000u64
+priv const UTXO_SHX_MEM_CAP: u64 = 200_000u64             // <= 200k coins: pure in-RAM (zero temp files)
+
+/// Streaming accumulator for building a `WSEG0005` trailing `SHX` section in one pass
+/// while writing `WSEG0005` tx-groups (in-RAM for small flushes, 64 temp files for large snapshots).
+pub linear struct UtxoShxBuilder {
+    pub enabled: bool,
+    pub use_disk: bool,
+    pub dir: str,
+    pub seg_id: u64,
+    pub mem_parts: Vec<Vec<(u64, u32, u64)>>,
+    pub disk_fds: Vec<std.os.Fd>,
+    pub disk_bufs: Vec<std.bytes.Bytes>,
+    pub disk_counts: Vec<u64>,
+}
+
+pub fn UtxoShxBuilder.new(
+    dir: str,
+    seg_id: u64,
+    est_coins: u64,
+    enabled: bool,
+) -> UtxoShxBuilder needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !enabled {
+        return UtxoShxBuilder {
+            enabled: false,
+            use_disk: false,
+            dir: "",
+            seg_id,
+            mem_parts: Vec.new<Vec<(u64, u32, u64)>>(),
+            disk_fds: Vec.new_linear<std.os.Fd>(),
+            disk_bufs: Vec.new<std.bytes.Bytes>(),
+            disk_counts: Vec.new<u64>(),
+        }
+    }
+    let use_disk = est_coins > UTXO_SHX_MEM_CAP
+    let mem_parts = Vec.with_capacity<Vec<(u64, u32, u64)>>(if use_disk { 0u64 } else { UTXO_SHX_PARTS })
+    let disk_fds = Vec.new_linear<std.os.Fd>()
+    errdefer { disk_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) } }
+    let disk_bufs = Vec.with_capacity<std.bytes.Bytes>(if use_disk { UTXO_SHX_PARTS } else { 0u64 })
+    let disk_counts = Vec.with_capacity<u64>(if use_disk { UTXO_SHX_PARTS } else { 0u64 })
+    if !use_disk {
+        for _ in 0u64..UTXO_SHX_PARTS {
+            mem_parts.push(Vec.new<(u64, u32, u64)>())
+        }
+    } else {
+        for p in 0u64..UTXO_SHX_PARTS {
+            let pfd = std.sys.Fs.open("$dir/seg_${seg_id}.shx_p${p}.tmp", std.sys.OpenHow.Truncate)?
+            disk_fds.push_linear(move pfd)
+            disk_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
+            disk_counts.push(0u64)
+        }
+    }
+    UtxoShxBuilder {
+        enabled: true,
+        use_disk,
+        dir: dir.clone(),
+        seg_id,
+        mem_parts,
+        disk_fds,
+        disk_bufs,
+        disk_counts,
+    }
+}
+
+/// Closes any open temp partition files and unlinks them cleanly (safe on error or after finish).
+pub fn UtxoShxBuilder.cleanup(move b: UtxoShxBuilder) needs { std.sys.Fs } {
+    let UtxoShxBuilder { enabled, use_disk, dir, seg_id, mem_parts, disk_fds, disk_bufs, disk_counts } = b
+    let _ = enabled
+    let _ = mem_parts
+    let _ = disk_bufs
+    let _ = disk_counts
+    disk_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+    if use_disk {
+        for p in 0u64..UTXO_SHX_PARTS {
+            remove_file_quiet("$dir/seg_${seg_id}.shx_p${p}.tmp")
+        }
+    }
+}
+
+/// Records one live UTXO's `script_pubkey` pointing to its `WSEG0005` tx-group at `group_off`.
+pub fn UtxoShxBuilder.push_spk(
+    mut b: UtxoShxBuilder,
+    spk: [u8],
+    group_off: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !b.enabled { return }
+    if spk.len == 0u64 || spk[0u64] == 0x6au8 || spk.len > 10_000u64 { return }
+    let sh = electrum_scripthash(spk)
+    let sh_s: [u8] = sh
+    let p = (sh[0u64] & 63u8).to_u64()
+    let sh_lo = read_u64_at(sh_s, 0u64)
+    let sh_hi = read_u32_at(sh_s, 8u64)
+    if !b.use_disk {
+        b.mem_parts[p].push((sh_lo, sh_hi, group_off))
+    } else {
+        b.disk_counts[p] = b.disk_counts[p] + 1u64
+        b.disk_bufs[p].push_u64_le(sh_lo)
+        b.disk_bufs[p].push_u32_le(sh_hi)
+        b.disk_bufs[p].push_u64_le(group_off)
+        if b.disk_bufs[p].len() >= 65_536u64 {
+            let chunk = b.disk_bufs[p].view_of().to_vec()
+            b.disk_bufs[p].clear()
+            std.sys.Fs.write_all(b.disk_fds[p], chunk.view_of())?
+        }
+    }
+}
+
+priv fn shx_entry_lt(a: (u64, u32, u64), b: (u64, u32, u64)) -> bool {
+    let (alo, ahi, aoff) = a
+    let (blo, bhi, boff) = b
+    if alo != blo { return alo < blo }
+    if ahi != bhi { return ahi < bhi }
+    aoff < boff
+}
+
+priv fn shx_sift_down(mut a: Vec<(u64, u32, u64)>, start: u64, end: u64) {
+    let root = start
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= end { break }
+        let swap_i = root
+        if shx_entry_lt(a[swap_i], a[left]) {
+            swap_i = left
+        }
+        let right = left + 1u64
+        if right < end && shx_entry_lt(a[swap_i], a[right]) {
+            swap_i = right
+        }
+        if swap_i == root { break }
+        let tmp = a[root]
+        a[root] = a[swap_i]
+        a[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+/// In-place O(N log N) heapsort ascending by `(sh_lo, sh_hi, group_off)`.
+priv fn shx_heapsort(mut a: Vec<(u64, u32, u64)>) {
+    let n = a.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        shx_sift_down(mut a, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = a[0u64]
+        a[0u64] = a[end]
+        a[end] = tmp
+        shx_sift_down(mut a, 0u64, end)
+    }
+}
+
+priv fn choose_utxo_shx_bucket_bits(rec_count: u64) -> u64 {
+    if rec_count <= 256u64 { return 0u64 }
+    if rec_count <= 16_384u64 { return 8u64 }
+    if rec_count <= 262_144u64 { return 12u64 }
+    16u64
+}
+
+priv fn utxo_shx_bucket(sh_lo: u64, bbits: u64) -> u64 {
+    if bbits == 0u64 { return 0u64 }
+    sh_lo >> (64u64 - bbits)
+}
+
+/// Appends the complete 64-partition `SHX` section to `bin_fd` starting at `shx_offset`,
+/// cleans up temp files, and returns `shx_offset` (or `0` if `!b.enabled`).
+pub fn UtxoShxBuilder.finish_and_append(
+    mut b: UtxoShxBuilder,
+    bin_fd: std.os.Fd,
+    shx_offset: u64,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !b.enabled {
+        return 0u64
+    }
+    b.enabled = false
+
+    if b.use_disk {
+        for p in 0u64..UTXO_SHX_PARTS {
+            if !b.disk_bufs[p].is_empty() {
+                let chunk = b.disk_bufs[p].view_of().to_vec()
+                b.disk_bufs[p].clear()
+                std.sys.Fs.write_all(b.disk_fds[p], chunk.view_of())?
+            }
+        }
+    }
+    let old_fds = std.mem.replace(mut b.disk_fds, Vec.new_linear<std.os.Fd>())
+    old_fds.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+
+    // Write placeholder 1024-byte partition directory at `shx_offset`.
+    let dir_placeholder = std.bytes.Bytes.zeroed(UTXO_SHX_DIR_LEN)
+    std.sys.Fs.write_all(bin_fd, dir_placeholder.view_of())?
+    let rel_cursor = UTXO_SHX_DIR_LEN
+    let part_dir = Vec.with_capacity<(u64, u64)>(UTXO_SHX_PARTS)
+
+    let offs = Vec.with_capacity<u64>(16u64)
+    for p in 0u64..UTXO_SHX_PARTS {
+        let items = if !b.use_disk {
+            let v = b.mem_parts[p].clone()
+            b.mem_parts[p].clear()
+            v
+        } else {
+            let tmp_p = "${b.dir}/seg_${b.seg_id}.shx_p${p}.tmp"
+            let cnt = b.disk_counts[p]
+            let v = Vec.with_capacity<(u64, u32, u64)>(cnt)
+            if cnt > 0u64 {
+                let raw = std.bytes.Bytes.new()
+                std.sys.Fs.read_into(tmp_p, mut raw)?
+                let rv = raw.view_of()
+                let nrecs = rv.len / UTXO_SHX_REC_LEN
+                for ri in 0u64..nrecs {
+                    let base = ri * UTXO_SHX_REC_LEN
+                    v.push((read_u64_at(rv, base), read_u32_at(rv, base + 8u64), read_u64_at(rv, base + 12u64)))
+                }
+            }
+            remove_file_quiet(tmp_p)
+            v
+        }
+
+        if items.is_empty() {
+            part_dir.push((0u64, 0u64))
+            continue
+        }
+        shx_heapsort(mut items)
+
+        let out_recs = std.bytes.Bytes.with_capacity(items.len() * UTXO_SHX_REC_LEN)
+        let out_postings = std.bytes.Bytes.new()
+        let rec_count = 0u64
+        let i = 0u64
+        while i < items.len() {
+            let (lo, hi, first_off) = items[i]
+            offs.clear()
+            offs.push(first_off)
+            let j = i + 1u64
+            while j < items.len() {
+                let (jlo, jhi, joff) = items[j]
+                if jlo != lo || jhi != hi { break }
+                if joff != offs[offs.len() - 1u64] {
+                    offs.push(joff)
+                }
+                j = j + 1u64
+            }
+            let payload: u64 = if offs.len() == 1u64 && (offs[0u64] & UTXO_SHX_EXT_FLAG) == 0u64 {
+                offs[0u64]
+            } else {
+                let post_off = out_postings.len()
+                let prev = 0u64
+                for off in offs {
+                    write_uvarint(mut out_postings, off - prev)
+                    prev = off
+                }
+                let blen = out_postings.len() - post_off
+                UTXO_SHX_EXT_FLAG | ((post_off & 0x0000_007f_ffff_ffffu64) << 24u64) | (blen & 0x00ff_ffffu64)
+            }
+            out_recs.push_u64_le(lo)
+            out_recs.push_u32_le(hi)
+            out_recs.push_u64_le(payload)
+            rec_count = rec_count + 1u64
+            i = j
+        }
+
+        let bbits = choose_utxo_shx_bucket_bits(rec_count)
+        let nbuckets = 1u64 << bbits
+        let counts = Vec.with_capacity<u32>(nbuckets)
+        for _ in 0u64..nbuckets { counts.push(0u32) }
+        let rv = out_recs.view_of()
+        for ri in 0u64..rec_count {
+            let bk = utxo_shx_bucket(read_u64_at(rv, ri * UTXO_SHX_REC_LEN), bbits)
+            counts[bk] = counts[bk] + 1u32
+        }
+        let bdir_bytes = 4u64 + (nbuckets + 1u64) * 4u64
+        let bdir_buf = std.bytes.Bytes.with_capacity(bdir_bytes)
+        bdir_buf.push_u32_le(bbits.to_u32())
+        let acc = 0u32
+        for bk in 0u64..nbuckets {
+            bdir_buf.push_u32_le(acc)
+            acc = acc + counts[bk]
+        }
+        bdir_buf.push_u32_le(acc)
+
+        let part_start = rel_cursor
+        std.sys.Fs.write_all(bin_fd, bdir_buf.view_of())?
+        std.sys.Fs.write_all(bin_fd, rv)?
+        if !out_postings.is_empty() {
+            std.sys.Fs.write_all(bin_fd, out_postings.view_of())?
+        }
+        rel_cursor = rel_cursor + bdir_bytes + rv.len + out_postings.len()
+        part_dir.push((part_start, rec_count))
+    }
+
+    // Back-patch the 1024-byte partition directory at `shx_offset`.
+    let dir_buf = std.bytes.Bytes.with_capacity(UTXO_SHX_DIR_LEN)
+    for (poff, pcnt) in part_dir {
+        dir_buf.push_u64_le(poff)
+        dir_buf.push_u64_le(pcnt)
+    }
+    let _ = std.sys.Fs.write_at(bin_fd, shx_offset, dir_buf.view_of())?
+    shx_offset
+}
+
+/// O(1) mmap lookup of all live UTXOs matching Electrum scripthash `sh` inside a `WSEG0005`
+/// `ColdSegment` (`shx_offset > 0`). Filters out spent coins via `seg.spent_bits` and verifies
+/// full 32-byte `electrum_scripthash(script_pubkey) == sh` (zero 96-bit collisions).
+pub fn ColdSegment.lookup_utxos_by_sh(
+    seg: ColdSegment,
+    sh: [u8; 32],
+    mut out: Vec<(btc.wire.OutPoint, UtxoEntry)>,
+) {
+    if seg.shx_offset == 0u64 { return }
+    let buf = seg.map.view_of()
+    if seg.shx_offset + UTXO_SHX_DIR_LEN > buf.len { return }
+
+    let sh_s: [u8] = sh
+    let p = (sh[0u64] & 63u8).to_u64()
+    let target_lo = read_u64_at(sh_s, 0u64)
+    let target_hi = read_u32_at(sh_s, 8u64)
+
+    let dir_off = seg.shx_offset + p * 16u64
+    let part_rel = read_u64_at(buf, dir_off)
+    let rec_count = read_u64_at(buf, dir_off + 8u64)
+    if rec_count == 0u64 { return }
+
+    let p_abs = seg.shx_offset + part_rel
+    if p_abs + 4u64 > buf.len { return }
+    let bbits = read_u32_at(buf, p_abs).to_u64()
+    if bbits > 16u64 { return }
+    let nbuckets = 1u64 << bbits
+    let bdir_bytes = 4u64 + (nbuckets + 1u64) * 4u64
+    let recs_abs = p_abs + bdir_bytes
+    let post_abs = recs_abs + rec_count * UTXO_SHX_REC_LEN
+    if post_abs > buf.len { return }
+
+    let bk = utxo_shx_bucket(target_lo, bbits)
+    let lo_i = read_u32_at(buf, p_abs + 4u64 + bk * 4u64).to_u64()
+    let hi_i = read_u32_at(buf, p_abs + 4u64 + (bk + 1u64) * 4u64).to_u64()
+    if hi_i > rec_count { hi_i = rec_count }
+
+    // Binary search within the radix bucket.
+    let found_payload: Option<u64> = .None
+    let l = lo_i
+    let r = hi_i
+    while l < r {
+        let mid = l + (r - l) / 2u64
+        let roff = recs_abs + mid * UTXO_SHX_REC_LEN
+        let mlo = read_u64_at(buf, roff)
+        let mhi = read_u32_at(buf, roff + 8u64)
+        if mlo == target_lo && mhi == target_hi {
+            found_payload = .Some(read_u64_at(buf, roff + 12u64))
+            break
+        } else if mlo < target_lo || (mlo == target_lo && mhi < target_hi) {
+            l = mid + 1u64
+        } else {
+            r = mid
+        }
+    }
+    let .Some(payload) = found_payload else { return }
+
+    let group_offs = Vec.new<u64>()
+    if (payload & UTXO_SHX_EXT_FLAG) == 0u64 {
+        group_offs.push(payload)
+    } else {
+        let rel_post = (payload >> 24u64) & 0x0000_007f_ffff_ffffu64
+        let blen = payload & 0x00ff_ffffu64
+        let cur = btc.wire.Cursor.at(post_abs + rel_post)
+        let end = post_abs + rel_post + blen
+        if end > buf.len { return }
+        let acc = 0u64
+        while cur.offset < end {
+            let prev_off = cur.offset
+            let d = match try read_uvarint(buf, mut cur) {
+                .Ok(v) => v,
+                .Err(_) => break,
+            }
+            if cur.offset <= prev_off { break }
+            acc = acc + d
+            group_offs.push(acc)
+        }
+    }
+
+    // Read each candidate tx-group directly from `seg.map` and emit live matching outputs.
+    for goff in group_offs {
+        if goff + 36u64 > seg.buckets_offset { continue }
+        let txid: [u8; 32] = [0u8; 32]
+        for k in 0u64..32u64 { txid[k] = buf[goff + k] }
+        let base_slot = read_u32_at(buf, goff + 32u64).to_u64()
+        let cur = btc.wire.Cursor.at(goff + 36u64)
+        let hc = match try read_uvarint(buf, mut cur) { .Ok(v) => v, .Err(_) => continue }
+        let n_out = match try read_uvarint(buf, mut cur) { .Ok(v) => v, .Err(_) => continue }
+        let height = (hc >> 1u64).to_u32()
+        let is_coinbase = (hc & 1u64) != 0u64
+        for oi in 0u64..n_out {
+            let vout_u = match try read_uvarint(buf, mut cur) { .Ok(v) => v, .Err(_) => break }
+            let comp_amt = match try read_uvarint(buf, mut cur) { .Ok(v) => v, .Err(_) => break }
+            let spk = match try read_compressed_script(buf, mut cur) { .Ok(v) => v, .Err(_) => break }
+            let slot = base_slot + oi
+            if slot < seg.count && !bit_is_set(seg.spent_bits.view_of(), slot) {
+                if electrum_scripthash(spk.view_of()) == sh {
+                    out.push((
+                        btc.wire.OutPoint { txid, vout: vout_u.to_u32() },
+                        UtxoEntry {
+                            value: decompress_amount(comp_amt).to_i64(),
+                            height,
+                            is_coinbase,
+                            script_pubkey: move spk,
+                        },
+                    ))
+                }
+            }
+        }
+    }
+}
