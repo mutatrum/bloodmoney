@@ -732,9 +732,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
             }
+            let default_stage_mb = match read_mem_available_mb() {
+                .Some(avail_mb) => if avail_mb >= 24_576u64 {
+                    2048u64
+                } else if avail_mb >= 8_192u64 {
+                    512u64
+                } else {
+                    0u64
+                },
+                .None => 0u64,
+            }
             let stage_budget_bytes = match std.sys.Env.var("BLOODMONEY_STAGE_MB") {
-                .Some(s) => (std.num.parse_u64(s) ?? 4096u64) * 1_048_576u64,
-                .None => 4096u64 * 1_048_576u64,
+                .Some(s) => (std.num.parse_u64(s) ?? default_stage_mb) * 1_048_576u64,
+                .None => default_stage_mb * 1_048_576u64,
             }
             let stage_dir = if stage_budget_bytes > 0u64 { "$datadir/ibd_stage" } else { "" }
             let now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()

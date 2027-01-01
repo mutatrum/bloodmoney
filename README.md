@@ -107,7 +107,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_PROGRESS_EVERY` | `1000` | Progress log interval in blocks |
 | `BLOODMONEY_HOT_LIMIT` | unset | Optional entry-count override for `utxo.hot` (disables byte-budget mode) |
 | `BLOODMONEY_BATCH_WINDOW` | `0` (auto) | Optional fixed per-peer in-flight block window override (auto = up to 64 with disk staging) |
-| `BLOODMONEY_STAGE_MB` | `4096` (4 GiB) | Max rolling disk staging budget (MiB) in `$datadir/ibd_stage` for out-of-order IBD in pruned and `compact` modes (`0` disables rolling disk staging; `core` archival stages directly into `blocks/blkNNNNN.dat`) |
+| `BLOODMONEY_STAGE_MB` | auto (`0` <8 GiB, `512` 8-24 GiB, `2048` 24+ GiB) | Max rolling disk staging budget (MiB) in `$datadir/ibd_stage` for out-of-order IBD in pruned and `compact` modes (`0` disables rolling disk staging to protect page cache on 8 GiB hosts and SD cards; `core` archival stages directly into `blocks/blkNNNNN.dat`) |
 
 ## License
 
