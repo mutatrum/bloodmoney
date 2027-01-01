@@ -15,6 +15,7 @@ priv const ESPLORA_ADDR_SCAN_LIMIT: u64 = 5000u64
 @derive(Copy, std.Eq, std.Show)
 pub enum EsploraDiskKind {
     BlockSummary,
+    BlockSummaryTxs,
     BlockRaw,
     BlockTxids,
     BlockTxidAt,
@@ -97,6 +98,30 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
             let (tx_cnt, sz, wt, fees, reward, pool_n, pool_s) = quick_block_metrics(raw.view_of(), node.height)
             let body = esplora_block_json_with_pool(node, job.mediantime, tx_cnt, sz, wt, job.include_extras, fees, reward, pool_n, pool_s)
             make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.BlockSummaryTxs => {
+            let raw_opt = archive_get_quiet(job.archive, job.block_hash)
+            let .Some(raw) = raw_opt else {
+                return make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Block not found"))
+            }
+            if (try btc.wire.Block.decode_exact(raw.view_of())) is .Ok(blk) {
+                let out = std.bytes.Bytes.with_capacity(blk.txs.len() * 110u64 + 8u64)
+                out.push_byte(0x5bu8)
+                for i in 0u64..blk.txs.len() {
+                    if i > 0u64 { out.push_byte(0x2cu8) }
+                    let tx = blk.txs[i]
+                    let hx = hash32_display_hex(tx.txid())
+                    let vs = (tx.weight() + 3u64) / 4u64
+                    let val = 0i64
+                    for o in tx.outputs { val = val + o.value }
+                    let item = "{\"txid\":\"$hx\",\"fee\":0,\"vsize\":$vs,\"value\":$val}"
+                    out.push_bytes(std.bytes.of_str(item).view_of())
+                }
+                out.push_byte(0x5du8)
+                let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
+                return make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+            }
+            make_disk_resp(job.client_id, job.kind, http_build_response("500 Internal Server Error", "text/plain", "Decode error"))
         },
         EsploraDiskKind.BlockRaw => {
             let raw_opt = archive_get_quiet(job.archive, job.block_hash)
@@ -523,6 +548,7 @@ pub linear struct EsploraServer {
     pub next_client_id: u64,
     pub cached_mempool_blocks: str,
     pub cached_recent_blocks: str,
+    pub cached_tip_block: str,
     pub last_blocks_tip_h: u32,
     pub last_cache_ns: u64,
     pub last_ws_push_ns: u64,
@@ -541,6 +567,7 @@ pub fn EsploraServer.bind(addr: std.sys.SocketAddr) -> EsploraServer needs { std
         next_client_id: 1u64,
         cached_mempool_blocks: "[]",
         cached_recent_blocks: "[]",
+        cached_tip_block: "{}",
         last_blocks_tip_h: 0xffff_ffffu32,
         last_cache_ns: 0u64,
         last_ws_push_ns: 0u64,
@@ -557,6 +584,7 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
         next_client_id,
         cached_mempool_blocks,
         cached_recent_blocks,
+        cached_tip_block,
         last_blocks_tip_h,
         last_cache_ns,
         last_ws_push_ns,
@@ -567,6 +595,7 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
     let _ = next_client_id
     let _ = cached_mempool_blocks
     let _ = cached_recent_blocks
+    let _ = cached_tip_block
     let _ = last_blocks_tip_h
     let _ = last_cache_ns
     let _ = last_ws_push_ns
@@ -720,9 +749,9 @@ pub fn EsploraServer.refresh_caches(
     s.cached_mempool_blocks = esplora_mempool_blocks_json(mempool)
     let tip_h = header_chain.tip_height()
     if s.last_blocks_tip_h != tip_h {
-        let out = std.bytes.Bytes.with_capacity(4096u64)
+        let out = std.bytes.Bytes.with_capacity(6144u64)
         out.push_byte(0x5bu8)
-        let count = if tip_h.to_u64() + 1u64 < 10u64 { tip_h.to_u64() + 1u64 } else { 10u64 }
+        let count = if tip_h.to_u64() + 1u64 < 15u64 { tip_h.to_u64() + 1u64 } else { 15u64 }
         for i in 0u64..count {
             if i > 0u64 { out.push_byte(0x2cu8) }
             let idx = header_chain.ancestor_idx(header_chain.best_idx, i.to_u32())
@@ -743,6 +772,9 @@ pub fn EsploraServer.refresh_caches(
                 let sub = btc.bloodtest.block_subsidy(node.height, 210_000u32)
                 esplora_block_json(node, mtp, 0u64, 80u64, 320u64, true, 0i64, sub)
             }
+            if i == 0u64 {
+                s.cached_tip_block = item.clone()
+            }
             out.push_bytes(std.bytes.of_str(item).view_of())
         }
         out.push_byte(0x5du8)
@@ -753,7 +785,9 @@ pub fn EsploraServer.refresh_caches(
     s.last_mp_count = mempool.entries.len()
 }
 
-/// Pushes a live `mempool-frontend` WebSocket snapshot to all subscribed `/api/v1/ws` clients.
+/// Pushes a live `mempool-frontend` WebSocket update to all subscribed `/api/v1/ws` clients:
+/// when `is_new_block` is true, sends singular `"block": <tip>` (not repeating `"blocks"`);
+/// otherwise sends a lightweight mempool/fees tick without `"blocks"`.
 pub fn EsploraServer.push_ws_update(
     mut s: EsploraServer,
     header_chain: btc.bloodline.HeaderChain,
@@ -761,6 +795,7 @@ pub fn EsploraServer.push_ws_update(
     archive_opt: Option<btc.bloodbank.BlockArchive>,
     now_unix: u64,
     now_ns: u64,
+    is_new_block: bool,
 ) needs { std.sys.Fs } {
     s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
     let has_ws = false
@@ -771,7 +806,11 @@ pub fn EsploraServer.push_ws_update(
         }
     }
     if !has_ws { return }
-    let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+    let snap = if is_new_block {
+        esplora_ws_new_block_json(header_chain, mempool, now_unix, s.cached_tip_block, s.cached_mempool_blocks)
+    } else {
+        esplora_ws_mempool_tick_json(mempool, now_unix, s.cached_mempool_blocks)
+    }
     let frame = ws_encode_frame(1u8, std.bytes.of_str(snap).view_of())
     for i in 0u64..s.clients.len() {
         if s.clients[i].alive && s.clients[i].is_ws {
@@ -1016,7 +1055,7 @@ pub fn EsploraServer.handle_http_request(
             return
         }
         let span = (max_h - min_h).to_u64() + 1u64
-        let cap = if span > 10u64 { 10u64 } else { span }
+        let cap = if span > 25u64 { 25u64 } else { span }
         let nodes = Vec.with_capacity<(btc.bloodline.HeaderNode, u32)>(cap)
         let cur_idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - max_h)
         for _ in 0u64..cap {
@@ -1092,11 +1131,12 @@ pub fn EsploraServer.handle_http_request(
         } else {
             header_chain.tip_height()
         }
-        let nodes = Vec.with_capacity<(btc.bloodline.HeaderNode, u32)>(10u64)
+        let page_cnt = if is_v1 { 15u64 } else { 10u64 }
+        let nodes = Vec.with_capacity<(btc.bloodline.HeaderNode, u32)>(page_cnt)
         let tip_h = header_chain.tip_height()
         let start_idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - start_h)
         let cur_idx = start_idx
-        for _ in 0u64..10u64 {
+        for _ in 0u64..page_cnt {
             let n = header_chain.nodes[cur_idx]
             let n_h = n.height
             let n_parent = n.parent_idx
@@ -1188,6 +1228,8 @@ pub fn EsploraServer.handle_http_request(
         }
         let kind = if action == "" {
             EsploraDiskKind.BlockSummary
+        } else if action == "summary" {
+            EsploraDiskKind.BlockSummaryTxs
         } else if action == "raw" {
             EsploraDiskKind.BlockRaw
         } else if action == "txids" {
@@ -1708,10 +1750,10 @@ pub fn EsploraServer.poll_once(
         }
     }
 
-    // 3. Periodic ~3s WebSocket push when mempool count changed.
+    // 3. Periodic ~3s WebSocket mempool push when mempool count changed (no `"blocks"` repeat).
     if now_ns > s.last_ws_push_ns && (now_ns - s.last_ws_push_ns) >= 3_000_000_000u64 {
         if mempool.entries.len() != s.last_mp_count {
-            s.push_ws_update(header_chain, mempool, archive_opt, now_unix, now_ns)
+            s.push_ws_update(header_chain, mempool, archive_opt, now_unix, now_ns, false)
         }
     }
 

@@ -142,7 +142,7 @@ pub fn esplora_block_json_with_pool(
     }
     let vsize = (weight + 3u64) / 4u64
     let avg_fee: i64 = if tx_count > 1u64 { total_fees / (tx_count - 1u64).to_i64() } else { 0i64 }
-    let avg_rate: i64 = if vsize > 0u64 { total_fees / vsize.to_i64() } else { 0i64 }
+    let avg_rate: f64 = if vsize > 0u64 { total_fees.to_f64() / vsize.to_f64() } else { 0.0 }
     let med_rate = avg_rate
     "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff,\"extras\":{\"totalFees\":$total_fees,\"medianFee\":$med_rate,\"feeRange\":[$med_rate,$med_rate],\"reward\":$reward,\"pool\":{\"id\":0,\"name\":\"$pool_name\",\"slug\":\"$pool_slug\"},\"avgFee\":$avg_fee,\"avgFeeRate\":$avg_rate}}"
 }
@@ -736,4 +736,39 @@ pub fn esplora_init_data_json(
         tf = tf + e.fee
     }
     "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"transactions\":$txs_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j,\"backend\":\"esplora\",\"conversions\":{\"time\":$now_unix,\"USD\":0},\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
+}
+
+/// Formats a periodic ~3s WebSocket mempool update WITHOUT `"blocks"` so `mempool-frontend`
+/// does not duplicate/repeat historical blocks on every mempool tick.
+pub fn esplora_ws_mempool_tick_json(
+    mp: btc.newblood.Mempool,
+    now_unix: u64,
+    cached_mempool_blocks: str,
+) -> str {
+    let mp_j = esplora_mempool_info_json(mp)
+    let txs_j = esplora_mempool_recent_json(mp)
+    let fees_j = esplora_recommended_fees_json(mp)
+    let cnt = mp.entries.len()
+    let vs = 0u64
+    let tf = 0i64
+    for (_, e) in mp.entries.entries() {
+        vs = vs + e.vsize
+        tf = tf + e.fee
+    }
+    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"mempool-blocks\":$cached_mempool_blocks,\"transactions\":$txs_j,\"fees\":$fees_j,\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
+}
+
+/// Formats a WebSocket push on `TipChanged` with singular `"block": <tip_block>` (instead of
+/// repeating the `"blocks"` array) so `mempool-frontend` cleanly prepends the new block.
+pub fn esplora_ws_new_block_json(
+    header_chain: btc.bloodline.HeaderChain,
+    mp: btc.newblood.Mempool,
+    now_unix: u64,
+    tip_block_json: str,
+    cached_mempool_blocks: str,
+) -> str {
+    let mp_j = esplora_mempool_info_json(mp)
+    let da_j = esplora_difficulty_adjustment_json(header_chain, now_unix)
+    let fees_j = esplora_recommended_fees_json(mp)
+    "{\"block\":$tip_block_json,\"mempoolInfo\":$mp_j,\"mempool-blocks\":$cached_mempool_blocks,\"da\":$da_j,\"fees\":$fees_j,\"loadingIndicators\":{}}"
 }

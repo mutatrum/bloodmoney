@@ -354,6 +354,10 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
         let r_btx0 = http_exchange(listen_addr, "GET /api/block/$b1_hex/txid/0 HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
         assert http_body_of(r_btx0) == b1_tx_hex
 
+        let r_bsum = http_exchange(listen_addr, "GET /api/v1/block/$b1_hex/summary HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_bsum), b1_tx_hex)
+        assert std.text.contains(http_body_of(r_bsum), "\"vsize\":")
+
         let r_mpf = http_exchange(listen_addr, "GET /api/tx/$b1_tx_hex/merkle-proof HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
         assert std.text.contains(http_body_of(r_mpf), "\"block_height\":1")
         assert std.text.contains(http_body_of(r_mpf), "\"pos\":0")

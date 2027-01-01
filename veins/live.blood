@@ -227,7 +227,7 @@ priv fn notify_esplora_if_some(
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Fs } {
     if std.mem.replace(mut esplora_opt, .None) is .Some(hsrv) {
-        hsrv.push_ws_update(header_chain, mempool, archive_opt, now_unix, now_ns)
+        hsrv.push_ws_update(header_chain, mempool, archive_opt, now_unix, now_ns, true)
         let prev = std.mem.replace(mut esplora_opt, .Some(move hsrv))
         if move prev is .Some(ps) { ps.close() }
     }
