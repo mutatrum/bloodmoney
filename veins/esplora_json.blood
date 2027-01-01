@@ -460,11 +460,16 @@ pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
             idx = idx + 1u64
         }
         if blk_ntx == 0u64 { break }
-        let min_r = rates[rates.len() - 1u64]
+        let n_r = rates.len()
+        let min_r = rates[n_r - 1u64]
         let max_r = rates[0u64]
-        let med_r = rates[rates.len() / 2u64]
+        let p90 = rates[(n_r - 1u64) / 10u64]
+        let p75 = rates[(n_r - 1u64) / 4u64]
+        let med_r = rates[n_r / 2u64]
+        let p25 = rates[((n_r - 1u64) * 3u64) / 4u64]
+        let p10 = rates[((n_r - 1u64) * 9u64) / 10u64]
         if blk_n > 0u64 { out.push_byte(0x2cu8) }
-        let item = "{\"blockSize\":$blk_size,\"blockVSize\":$blk_vsize,\"nTx\":$blk_ntx,\"totalFees\":$blk_fees,\"medianFee\":$med_r,\"feeRange\":[$min_r,$med_r,$max_r]}"
+        let item = "{\"blockSize\":$blk_size,\"blockVSize\":$blk_vsize,\"nTx\":$blk_ntx,\"totalFees\":$blk_fees,\"medianFee\":$med_r,\"feeRange\":[$min_r,$p10,$p25,$med_r,$p75,$p90,$max_r]}"
         out.push_bytes(std.bytes.of_str(item).view_of())
         blk_n = blk_n + 1u64
     }
@@ -642,17 +647,40 @@ pub fn esplora_mining_hashrate_json(
     }
 }
 
-/// Formats `GET /api/v1/init-data` (and WebSocket initial snapshot) for `mempool-frontend`.
+/// Formats Bitcoin Core `getmempoolinfo`-shaped `mempoolInfo` object expected by `mempool-frontend`.
+pub fn esplora_mempool_info_json(mp: btc.newblood.Mempool) -> str {
+    let size = mp.entries.len()
+    let bytes = 0u64
+    let total_fee_sats = 0i64
+    for (_, e) in mp.entries.entries() {
+        bytes = bytes + e.vsize
+        total_fee_sats = total_fee_sats + e.fee
+    }
+    let total_fee_btc = total_fee_sats.to_f64() / 100_000_000.0
+    let min_fee_btc = mp.mempool_min_feerate.to_f64() / 100_000_000.0
+    let relay_fee_btc = mp.min_relay_feerate.to_f64() / 100_000_000.0
+    "{\"loaded\":true,\"size\":$size,\"bytes\":$bytes,\"usage\":${mp.total_bytes},\"total_fee\":$total_fee_btc,\"maxmempool\":${mp.max_bytes},\"mempoolminfee\":$min_fee_btc,\"minrelaytxfee\":$relay_fee_btc,\"incrementalrelayfee\":$relay_fee_btc,\"unbroadcastcount\":0,\"fullrbf\":true}"
+}
+
+/// Formats `GET /api/v1/init-data` (and WebSocket live snapshots) for `mempool-frontend`.
 pub fn esplora_init_data_json(
     header_chain: btc.bloodline.HeaderChain,
     mp: btc.newblood.Mempool,
     now_unix: u64,
     recent_blocks_json: str,
 ) -> str {
-    let mp_j = esplora_mempool_json(mp)
+    let mp_j = esplora_mempool_info_json(mp)
     let mb_j = esplora_mempool_blocks_json(mp)
+    let txs_j = esplora_mempool_recent_json(mp)
     let da_j = esplora_difficulty_adjustment_json(header_chain, now_unix)
     let fees_j = esplora_recommended_fees_json(mp)
     let bi_j = esplora_backend_info_json(header_chain.params.id)
-    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j}"
+    let cnt = mp.entries.len()
+    let vs = 0u64
+    let tf = 0i64
+    for (_, e) in mp.entries.entries() {
+        vs = vs + e.vsize
+        tf = tf + e.fee
+    }
+    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"transactions\":$txs_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j,\"conversions\":{\"time\":$now_unix,\"USD\":0},\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
 }
