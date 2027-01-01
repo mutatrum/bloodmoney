@@ -486,13 +486,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             cs.utxo.hot_bytes_limit = hot_bytes_limit
 
             let verify_scripts = true
-            let assumevalid_hash = ""
+            // Default mainnet assumevalid anchored to deeply buried block 982,634
+            // (override with BLOODMONEY_ASSUMEVALID=0 for full script verification from genesis).
+            let assumevalid_hash = match chain_id {
+                btc.bloodline.ChainId.Mainnet => "000000000000000000007ad0130c16ef4a99593e3a89fbc1b90c106c4a40454a",
+                _ => "",
+            }
             let assumevalid_height = 0u32
             if std.sys.Env.var("BLOODMONEY_ASSUMEVALID") is .Some(av_raw) {
                 if av_raw == "0" || av_raw == "false" || av_raw == "" {
                     verify_scripts = true
+                    assumevalid_hash = ""
+                    assumevalid_height = 0u32
                 } else if av_raw == "1" || av_raw == "true" {
                     verify_scripts = false
+                    assumevalid_hash = ""
+                    assumevalid_height = 0u32
                 } else if av_raw.len == 64u64 {
                     match try btc.wire.hash_from_display_hex(av_raw) {
                         .Ok(_) => assumevalid_hash = av_raw.clone(),
@@ -508,7 +517,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         _ => .None,
                     }
                     match parsed_h {
-                        .Some(h) => assumevalid_height = h.to_u32(),
+                        .Some(h) => {
+                            assumevalid_hash = ""
+                            assumevalid_height = h.to_u32()
+                        },
                         .None => {
                             std.sys.Stdio.write_out("Invalid BLOODMONEY_ASSUMEVALID value: $av_raw (expected 0, 1, height, or 64-char block hash)\n")?
                             return 1u8
