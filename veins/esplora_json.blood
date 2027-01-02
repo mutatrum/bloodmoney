@@ -245,16 +245,165 @@ pub fn esplora_tx_status_json(
     }
 }
 
+/// Disassembles raw Bitcoin script bytes into Esplora / `mempool-frontend` ASM format
+/// (`OP_0`, `OP_PUSHBYTES_1..75 <hex>`, `OP_PUSHDATA1/2/4 <hex>`, `OP_PUSHNUM_1..16`,
+/// `OP_DUP`, `OP_HASH160`, `OP_EQUAL`, `OP_EQUALVERIFY`, `OP_CHECKSIG`, `OP_RETURN`, etc.).
+pub fn script_to_asm(script: [u8]) -> str {
+    if script.len == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(script.len * 3u64 + 16u64)
+    let i = 0u64
+    let first = true
+    while i < script.len {
+        if !first { out.push_byte(0x20u8) }
+        first = false
+        let op = script[i]
+        i = i + 1u64
+        if op == 0x00u8 {
+            out.push_bytes(std.bytes.of_str("OP_0").view_of())
+        } else if op >= 0x01u8 && op <= 0x4bu8 {
+            let n = op.to_u64()
+            if i + n <= script.len {
+                let hx = std.enc.hex_str(script[i..(i + n)])
+                let tok = "OP_PUSHBYTES_$n $hx"
+                out.push_bytes(std.bytes.of_str(tok).view_of())
+                i = i + n
+            } else {
+                let rem = std.enc.hex_str(script[i..script.len])
+                let tok = "OP_PUSHBYTES_$n $rem"
+                out.push_bytes(std.bytes.of_str(tok).view_of())
+                i = script.len
+            }
+        } else if op == 0x4cu8 {
+            if i < script.len {
+                let n = script[i].to_u64()
+                i = i + 1u64
+                let end = if i + n <= script.len { i + n } else { script.len }
+                let hx = std.enc.hex_str(script[i..end])
+                let tok = "OP_PUSHDATA1 $hx"
+                out.push_bytes(std.bytes.of_str(tok).view_of())
+                i = end
+            } else {
+                out.push_bytes(std.bytes.of_str("OP_PUSHDATA1").view_of())
+            }
+        } else if op == 0x4du8 {
+            if i + 2u64 <= script.len {
+                let n = script[i].to_u64() | (script[i + 1u64].to_u64() << 8u64)
+                i = i + 2u64
+                let end = if i + n <= script.len { i + n } else { script.len }
+                let hx = std.enc.hex_str(script[i..end])
+                let tok = "OP_PUSHDATA2 $hx"
+                out.push_bytes(std.bytes.of_str(tok).view_of())
+                i = end
+            } else {
+                out.push_bytes(std.bytes.of_str("OP_PUSHDATA2").view_of())
+                i = script.len
+            }
+        } else if op == 0x4eu8 {
+            if i + 4u64 <= script.len {
+                let n = script[i].to_u64()
+                    | (script[i + 1u64].to_u64() << 8u64)
+                    | (script[i + 2u64].to_u64() << 16u64)
+                    | (script[i + 3u64].to_u64() << 24u64)
+                i = i + 4u64
+                let end = if i + n <= script.len { i + n } else { script.len }
+                let hx = std.enc.hex_str(script[i..end])
+                let tok = "OP_PUSHDATA4 $hx"
+                out.push_bytes(std.bytes.of_str(tok).view_of())
+                i = end
+            } else {
+                out.push_bytes(std.bytes.of_str("OP_PUSHDATA4").view_of())
+                i = script.len
+            }
+        } else if op == 0x4fu8 {
+            out.push_bytes(std.bytes.of_str("OP_PUSHNUM_NEG1").view_of())
+        } else if op >= 0x51u8 && op <= 0x60u8 {
+            let num = (op - 0x50u8).to_u64()
+            let tok = "OP_PUSHNUM_$num"
+            out.push_bytes(std.bytes.of_str(tok).view_of())
+        } else {
+            let name = match op {
+                0x61u8 => "OP_NOP",
+                0x63u8 => "OP_IF",
+                0x64u8 => "OP_NOTIF",
+                0x67u8 => "OP_ELSE",
+                0x68u8 => "OP_ENDIF",
+                0x69u8 => "OP_VERIFY",
+                0x6au8 => "OP_RETURN",
+                0x6bu8 => "OP_TOALTSTACK",
+                0x6cu8 => "OP_FROMALTSTACK",
+                0x6du8 => "OP_2DROP",
+                0x6eu8 => "OP_2DUP",
+                0x6fu8 => "OP_3DUP",
+                0x75u8 => "OP_DROP",
+                0x76u8 => "OP_DUP",
+                0x77u8 => "OP_NIP",
+                0x78u8 => "OP_OVER",
+                0x79u8 => "OP_PICK",
+                0x7au8 => "OP_ROLL",
+                0x7bu8 => "OP_ROT",
+                0x7cu8 => "OP_SWAP",
+                0x7du8 => "OP_TUCK",
+                0x82u8 => "OP_SIZE",
+                0x87u8 => "OP_EQUAL",
+                0x88u8 => "OP_EQUALVERIFY",
+                0x8bu8 => "OP_1ADD",
+                0x8cu8 => "OP_1SUB",
+                0x8fu8 => "OP_NEGATE",
+                0x90u8 => "OP_ABS",
+                0x91u8 => "OP_NOT",
+                0x92u8 => "OP_0NOTEQUAL",
+                0x93u8 => "OP_ADD",
+                0x94u8 => "OP_SUB",
+                0x9au8 => "OP_BOOLAND",
+                0x9bu8 => "OP_BOOLOR",
+                0x9cu8 => "OP_NUMEQUAL",
+                0x9du8 => "OP_NUMEQUALVERIFY",
+                0x9eu8 => "OP_NUMNOTEQUAL",
+                0x9fu8 => "OP_LESSTHAN",
+                0xa0u8 => "OP_GREATERTHAN",
+                0xa1u8 => "OP_LESSTHANOREQUAL",
+                0xa2u8 => "OP_GREATERTHANOREQUAL",
+                0xa3u8 => "OP_MIN",
+                0xa4u8 => "OP_MAX",
+                0xa5u8 => "OP_WITHIN",
+                0xa6u8 => "OP_RIPEMD160",
+                0xa7u8 => "OP_SHA1",
+                0xa8u8 => "OP_SHA256",
+                0xa9u8 => "OP_HASH160",
+                0xaau8 => "OP_HASH256",
+                0xabu8 => "OP_CODESEPARATOR",
+                0xacu8 => "OP_CHECKSIG",
+                0xadu8 => "OP_CHECKSIGVERIFY",
+                0xaeu8 => "OP_CHECKMULTISIG",
+                0xafu8 => "OP_CHECKMULTISIGVERIFY",
+                0xb1u8 => "OP_CLTV",
+                0xb2u8 => "OP_CSV",
+                0xbau8 => "OP_CHECKSIGADD",
+                _ => {
+                    let h = std.enc.hex_str([op])
+                    "OP_UNKNOWN_$h"
+                },
+            }
+            out.push_bytes(std.bytes.of_str(name).view_of())
+        }
+    }
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
 /// Formats a single `TxOut` as Esplora `vout` / `prevout` JSON.
 pub fn esplora_vout_json(outp: btc.wire.TxOut, chain_id: btc.bloodline.ChainId) -> str {
     let spk = outp.script_pubkey.view_of()
     let spk_hex = std.enc.hex_str(spk)
+    let spk_asm = script_to_asm(spk)
     let spk_type = classify_esplora_spk_type(spk)
     let addr_field = match script_pubkey_to_address(spk, chain_id) {
         .Some(a) => ",\"scriptpubkey_address\":\"$a\"",
         .None => "",
     }
-    "{\"scriptpubkey\":\"$spk_hex\",\"scriptpubkey_asm\":\"\",\"scriptpubkey_type\":\"$spk_type\"$addr_field,\"value\":${outp.value}}"
+    "{\"scriptpubkey\":\"$spk_hex\",\"scriptpubkey_asm\":\"$spk_asm\",\"scriptpubkey_type\":\"$spk_type\"$addr_field,\"value\":${outp.value}}"
 }
 
 /// Formats a decoded `wire.Tx` into Esplora `/api/tx/:txid` JSON with resolved `vin.prevout` objects.
@@ -283,6 +432,7 @@ pub fn esplora_tx_json_with_prevouts(
         let inp = tx.inputs[i]
         let prev_txid_hex = hash32_display_hex(inp.prevout.txid)
         let ss_hex = std.enc.hex_str(inp.script_sig.view_of())
+        let ss_asm = script_to_asm(inp.script_sig.view_of())
         let cb_str = if is_cb { "true" } else { "false" }
         let prevout_j = if !is_cb && i < prevouts.len {
             match prevouts[i] {
@@ -292,7 +442,7 @@ pub fn esplora_tx_json_with_prevouts(
         } else {
             "null"
         }
-        let vin_a = "{\"txid\":\"$prev_txid_hex\",\"vout\":${inp.prevout.vout},\"prevout\":$prevout_j,\"scriptsig\":\"$ss_hex\",\"scriptsig_asm\":\"\""
+        let vin_a = "{\"txid\":\"$prev_txid_hex\",\"vout\":${inp.prevout.vout},\"prevout\":$prevout_j,\"scriptsig\":\"$ss_hex\",\"scriptsig_asm\":\"$ss_asm\""
         out.push_bytes(std.bytes.of_str(vin_a).view_of())
         if !inp.witness.is_empty() {
             out.push_bytes(std.bytes.of_str(",\"witness\":[").view_of())

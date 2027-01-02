@@ -301,6 +301,7 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
         let tx_body = http_body_of(r_tx)
         assert std.text.contains(tx_body, "\"confirmed\":true")
         assert std.text.contains(tx_body, miner_addr)
+        assert std.text.contains(tx_body, "\"scriptpubkey_asm\":\"OP_0 OP_PUSHBYTES_20 ")
 
         let r_txhex = http_exchange(listen_addr, "GET /api/tx/$b1_tx_hex/hex HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 9u64)?
         assert http_body_of(r_txhex).len > 20u64

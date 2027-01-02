@@ -758,6 +758,37 @@ priv fn quick_block_metrics(raw: [u8], height: u32) -> (u64, u64, u64, i64, i64,
     (0u64, sz, sz * 4u64, 0i64, 0i64, "Unknown", "unknown")
 }
 
+/// Formats an unconfirmed mempool transaction with resolved `vin.prevout` (via O(1) lookup
+/// in `mempool.entries` or `chainstate.utxo`).
+priv fn esplora_mempool_tx_json(
+    tx: btc.wire.Tx,
+    txid_hex: str,
+    chain_id: btc.bloodline.ChainId,
+    fee: i64,
+    chainstate: btc.pulse.ChainState,
+    mempool: btc.newblood.Mempool,
+) -> str {
+    let prevouts = Vec.with_capacity<Option<btc.wire.TxOut>>(tx.inputs.len())
+    for inp in tx.inputs {
+        let pk = uint.U256.from_le_bytes(inp.prevout.txid)
+        let vi = inp.prevout.vout.to_u64()
+        let resolved: Option<btc.wire.TxOut> = if mempool.entries.get_view(pk) is .Some(pe) {
+            if vi < pe.tx.outputs.len() {
+                .Some(pe.tx.outputs[vi].clone())
+            } else {
+                .None
+            }
+        } else {
+            match try chainstate.utxo.get(inp.prevout) {
+                .Ok(.Some(u)) => .Some(btc.wire.TxOut { value: u.value, script_pubkey: move u.script_pubkey }),
+                _ => .None,
+            }
+        }
+        prevouts.push(move resolved)
+    }
+    esplora_tx_json_with_prevouts(tx, txid_hex, chain_id, false, 0u32, "", 0u32, fee, prevouts.view_of())
+}
+
 priv fn make_disk_resp(cid: u64, kind: EsploraDiskKind, bytes: Vec<u8>) -> EsploraDiskResult {
     EsploraDiskResult {
         client_id: cid,
@@ -2134,7 +2165,7 @@ pub fn EsploraServer.handle_http_request(
                 let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
                 queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
             } else if action == "" {
-                let body = esplora_tx_json(me.tx, segs[2u64], header_chain.params.id, false, 0u32, "", 0u32, me.fee)
+                let body = esplora_mempool_tx_json(me.tx, segs[2u64], header_chain.params.id, me.fee, chainstate, mempool)
                 queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
             } else {
                 queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
@@ -2265,7 +2296,7 @@ pub fn EsploraServer.handle_http_request(
             for i in 0u64..mp_txs.len() {
                 if i > 0u64 { out.push_byte(0x2cu8) }
                 let (mtx, mtid, mfee) = mp_txs[i]
-                let tj = esplora_tx_json(mtx, hash32_display_hex(mtid), header_chain.params.id, false, 0u32, "", 0u32, mfee)
+                let tj = esplora_mempool_tx_json(mtx, hash32_display_hex(mtid), header_chain.params.id, mfee, chainstate, mempool)
                 out.push_bytes(std.bytes.of_str(tj).view_of())
             }
             out.push_byte(0x5du8)
