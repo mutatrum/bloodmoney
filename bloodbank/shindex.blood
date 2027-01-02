@@ -1967,6 +1967,15 @@ pub fn ShIndex.index_block_ibd_prehashed(
     }
 }
 
+/// Reclaims Linux page cache for the most recently written/compacted `SHSEG004` segment
+/// so IBD `shindex/` writes do not evict hot `WSEG0005` UTXO pages.
+pub fn ShIndex.evict_latest_seg_cache(idx: ShIndex) needs { std.sys.Fs, LibcMadvise } {
+    if !idx.cold_segs.is_empty() {
+        let last_id = idx.cold_segs[idx.cold_segs.len() - 1u64].id
+        evict_file_page_cache(sh_seg_path(idx.dir, last_id))
+    }
+}
+
 pub fn ShIndex.index_block_ibd(
     mut idx: ShIndex,
     block: btc.wire.Block,

@@ -110,6 +110,29 @@ pub shareable extern service LibcMadvise {
 }
 
 priv const LINUX_MADV_WILLNEED: i32 = 3i32
+priv const LINUX_MADV_PAGEOUT: i32 = 21i32
+
+/// Hints Linux to reclaim clean file-backed pages for `path` from the OS page cache
+/// (`madvise(MADV_PAGEOUT)`) so write-only IBD archival/shindex files do not evict hot
+/// `WSEG0005` UTXO pages on RAM-constrained hosts. Safe no-op on files < 16 MiB / `MemFs`.
+pub fn evict_file_page_cache(path: str) needs { std.sys.Fs, LibcMadvise } {
+    let _ = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let sz = std.sys.Fs.size(fd)?
+        if sz >= 16u64 * 1_048_576u64 {
+            let map = std.sys.Fs.mmap_ro_fd(fd)?
+            defer close_map_quiet(move map)
+            let buf = map.view_of()
+            if buf.len > 0u64 {
+                let _ = LibcMadvise.madvise(buf, buf.len, LINUX_MADV_PAGEOUT)
+            }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+}
 
 priv fn advise_map_quiet(m: std.ReadMap, advice: std.sys.AccessAdvice) {
     let ok = try {

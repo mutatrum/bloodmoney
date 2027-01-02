@@ -2144,6 +2144,9 @@ priv fn ibd_sync_multi_core(
             {
                 await_and_apply_sh_compact(mut pending_sh_compact, mut shindex_opt)?
                 sh_compact_done.store(0u64, std.sync.Ordering.Release)
+                if shindex_opt is .Some(si_ref) {
+                    si_ref.evict_latest_seg_cache()
+                }
             }
 
             // Stage A: pull the next contiguous 8-block batch from the dedicated P2P downloader
@@ -2273,8 +2276,12 @@ priv fn ibd_sync_multi_core(
                     let h_u32 = (target_connect + bi).to_u32()
                     let bh = active_path[target_connect + bi]
                     if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+                        let prev_fnum = arch.cur_file_num
                         let (apayload, afmt) = batch_archive[bi]
                         let ares = try arch.put_encoded_block(bh, apayload.view_of(), afmt)
+                        if arch.cur_file_num > prev_fnum {
+                            arch.evict_file_cache(prev_fnum)
+                        }
                         archive_opt = .Some(move arch)
                         if ares is .Err(e) { fail e }
                     }
@@ -2314,6 +2321,7 @@ priv fn ibd_sync_multi_core(
                     },
                 )
                 if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                    let prev_sh_segs = si.cold_segs.len()
                     let sync_err: Option<std.sys.IoError> = .None
                     for ph in move prehashed_sh {
                         match try si.index_block_ibd_prehashed(ph) {
@@ -2323,6 +2331,9 @@ priv fn ibd_sync_multi_core(
                                 break
                             },
                         }
+                    }
+                    if si.cold_segs.len() > prev_sh_segs {
+                        si.evict_latest_seg_cache()
                     }
                     let sh_job_opt: Option<btc.bloodbank.ShCompactionJob> = if (sync_err is .None) && pending_sh_compact.is_empty() {
                         match try si.prepare_compaction_job() {

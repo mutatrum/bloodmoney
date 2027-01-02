@@ -150,6 +150,12 @@ pub fn BlockArchive.len(a: BlockArchive) -> u64 {
     a.index.len()
 }
 
+/// Reclaims Linux page cache for a completed `blkNNNNN.dat` file so IBD archive writes do not
+/// evict hot `WSEG0005` UTXO pages.
+pub fn BlockArchive.evict_file_cache(a: BlockArchive, file_num: u32) needs { std.sys.Fs, LibcMadvise } {
+    evict_file_page_cache(format_blk_filename(a.dir, file_num))
+}
+
 /// Appends a pre-encoded (`ArchiveFormat.Compact` `"BMB1"` or raw `ArchiveFormat.Core`) block
 /// payload directly to `blkNNNNN.dat` without re-encoding on the caller thread.
 pub fn BlockArchive.put_encoded_block(
