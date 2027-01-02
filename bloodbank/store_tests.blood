@@ -162,7 +162,7 @@ test "GenUtxoStore tracks hot_bytes and enforces hot_bytes_limit via should_flus
     provide { std.sys.MemFs } {
         let store = GenUtxoStore.open("utxo_hot_bytes", 1000u64)?
         defer store.close()
-        store.hot_bytes_limit = 800u64
+        store.hot_bytes_limit = 500u64
         assert !store.should_flush()
         assert store.hot_bytes == 0u64
 
@@ -181,6 +181,19 @@ test "GenUtxoStore tracks hot_bytes and enforces hot_bytes_limit via should_flus
         store.flush([4u8; 32], 4u32)?
         assert store.hot_bytes == 0u64
         assert !store.should_flush()
+
+        // Per-txid grouping: 3 outputs of the same txid share 1 hash-table entry.
+        store.put(make_outpoint(50u32, 0u32), make_entry(10i64, 5u32))
+        store.put(make_outpoint(50u32, 1u32), make_entry(20i64, 5u32))
+        store.put(make_outpoint(50u32, 2u32), make_entry(30i64, 5u32))
+        assert store.hot.len() == 3u64
+        assert store.hot.tx_len() == 1u64
+        store.spend_known(make_outpoint(50u32, 1u32), .None)
+        assert store.hot.len() == 2u64
+        assert store.hot.tx_len() == 1u64
+        assert store.get(make_outpoint(50u32, 0u32))? is .Some(_)
+        assert store.get(make_outpoint(50u32, 1u32))? is .None
+        assert store.get(make_outpoint(50u32, 2u32))? is .Some(_)
     }
 }
 

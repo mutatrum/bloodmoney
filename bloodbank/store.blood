@@ -842,12 +842,23 @@ priv fn write_v5_header(
 /// Writes a brand-new `WSEG0005` per-txid grouped cold segment (stores `txid`, `base_slot: u32`,
 /// and `height|coinbase` once per transaction, compresses amounts with Core `CompressAmount`,
 /// indexes hash table and Bloom filter by `txid`, and optionally appends a 64-partition `SHX`
+/// One `(vout, HotDelta)` entry inside a per-`txid` hot group.
+pub struct HotVoutDelta {
+    pub vout: u32,
+    pub delta: HotDelta,
+}
+
+priv struct TxPutGroup {
+    txid: uint.U256,
+    entries: Vec<(u32, UtxoEntry)>,
+}
+
 /// Orders tx groups strictly descending by creation `height` (newest blocks first, byte 48 onward)
 /// via O(N) counting sort. Because `merge_cold_segments_to_disk_cancellable` also scans segments
 /// newest-to-oldest, the entire `WSEG0005` data region stays height-ordered across compactions,
 /// packing hot recent UTXOs contiguously into the same OS pages for maximum page-cache locality.
-priv fn order_groups_by_height_desc(items: [KeyedEntry], groups: [Vec<u64>]) -> Vec<u64> {
-    let n = groups.len()
+priv fn order_groups_by_height_desc(groups: [TxPutGroup]) -> Vec<u64> {
+    let n = groups.len
     let out = Vec.with_capacity<u64>(n)
     if n <= 1u64 {
         for i in 0u64..n { out.push(i) }
@@ -856,7 +867,8 @@ priv fn order_groups_by_height_desc(items: [KeyedEntry], groups: [Vec<u64>]) -> 
     let min_h = 0xffff_ffffu32
     let max_h = 0u32
     for gi in 0u64..n {
-        let h = items[groups[gi][0u64]].entry.height
+        let (_, first_e) = groups[gi].entries[0u64]
+        let h = first_e.height
         if h < min_h { min_h = h }
         if h > max_h { max_h = h }
     }
@@ -868,7 +880,8 @@ priv fn order_groups_by_height_desc(items: [KeyedEntry], groups: [Vec<u64>]) -> 
     let counts = Vec.with_capacity<u64>(span)
     for _ in 0u64..span { counts.push(0u64) }
     for gi in 0u64..n {
-        let b = (max_h - items[groups[gi][0u64]].entry.height).to_u64()
+        let (_, first_e) = groups[gi].entries[0u64]
+        let b = (max_h - first_e.height).to_u64()
         counts[b] = counts[b] + 1u64
     }
     let acc = 0u64
@@ -879,7 +892,8 @@ priv fn order_groups_by_height_desc(items: [KeyedEntry], groups: [Vec<u64>]) -> 
     }
     for _ in 0u64..n { out.push(0u64) }
     for gi in 0u64..n {
-        let b = (max_h - items[groups[gi][0u64]].entry.height).to_u64()
+        let (_, first_e) = groups[gi].entries[0u64]
+        let b = (max_h - first_e.height).to_u64()
         let pos = counts[b]
         counts[b] = pos + 1u64
         out[pos] = gi
@@ -890,32 +904,17 @@ priv fn order_groups_by_height_desc(items: [KeyedEntry], groups: [Vec<u64>]) -> 
 /// Writes a `WSEG0005` cold segment (per-txid grouped records in descending height order +
 /// `base_slot` + Core `CompressAmount` + compressed scripts + partitioned O(1) hash index +
 /// optional trailing 64-partition `SHX` live-UTXO scripthash index when `build_shx` is true).
+/// Receives entries already grouped by `txid` straight from `ShardedHotMap` (zero `tx_to_group` map).
 priv fn write_cold_segment(
     dir: str,
     id: u64,
-    mut items: Vec<KeyedEntry>,
+    groups: [TxPutGroup],
+    count: u64,
     build_bloom: bool,
     build_shx: bool,
 ) -> ColdSegment needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
-    let count = items.len()
-    // Group outputs by txid in O(N) using index lists.
-    let tx_to_group = Map.with_capacity<uint.U256, u64>(count)
-    let groups = Vec.with_capacity<Vec<u64>>(count)
-    for i in 0u64..count {
-        let tx = items[i].key.txid
-        match tx_to_group.get_view(tx) {
-            .Some(gi_v) => groups[gi_v].push(i),
-            .None => {
-                let gi = groups.len()
-                let _ = tx_to_group.insert(tx, gi)
-                let v = Vec.with_capacity<u64>(2u64)
-                v.push(i)
-                groups.push(move v)
-            },
-        }
-    }
-    let num_txs = groups.len()
-    let ordered_groups = order_groups_by_height_desc(items.view_of(), groups.view_of())
+    let num_txs = groups.len
+    let ordered_groups = order_groups_by_height_desc(groups)
     let (num_buckets, num_parts) = choose_hash_params(num_txs)
     let (bloom, bloom_mask) = if build_bloom && num_txs > 0u64 {
         bloom_alloc(num_txs)
@@ -941,30 +940,29 @@ priv fn write_cold_segment(
             for _ in 0u64..num_buckets { buckets.push(0u64) }
 
             for gi in ordered_groups {
-                let idxs = groups[gi]
-                let first = items[idxs[0u64]]
+                let grp = groups[gi]
+                let (_, first_e) = grp.entries[0u64]
                 let rec_off = bin_written + bin_buf.len()
-                let tx_b = first.key.txid.to_le_bytes()
+                let tx_b = grp.txid.to_le_bytes()
                 btc.wire.write_hash32(mut bin_buf, tx_b)
                 bin_buf.push_u32_le(next_slot.to_u32())
-                let hc = (first.entry.height << 1u32) | (if first.entry.is_coinbase { 1u32 } else { 0u32 })
+                let hc = (first_e.height << 1u32) | (if first_e.is_coinbase { 1u32 } else { 0u32 })
                 write_uvarint(mut bin_buf, hc.to_u64())
-                write_uvarint(mut bin_buf, idxs.len())
-                for k in idxs {
-                    let it = items[k]
-                    write_uvarint(mut bin_buf, it.key.vout.to_u64())
-                    write_uvarint(mut bin_buf, compress_amount(it.entry.value.to_u64()))
-                    write_compressed_script(mut bin_buf, it.entry.script_pubkey)
+                write_uvarint(mut bin_buf, grp.entries.len())
+                for (vout, ent) in grp.entries {
+                    write_uvarint(mut bin_buf, vout.to_u64())
+                    write_uvarint(mut bin_buf, compress_amount(ent.value.to_u64()))
+                    write_compressed_script(mut bin_buf, ent.script_pubkey)
                     if build_shx {
-                        shx.push_spk(it.entry.script_pubkey.view_of(), rec_off)?
+                        shx.push_spk(ent.script_pubkey.view_of(), rec_off)?
                     }
                 }
-                next_slot = next_slot + idxs.len()
+                next_slot = next_slot + grp.entries.len()
                 if bin_buf.len() >= STREAM_BUF_BYTES {
                     bin_written = bin_written + bin_buf.len()
                     flush_stream_buf(bin_fd, mut bin_buf)?
                 }
-                let h = hash_txid_v3(first.key.txid)
+                let h = hash_txid_v3(grp.txid)
                 if build_bloom { bloom_insert(mut bloom, bloom_mask, h) }
                 if !insert_bucket_entry(mut buckets, num_buckets, h, rec_off) {
                     fail StoreError.CompactionIo
@@ -987,30 +985,29 @@ priv fn write_cold_segment(
                 part_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
             }
             for gi in ordered_groups {
-                let idxs = groups[gi]
-                let first = items[idxs[0u64]]
+                let grp = groups[gi]
+                let (_, first_e) = grp.entries[0u64]
                 let rec_off = bin_written + bin_buf.len()
-                let tx_b = first.key.txid.to_le_bytes()
+                let tx_b = grp.txid.to_le_bytes()
                 btc.wire.write_hash32(mut bin_buf, tx_b)
                 bin_buf.push_u32_le(next_slot.to_u32())
-                let hc = (first.entry.height << 1u32) | (if first.entry.is_coinbase { 1u32 } else { 0u32 })
+                let hc = (first_e.height << 1u32) | (if first_e.is_coinbase { 1u32 } else { 0u32 })
                 write_uvarint(mut bin_buf, hc.to_u64())
-                write_uvarint(mut bin_buf, idxs.len())
-                for k in idxs {
-                    let it = items[k]
-                    write_uvarint(mut bin_buf, it.key.vout.to_u64())
-                    write_uvarint(mut bin_buf, compress_amount(it.entry.value.to_u64()))
-                    write_compressed_script(mut bin_buf, it.entry.script_pubkey)
+                write_uvarint(mut bin_buf, grp.entries.len())
+                for (vout, ent) in grp.entries {
+                    write_uvarint(mut bin_buf, vout.to_u64())
+                    write_uvarint(mut bin_buf, compress_amount(ent.value.to_u64()))
+                    write_compressed_script(mut bin_buf, ent.script_pubkey)
                     if build_shx {
-                        shx.push_spk(it.entry.script_pubkey.view_of(), rec_off)?
+                        shx.push_spk(ent.script_pubkey.view_of(), rec_off)?
                     }
                 }
-                next_slot = next_slot + idxs.len()
+                next_slot = next_slot + grp.entries.len()
                 if bin_buf.len() >= STREAM_BUF_BYTES {
                     bin_written = bin_written + bin_buf.len()
                     flush_stream_buf(bin_fd, mut bin_buf)?
                 }
-                let h = hash_txid_v3(first.key.txid)
+                let h = hash_txid_v3(grp.txid)
                 if build_bloom { bloom_insert(mut bloom, bloom_mask, h) }
                 let p = (h >> 60u64) & (num_parts - 1u64)
                 part_bufs[p].push_u64_le(h)
@@ -1099,19 +1096,20 @@ priv fn vec_contains_u64(v: [u64], x: u64) -> bool {
 }
 
 priv fn hot_delta_approx_bytes(d: HotDelta) -> u64 {
-    // Includes ~2x factor for `std.Map` open-addressed bucket table (~50% load factor).
+    // Calibrated for per-txid grouped `Map<U256, Vec<HotVoutDelta>>` (~50% map load factor
+    // amortized across ~2 outputs/tx + Vec backing allocation).
     match d {
         HotDelta.Put(e) => if e.script_pubkey.is_heap() {
-            320u64 + e.script_pubkey.heap.len() + 32u64
+            208u64 + e.script_pubkey.heap.len() + 32u64
         } else {
-            320u64
+            208u64
         },
         HotDelta.Restore(e) => if e.script_pubkey.is_heap() {
-            320u64 + e.script_pubkey.heap.len() + 32u64
+            208u64 + e.script_pubkey.heap.len() + 32u64
         } else {
-            320u64
+            208u64
         },
-        HotDelta.Spent { .. } => 224u64,
+        HotDelta.Spent { .. } => 168u64,
     }
 }
 
@@ -1121,6 +1119,58 @@ priv const HOT_SHARD_MASK: u64 = 63u64
 
 pub fn shard_index_for_key(key: OutPointKey) -> u64 {
     key.txid.limbs[0u64] & HOT_SHARD_MASK
+}
+
+priv fn shard_upsert(
+    mut shard: Map<uint.U256, Vec<HotVoutDelta>>,
+    key: OutPointKey,
+    move delta: HotDelta,
+) -> (bool, u64) {
+    let was_new = true
+    let old_b = 0u64
+    let pending: Option<HotDelta> = .Some(move delta)
+    let idx = shard.ensure(key.txid, Vec.new<HotVoutDelta>())
+    shard.with_value_mut(idx, { mut v =>
+        let .Some(d) = std.mem.replace(mut pending, .None) else { return }
+        let n = v.len()
+        let i = 0u64
+        while i < n {
+            if v[i].vout == key.vout {
+                old_b = hot_delta_approx_bytes(v[i].delta)
+                v[i].delta = move d
+                was_new = false
+                return
+            }
+            i = i + 1u64
+        }
+        v.push(HotVoutDelta { vout: key.vout, delta: move d })
+    })
+    (was_new, old_b)
+}
+
+priv fn shard_remove(
+    mut shard: Map<uint.U256, Vec<HotVoutDelta>>,
+    key: OutPointKey,
+) -> Option<HotDelta> {
+    let removed: Option<HotDelta> = .None
+    let now_empty = false
+    if shard.modify(key.txid, { mut v =>
+        let n = v.len()
+        let i = 0u64
+        while i < n {
+            if v[i].vout == key.vout {
+                if (try v.swap_remove(i)) is .Ok(item) {
+                    removed = .Some(move item.delta)
+                }
+                now_empty = v.is_empty()
+                return
+            }
+            i = i + 1u64
+        }
+    }) && now_empty {
+        let _ = shard.remove(key.txid)
+    }
+    removed
 }
 
 /// Single hot-UTXO shard mutation queued during batch block validation for parallel 64-shard commit.
@@ -1133,13 +1183,13 @@ pub enum ShardOp {
 
 priv struct ShardChunkWork {
     chunk_idx: u64,
-    shards: Vec<Map<OutPointKey, HotDelta>>,
+    shards: Vec<Map<uint.U256, Vec<HotVoutDelta>>>,
     ops: Vec<Vec<ShardOp>>,
 }
 
 priv struct ShardChunkResult {
     chunk_idx: u64,
-    shards: Vec<Map<OutPointKey, HotDelta>>,
+    shards: Vec<Map<uint.U256, Vec<HotVoutDelta>>>,
     add_len: u64,
     sub_len: u64,
     add_bytes: u64,
@@ -1161,15 +1211,16 @@ priv fn apply_shard_chunk(move work: ShardChunkWork) -> ShardChunkResult {
                 ShardOp.PutNew { key, entry } => {
                     let delta = HotDelta.Put(move entry)
                     let ab = hot_delta_approx_bytes(delta)
-                    let before = shards[i].len()
-                    let _ = shards[i].insert(key, move delta)
-                    if shards[i].len() > before {
+                    let (was_new, old_b) = shard_upsert(mut shards[i], key, move delta)
+                    if was_new {
                         add_len = add_len + 1u64
+                    } else {
+                        sub_bytes = sub_bytes + old_b
                     }
                     add_bytes = add_bytes + ab
                 },
                 ShardOp.RemoveHot { key } => {
-                    if shards[i].remove(key) is .Some(old) {
+                    if shard_remove(mut shards[i], key) is .Some(old) {
                         sub_bytes = sub_bytes + hot_delta_approx_bytes(old)
                         sub_len = sub_len + 1u64
                     }
@@ -1177,24 +1228,22 @@ priv fn apply_shard_chunk(move work: ShardChunkWork) -> ShardChunkResult {
                 ShardOp.MarkColdSpentAbsent { key, seg_id, slot } => {
                     let delta = HotDelta.Spent { seg_id, slot }
                     let ab = hot_delta_approx_bytes(delta)
-                    let before = shards[i].len()
-                    let _ = shards[i].insert(key, move delta)
-                    if shards[i].len() > before {
+                    let (was_new, old_b) = shard_upsert(mut shards[i], key, move delta)
+                    if was_new {
                         add_len = add_len + 1u64
+                    } else {
+                        sub_bytes = sub_bytes + old_b
                     }
                     add_bytes = add_bytes + ab
                 },
                 ShardOp.ReplaceRestoreWithSpent { key } => {
-                    if shards[i].remove(key) is .Some(old) {
-                        sub_bytes = sub_bytes + hot_delta_approx_bytes(old)
-                        sub_len = sub_len + 1u64
-                    }
                     let delta = HotDelta.Spent { seg_id: 0u64, slot: 0u64 }
                     let ab = hot_delta_approx_bytes(delta)
-                    let before = shards[i].len()
-                    let _ = shards[i].insert(key, move delta)
-                    if shards[i].len() > before {
+                    let (was_new, old_b) = shard_upsert(mut shards[i], key, move delta)
+                    if was_new {
                         add_len = add_len + 1u64
+                    } else {
+                        sub_bytes = sub_bytes + old_b
                     }
                     add_bytes = add_bytes + ab
                 },
@@ -1219,7 +1268,7 @@ pub fn GenUtxoStore.apply_shard_ops_parallel(
     move ops_by_shard: Vec<Vec<ShardOp>>,
 ) {
     if ops_by_shard.len() != HOT_SHARDS { return }
-    let all_shards = std.mem.replace(mut store.hot.shards, Vec.new<Map<OutPointKey, HotDelta>>())
+    let all_shards = std.mem.replace(mut store.hot.shards, Vec.new<Map<uint.U256, Vec<HotVoutDelta>>>())
     let res = apply_shard_chunk(ShardChunkWork {
         chunk_idx: 0u64,
         shards: move all_shards,
@@ -1230,27 +1279,28 @@ pub fn GenUtxoStore.apply_shard_ops_parallel(
     store.hot_bytes = (store.hot_bytes + res.add_bytes).saturating_sub(res.sub_bytes)
 }
 
-/// 64-way sharded hot UTXO map (partitioned by `txid.w0 & 63`).
-/// Keeps each hash table ~64x smaller for L3 cache locality and fast incremental rehashes,
-/// while ensuring all outputs of the same `txid` land in the same shard.
+/// 64-way sharded, per-`txid` grouped hot UTXO map (partitioned by `txid.w0 & 63`).
+/// Stores `Map<U256, Vec<HotVoutDelta>>` per shard so all outputs of the same `txid` share one
+/// hash-table slot (matching `WSEG0005` on disk), cutting hash-table entries ~2x and eliminating
+/// `tx_to_group` re-grouping during cold flushes.
 pub struct ShardedHotMap {
-    pub shards: Vec<Map<OutPointKey, HotDelta>>,
+    pub shards: Vec<Map<uint.U256, Vec<HotVoutDelta>>>,
     pub total_len: u64,
 }
 
 pub fn ShardedHotMap.new() -> ShardedHotMap {
-    let shards = Vec.with_capacity<Map<OutPointKey, HotDelta>>(HOT_SHARDS)
+    let shards = Vec.with_capacity<Map<uint.U256, Vec<HotVoutDelta>>>(HOT_SHARDS)
     for _ in 0u64..HOT_SHARDS {
-        shards.push(Map.new<OutPointKey, HotDelta>())
+        shards.push(Map.new<uint.U256, Vec<HotVoutDelta>>())
     }
     ShardedHotMap { shards, total_len: 0u64 }
 }
 
-pub fn ShardedHotMap.with_capacity(total_cap: u64) -> ShardedHotMap {
-    let per_shard = if total_cap > 0u64 { (total_cap + HOT_SHARD_MASK) / HOT_SHARDS } else { 0u64 }
-    let shards = Vec.with_capacity<Map<OutPointKey, HotDelta>>(HOT_SHARDS)
+pub fn ShardedHotMap.with_capacity(total_tx_cap: u64) -> ShardedHotMap {
+    let per_shard = if total_tx_cap > 0u64 { (total_tx_cap + HOT_SHARD_MASK) / HOT_SHARDS } else { 0u64 }
+    let shards = Vec.with_capacity<Map<uint.U256, Vec<HotVoutDelta>>>(HOT_SHARDS)
     for _ in 0u64..HOT_SHARDS {
-        shards.push(Map.with_capacity<OutPointKey, HotDelta>(per_shard))
+        shards.push(Map.with_capacity<uint.U256, Vec<HotVoutDelta>>(per_shard))
     }
     ShardedHotMap { shards, total_len: 0u64 }
 }
@@ -1259,23 +1309,40 @@ pub fn ShardedHotMap.len(m: ShardedHotMap) -> u64 {
     m.total_len
 }
 
+pub fn ShardedHotMap.tx_len(m: ShardedHotMap) -> u64 {
+    let n = 0u64
+    for s in 0u64..m.shards.len() {
+        n = n + m.shards[s].len()
+    }
+    n
+}
+
 pub fn ShardedHotMap.get_view(m: ShardedHotMap, key: OutPointKey) -> Option<view HotDelta> from { m } {
     let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
-    m.shards[si].get_view(key)
+    if m.shards[si].get_view(key.txid) is .Some(v) {
+        let n = v.len()
+        let i = 0u64
+        while i < n {
+            if v[i].vout == key.vout {
+                return .Some(v[i].delta)
+            }
+            i = i + 1u64
+        }
+    }
+    .None
 }
 
 pub fn ShardedHotMap.insert(mut m: ShardedHotMap, key: OutPointKey, move val: HotDelta) {
     let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
-    let before = m.shards[si].len()
-    let _ = m.shards[si].insert(key, move val)
-    if m.shards[si].len() > before {
+    let (was_new, _) = shard_upsert(mut m.shards[si], key, move val)
+    if was_new {
         m.total_len = m.total_len + 1u64
     }
 }
 
 pub fn ShardedHotMap.remove(mut m: ShardedHotMap, key: OutPointKey) -> Option<HotDelta> {
     let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
-    let r = m.shards[si].remove(key)
+    let r = shard_remove(mut m.shards[si], key)
     if r is .Some(_) {
         m.total_len = m.total_len - 1u64
     }
@@ -1479,21 +1546,23 @@ pub fn GenUtxoStore.get_utxos_by_scripthash(
     }
     // Append any live un-flushed hot-tier UTXOs matching `sh`.
     for s in 0u64..store.hot.shards.len() {
-        for (k, d) in store.hot.shards[s].entries() {
-            match d {
-                HotDelta.Put(e) => {
-                    if electrum_scripthash(e.script_pubkey.view_of()) == sh {
-                        out.push((k.to_outpoint(), e.clone()))
-                    }
-                },
-                HotDelta.Restore(e) => {
-                    if electrum_scripthash(e.script_pubkey.view_of()) == sh {
-                        out.push((k.to_outpoint(), e.clone()))
-                    }
-                },
-                HotDelta.Spent { .. } => {},
+        store.hot.shards[s].for_each({ txid, vouts =>
+            for item in vouts {
+                match item.delta {
+                    HotDelta.Put(e) => {
+                        if electrum_scripthash(e.script_pubkey.view_of()) == sh {
+                            out.push((OutPointKey { txid, vout: item.vout }.to_outpoint(), e.clone()))
+                        }
+                    },
+                    HotDelta.Restore(e) => {
+                        if electrum_scripthash(e.script_pubkey.view_of()) == sh {
+                            out.push((OutPointKey { txid, vout: item.vout }.to_outpoint(), e.clone()))
+                        }
+                    },
+                    HotDelta.Spent { .. } => {},
+                }
             }
-        }
+        })
     }
     .Some(move out)
 }
@@ -1748,20 +1817,20 @@ pub enum TakeHotResult {
 
 priv fn GenUtxoStore.hot_insert(mut store: GenUtxoStore, key: OutPointKey, move delta: HotDelta) {
     let add_b = hot_delta_approx_bytes(delta)
-    if store.hot.get_view(key) is .Some(old) {
-        let old_b = hot_delta_approx_bytes(old)
+    let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
+    let (was_new, old_b) = shard_upsert(mut store.hot.shards[si], key, move delta)
+    if was_new {
+        store.hot.total_len = store.hot.total_len + 1u64
+    } else {
         store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
     }
-    let _ = store.hot.insert(key, move delta)
     store.hot_bytes = store.hot_bytes + add_b
 }
 
 /// Fast single-probe insert when the caller already proved `key` is absent from `store.hot`
 /// (e.g. newly created UTXOs or cold-segment spends right after `take_hot_for_spend` returned `NotInHot`).
 priv fn GenUtxoStore.hot_insert_absent(mut store: GenUtxoStore, key: OutPointKey, move delta: HotDelta) {
-    let add_b = hot_delta_approx_bytes(delta)
-    let _ = store.hot.insert(key, move delta)
-    store.hot_bytes = store.hot_bytes + add_b
+    store.hot_insert(key, move delta)
 }
 
 /// Fast single-probe insert for a newly created UTXO known not to exist in `store.hot`.
@@ -1788,26 +1857,42 @@ priv fn GenUtxoStore.hot_remove(mut store: GenUtxoStore, key: OutPointKey) {
 /// Removes `HotDelta.Put` and `HotDelta.Restore` in one hash probe (zero clone, zero second
 /// `remove` probe); leaves `HotDelta.Spent` in place to preserve cold-segment spend tombstones.
 pub fn GenUtxoStore.take_hot_for_spend(mut store: GenUtxoStore, key: OutPointKey) -> TakeHotResult {
-    match store.hot.remove(key) {
-        .Some(old) => {
-            let old_b = hot_delta_approx_bytes(old)
-            match move old {
-                HotDelta.Put(e) => {
-                    store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
-                    TakeHotResult.Put(move e)
-                },
-                HotDelta.Restore(e) => {
-                    store.hot_bytes = store.hot_bytes.saturating_sub(old_b)
-                    TakeHotResult.Restore(move e)
-                },
-                HotDelta.Spent { seg_id, slot } => {
-                    let _ = store.hot.insert(key, HotDelta.Spent { seg_id, slot })
-                    TakeHotResult.Spent
-                },
+    let si = key.txid.limbs[0u64] & HOT_SHARD_MASK
+    let result = TakeHotResult.NotInHot
+    let now_empty = false
+    let sub_b = 0u64
+    let did_remove = false
+    if store.hot.shards[si].modify(key.txid, { mut v =>
+        let n = v.len()
+        let i = 0u64
+        while i < n {
+            if v[i].vout == key.vout {
+                if v[i].delta is HotDelta.Spent { .. } {
+                    result = TakeHotResult.Spent
+                    return
+                }
+                if (try v.swap_remove(i)) is .Ok(item) {
+                    sub_b = hot_delta_approx_bytes(item.delta)
+                    did_remove = true
+                    match move item.delta {
+                        HotDelta.Put(e) => { result = TakeHotResult.Put(move e) },
+                        HotDelta.Restore(e) => { result = TakeHotResult.Restore(move e) },
+                        HotDelta.Spent { .. } => { result = TakeHotResult.Spent },
+                    }
+                }
+                now_empty = v.is_empty()
+                return
             }
-        },
-        .None => TakeHotResult.NotInHot,
+            i = i + 1u64
+        }
+    }) && now_empty {
+        let _ = store.hot.shards[si].remove(key.txid)
     }
+    if did_remove {
+        store.hot.total_len = store.hot.total_len - 1u64
+        store.hot_bytes = store.hot_bytes.saturating_sub(sub_b)
+    }
+    result
 }
 
 /// Inserts a newly created unspent output in the hot tier (fast path: skips cold-restore search on flush).
@@ -2425,10 +2510,11 @@ pub fn GenUtxoStore.flush_defer_compact(
     for _ in 0u64..store.segments.len() { dirty_seg.push(false) }
 
     let has_bg = !store.compacting_ids.is_empty()
-    let new_puts = Vec.new<KeyedEntry>()
-    let prev_hot_len = store.hot.len()
-    let raw_next_cap = if prev_hot_len > 1024u64 { (prev_hot_len * 5u64) / 4u64 } else { 0u64 }
-    let limit_cap = if store.hot_bytes_limit > 0u64 { store.hot_bytes_limit / 160u64 } else { raw_next_cap }
+    let new_groups = Vec.new<TxPutGroup>()
+    let new_put_count = 0u64
+    let prev_hot_txs = store.hot.tx_len()
+    let raw_next_cap = if prev_hot_txs > 1024u64 { (prev_hot_txs * 5u64) / 4u64 } else { 0u64 }
+    let limit_cap = if store.hot_bytes_limit > 0u64 { store.hot_bytes_limit / 320u64 } else { raw_next_cap }
     let next_hot_cap = if raw_next_cap > limit_cap { limit_cap } else { raw_next_cap }
     store.hot_bytes = 0u64
     {
@@ -2436,73 +2522,82 @@ pub fn GenUtxoStore.flush_defer_compact(
         // before `write_cold_segment` or pre-sizing the next `store.hot` (eliminates 2.25x flush spike).
         let old_hot = std.mem.replace(mut store.hot, ShardedHotMap.new())
         for shard in move old_hot.shards {
-        for (key, delta) in move shard.into_entries() {
-        match move delta {
-            HotDelta.Spent { seg_id, slot } => {
-                // Fast O(1) path: flip bit directly in the known segment/slot (zero binary searches).
-                let flipped_fast = false
-                if seg_id > 0u64 {
-                    for i in 0u64..store.segments.len() {
-                        if store.segments[i].id == seg_id && slot < store.segments[i].count {
-                            if set_bit(mut store.segments[i].spent_bits, slot) {
-                                store.segments[i].spent_count = store.segments[i].spent_count + 1u64
-                                dirty_seg[i] = true
-                                if has_bg && vec_contains_u64(store.compacting_ids.view_of(), seg_id) {
-                                    store.compaction_delta_log.push((key, true))
+        for (txid, vouts) in move shard.into_entries() {
+        let tx_puts = Vec.new<(u32, UtxoEntry)>()
+        for item in move vouts {
+            let vout = item.vout
+            let key = OutPointKey { txid, vout }
+            match move item.delta {
+                HotDelta.Spent { seg_id, slot } => {
+                    // Fast O(1) path: flip bit directly in the known segment/slot (zero binary searches).
+                    let flipped_fast = false
+                    if seg_id > 0u64 {
+                        for i in 0u64..store.segments.len() {
+                            if store.segments[i].id == seg_id && slot < store.segments[i].count {
+                                if set_bit(mut store.segments[i].spent_bits, slot) {
+                                    store.segments[i].spent_count = store.segments[i].spent_count + 1u64
+                                    dirty_seg[i] = true
+                                    if has_bg && vec_contains_u64(store.compacting_ids.view_of(), seg_id) {
+                                        store.compaction_delta_log.push((key, true))
+                                    }
                                 }
+                                flipped_fast = true
+                                break
                             }
-                            flipped_fast = true
-                            break
                         }
                     }
-                }
-                if !flipped_fast {
-                    // Fallback (e.g. background compaction replaced `seg_id` before flush, or reorg restore spend).
+                    if !flipped_fast {
+                        // Fallback (e.g. background compaction replaced `seg_id` before flush, or reorg restore spend).
+                        let i = store.segments.len()
+                        while i > 0u64 {
+                            i = i - 1u64
+                            if store.segments[i].find_slot(key) is .Some(found_slot) {
+                                if set_bit(mut store.segments[i].spent_bits, found_slot) {
+                                    store.segments[i].spent_count = store.segments[i].spent_count + 1u64
+                                    dirty_seg[i] = true
+                                    if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
+                                        store.compaction_delta_log.push((key, true))
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                },
+                HotDelta.Put(entry) => {
+                    // Fast path: newly created forward UTXOs never need cold-segment restore lookups.
+                    tx_puts.push((vout, move entry))
+                },
+                HotDelta.Restore(entry) => {
+                    let restored_in_place = false
                     let i = store.segments.len()
                     while i > 0u64 {
                         i = i - 1u64
-                        if store.segments[i].find_slot(key) is .Some(found_slot) {
-                            if set_bit(mut store.segments[i].spent_bits, found_slot) {
-                                store.segments[i].spent_count = store.segments[i].spent_count + 1u64
-                                dirty_seg[i] = true
-                                if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
-                                    store.compaction_delta_log.push((key, true))
-                                }
+                        if store.segments[i].find_slot(key) is .Some(slot) {
+                            // Never clear in-place on a segment currently being compacted in the
+                            // background (the worker already omitted the spent coin from seg_new);
+                            // instead write the restored entry into `tx_puts` so it lands safely in
+                            // a fresh delta segment outside `compacting_ids`.
+                            if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
+                                break
                             }
+                            if clear_bit(mut store.segments[i].spent_bits, slot) {
+                                store.segments[i].spent_count = store.segments[i].spent_count - 1u64
+                                dirty_seg[i] = true
+                            }
+                            restored_in_place = true
                             break
                         }
                     }
-                }
-            },
-            HotDelta.Put(entry) => {
-                // Fast path: newly created forward UTXOs never need cold-segment restore lookups.
-                new_puts.push(KeyedEntry { key, entry })
-            },
-            HotDelta.Restore(entry) => {
-                let restored_in_place = false
-                let i = store.segments.len()
-                while i > 0u64 {
-                    i = i - 1u64
-                    if store.segments[i].find_slot(key) is .Some(slot) {
-                        // Never clear in-place on a segment currently being compacted in the
-                        // background (the worker already omitted the spent coin from seg_new);
-                        // instead write the restored entry into `new_puts` so it lands safely in
-                        // a fresh delta segment outside `compacting_ids`.
-                        if has_bg && vec_contains_u64(store.compacting_ids.view_of(), store.segments[i].id) {
-                            break
-                        }
-                        if clear_bit(mut store.segments[i].spent_bits, slot) {
-                            store.segments[i].spent_count = store.segments[i].spent_count - 1u64
-                            dirty_seg[i] = true
-                        }
-                        restored_in_place = true
-                        break
+                    if !restored_in_place {
+                        tx_puts.push((vout, move entry))
                     }
-                }
-                if !restored_in_place {
-                    new_puts.push(KeyedEntry { key, entry })
-                }
-            },
+                },
+            }
+        }
+        if !tx_puts.is_empty() {
+            new_put_count = new_put_count + tx_puts.len()
+            new_groups.push(TxPutGroup { txid, entries: move tx_puts })
         }
         }
         }
@@ -2513,14 +2608,14 @@ pub fn GenUtxoStore.flush_defer_compact(
     // (e.g. OOM SIGKILL) during `write_cold_segment`, `MANIFEST` and all existing `.bits`
     // files remain 100% consistent at the previous flushed tip!
     let prev_seg_count = store.segments.len()
-    if !new_puts.is_empty() {
+    if new_put_count > 0u64 {
         let seg_id = store.next_seg_id
         store.next_seg_id = store.next_seg_id + 1u64
         let build_bloom = prev_seg_count > 0u64
-        let seg = write_cold_segment(store.dir, seg_id, mut new_puts, build_bloom, store.build_shx)?
+        let seg = write_cold_segment(store.dir, seg_id, new_groups.view_of(), new_put_count, build_bloom, store.build_shx)?
         store.segments.push_linear(move seg)
     }
-    new_puts.clear()
+    new_groups.clear()
     if next_hot_cap > 0u64 {
         store.hot = ShardedHotMap.with_capacity(next_hot_cap)
     }
