@@ -360,45 +360,60 @@ pub fn esplora_mempool_txids_json(mp: btc.newblood.Mempool) -> str {
     }
 }
 
-/// Formats `GET /api/mempool/recent` (up to 10 most recently admitted txs).
+/// Formats `GET /api/mempool/recent` (up to 10 most recently admitted txs, O(1) via
+/// `mp.recent_txids` ring buffer with fallback to scanning `mp.entries` after snapshot reload).
 pub fn esplora_mempool_recent_json(mp: btc.newblood.Mempool) -> str {
     let top = Vec.with_capacity<(u64, str, i64, u64, i64)>(12u64)
-    for (_, e) in mp.entries.entries() {
-        let val = 0i64
-        for o in e.tx.outputs { val = val + o.value }
-        let hx = hash32_display_hex(e.txid)
-        if top.len() < 10u64 {
-            top.push((e.added_time, hx, e.fee, e.vsize, val))
-        } else {
-            let min_i = 0u64
-            for i in 1u64..top.len() {
-                let (t_i, _, _, _, _) = top[i]
-                let (t_m, _, _, _, _) = top[min_i]
-                if t_i < t_m { min_i = i }
-            }
-            let (t_m, _, _, _, _) = top[min_i]
-            if e.added_time > t_m {
-                top[min_i] = (e.added_time, hx, e.fee, e.vsize, val)
+    if !mp.recent_txids.is_empty() {
+        let ri = mp.recent_txids.len()
+        while ri > 0u64 && top.len() < 10u64 {
+            ri = ri - 1u64
+            let tk = mp.recent_txids[ri]
+            if mp.entries.get_view(tk) is .Some(e) {
+                let val = 0i64
+                for o in e.tx.outputs { val = val + o.value }
+                top.push((e.added_time, hash32_display_hex(e.txid), e.fee, e.vsize, val))
             }
         }
     }
-    // Sort descending by `added_time`
-    let i = 1u64
-    while i < top.len() {
-        let cur = top[i].clone()
-        let (ct, _, _, _, _) = cur
-        let j = i
-        while j > 0u64 {
-            let (pt, _, _, _, _) = top[j - 1u64]
-            if pt < ct {
-                top[j] = top[j - 1u64].clone()
-                j = j - 1u64
+    if top.is_empty() {
+        for (_, e) in mp.entries.entries() {
+            let val = 0i64
+            for o in e.tx.outputs { val = val + o.value }
+            let hx = hash32_display_hex(e.txid)
+            if top.len() < 10u64 {
+                top.push((e.added_time, hx, e.fee, e.vsize, val))
             } else {
-                break
+                let min_i = 0u64
+                for i in 1u64..top.len() {
+                    let (t_i, _, _, _, _) = top[i]
+                    let (t_m, _, _, _, _) = top[min_i]
+                    if t_i < t_m { min_i = i }
+                }
+                let (t_m, _, _, _, _) = top[min_i]
+                if e.added_time > t_m {
+                    top[min_i] = (e.added_time, hx, e.fee, e.vsize, val)
+                }
             }
         }
-        top[j] = move cur
-        i = i + 1u64
+        // Sort descending by `added_time`
+        let i = 1u64
+        while i < top.len() {
+            let cur = top[i].clone()
+            let (ct, _, _, _, _) = cur
+            let j = i
+            while j > 0u64 {
+                let (pt, _, _, _, _) = top[j - 1u64]
+                if pt < ct {
+                    top[j] = top[j - 1u64].clone()
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            top[j] = move cur
+            i = i + 1u64
+        }
     }
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_byte(0x5bu8)
@@ -597,14 +612,14 @@ pub fn esplora_cpfp_json(mp: btc.newblood.Mempool, txid: [u8; 32]) -> str {
     }
 }
 
-/// Formats `GET /api/v1/replacements` and WebSocket `"rbfLatestSummary"` (newest first).
-pub fn esplora_replacements_json(mp: btc.newblood.Mempool) -> str {
-    if mp.recent_rbf.is_empty() { return "[]" }
+/// Formats `GET /api/v1/replacements` (up to 16) and WebSocket `"rbfLatestSummary"` (capped at 6).
+pub fn esplora_replacements_json(mp: btc.newblood.Mempool, max_items: u64) -> str {
+    if mp.recent_rbf.is_empty() || max_items == 0u64 { return "[]" }
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_byte(0x5bu8)
     let i = mp.recent_rbf.len()
     let wrote = 0u64
-    while i > 0u64 {
+    while i > 0u64 && wrote < max_items {
         i = i - 1u64
         let r = mp.recent_rbf[i]
         if wrote > 0u64 { out.push_byte(0x2cu8) }
@@ -840,7 +855,7 @@ pub fn esplora_init_data_json(
     let da_j = esplora_difficulty_adjustment_json(header_chain, now_unix)
     let fees_j = esplora_recommended_fees_json(mp)
     let bi_j = esplora_backend_info_json(header_chain.params.id)
-    let rbf_j = esplora_replacements_json(mp)
+    let rbf_j = esplora_replacements_json(mp, 6u64)
     let cnt = mp.entries.len()
     let vs = 0u64
     let tf = 0i64
@@ -862,7 +877,7 @@ pub fn esplora_ws_mempool_tick_json(
     let mp_j = esplora_mempool_info_json(mp)
     let txs_j = esplora_mempool_recent_json(mp)
     let fees_j = esplora_recommended_fees_json(mp)
-    let rbf_j = esplora_replacements_json(mp)
+    let rbf_j = esplora_replacements_json(mp, 6u64)
     let cnt = mp.entries.len()
     let vs = 0u64
     let tf = 0i64

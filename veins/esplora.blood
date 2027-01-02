@@ -769,6 +769,7 @@ pub fn EsploraServer.refresh_caches(
     header_chain: btc.bloodline.HeaderChain,
     mempool: btc.newblood.Mempool,
     archive_opt: Option<btc.bloodbank.BlockArchive>,
+    now_unix: u64,
     now_ns: u64,
 ) needs { std.sys.Fs } {
     s.cached_mempool_blocks = esplora_mempool_blocks_json(mempool)
@@ -825,7 +826,7 @@ pub fn EsploraServer.refresh_caches(
                 vs = vs + me.vsize
                 tf = tf + me.fee
             }
-            let added_ts = now_ns / 1_000_000_000u64
+            let added_ts = now_unix
             if s.stats_2h.len() >= 120u64 {
                 let trimmed = Vec.with_capacity<MempoolStatPoint>(120u64)
                 for si in 1u64..s.stats_2h.len() {
@@ -890,7 +891,7 @@ pub fn EsploraServer.push_ws_update(
     now_ns: u64,
     is_new_block: bool,
 ) needs { std.sys.Fs } {
-    s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
+    s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
     let has_ws = false
     for i in 0u64..s.clients.len() {
         if s.clients[i].alive && s.clients[i].is_ws {
@@ -959,7 +960,7 @@ pub fn EsploraServer.handle_http_request(
             }
         }
         if s.last_cache_ns == 0u64 {
-            s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
+            s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
         }
         let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
         queue_client_ws_text(mut s, cid, init_j)
@@ -1104,7 +1105,7 @@ pub fn EsploraServer.handle_http_request(
     }
     if sub == "/fees/mempool-blocks" {
         if s.last_cache_ns == 0u64 || (now_ns > s.last_cache_ns && now_ns - s.last_cache_ns >= 2_500_000_000u64) {
-            s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
+            s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
         }
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", s.cached_mempool_blocks).view_of())
         return
@@ -1114,7 +1115,7 @@ pub fn EsploraServer.handle_http_request(
         return
     }
     if sub == "/replacements" {
-        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_replacements_json(mempool)).view_of())
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_replacements_json(mempool, 16u64)).view_of())
         return
     }
     if sub == "/chain-tips" {
@@ -1162,7 +1163,7 @@ pub fn EsploraServer.handle_http_request(
     }
     if sub == "/init-data" {
         if s.last_cache_ns == 0u64 || (now_ns > s.last_cache_ns && now_ns - s.last_cache_ns >= 2_500_000_000u64) {
-            s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
+            s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
         }
         let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", init_j).view_of())
@@ -1857,7 +1858,7 @@ priv fn handle_ws_client_message(
         if act_v.as_str() is .Some(act) {
             if act == "init" || act == "want" {
                 if s.last_cache_ns == 0u64 {
-                    s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
+                    s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
                 }
                 let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
                 queue_client_ws_text(mut s, cid, snap)
@@ -1867,7 +1868,7 @@ priv fn handle_ws_client_message(
         }
     }
     if root.get_view("refreshBlocks") is .Some(_) || root.get_view("refresh-blocks") is .Some(_) {
-        s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
+        s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
         let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
         queue_client_ws_text(mut s, cid, snap)
     }

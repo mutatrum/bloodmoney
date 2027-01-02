@@ -91,6 +91,8 @@ pub struct Mempool {
     pub admitted_vsize_total: u64,
     /// Bounded 16-entry ring buffer of recent RBF replacements (newest last).
     pub recent_rbf: Vec<RbfReplacement>,
+    /// Bounded 16-entry ring buffer of most recently admitted tx keys (newest last, O(1) recent txs).
+    pub recent_txids: Vec<uint.U256>,
 }
 
 pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
@@ -111,6 +113,7 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         extra_txs_next: 0u64,
         admitted_vsize_total: 0u64,
         recent_rbf: Vec.new<RbfReplacement>(),
+        recent_txids: Vec.new<uint.U256>(),
     }
 }
 
@@ -767,6 +770,14 @@ priv fn accept_tx_inner(
         }
     }
     mp.admitted_vsize_total = mp.admitted_vsize_total + vsize
+    if mp.recent_txids.len() >= 16u64 {
+        let trimmed_rt = Vec.with_capacity<uint.U256>(16u64)
+        for ri in 1u64..mp.recent_txids.len() {
+            trimmed_rt.push(mp.recent_txids[ri])
+        }
+        mp.recent_txids = move trimmed_rt
+    }
+    mp.recent_txids.push(key)
 
     // Collect deduplicated Electrum scripthashes touched by outputs and already-resolved spent inputs.
     let touched_sh = Vec.new<uint.U256>()

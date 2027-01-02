@@ -1153,11 +1153,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 if move esplora_opt is .Some(hs) { hs.close() }
                             }
                             std.sys.Stdio.write_out("Entering live tip-following mode (mode=$mode_name, archive=$enable_archive, utxo_shx=$enable_utxo_shx, shindex=$enable_shindex, sparse_cache=$enable_sparse_cache, decoys=$electrum_decoys, mempool_loaded=$loaded_txs, stratum=$enable_stratum, electrum=$enable_electrum, http=$enable_http)...\n")?
-                            let live_now_unix = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u32()
                             let live_cfg = btc.veins.LiveConfig {
                                 halving_interval: halving,
                                 verify_scripts: true,
-                                now_unix: live_now_unix,
+                                now_unix: 0u32, // 0 => always read live std.sys.Clock.wall() in follow_tip
                                 headers_path: headers_path.clone(),
                                 peers_path: peers_path.clone(),
                                 mempool_path: mempool_path.clone(),
