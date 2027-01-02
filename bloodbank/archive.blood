@@ -367,3 +367,65 @@ pub fn BlockArchive.reindex_from_blk_files(
         index,
     }
 }
+
+/// Adopts all `blkNNNNN.dat` files and `block_index.bin` entries from a completed background
+/// archive `src_dir` (e.g. `blocks_bg/`) into `dst`, assigning non-overlapping file numbers,
+/// skipping duplicates, syncing `block_index.bin`, and removing `src_dir`.
+pub fn BlockArchive.adopt_from(
+    mut dst: BlockArchive,
+    src_dir: str,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, ArchiveError } {
+    let src = BlockArchive.open(src_dir, dst.magic, 0u64)?
+    if src.index.is_empty() {
+        let _ = try { std.sys.Fs.remove_tree(src_dir)?; true } catch { std.sys.IoError { .. } => false }
+        return 0u64
+    }
+
+    // Reserve non-overlapping destination file numbers starting after `dst.cur_file_num`.
+    let next_fnum = if dst.cur_file_size > 0u64 { dst.cur_file_num + 1u32 } else { dst.cur_file_num }
+    let file_map = Map.new<u32, u32>()
+    for (_, loc) in src.index.entries() {
+        if file_map.get_view(loc.file_num) is .None {
+            let assigned = next_fnum
+            next_fnum = next_fnum + 1u32
+            let _ = file_map.insert(loc.file_num, assigned)
+            let src_p = format_blk_filename(src_dir, loc.file_num)
+            let dst_p = format_blk_filename(dst.dir, assigned)
+            std.sys.Fs.rename(src_p, dst_p)?
+        }
+    }
+
+    // Append all non-duplicate entries to `dst`'s `block_index.bin` and in-RAM index.
+    let append_buf = std.bytes.Bytes.new()
+    let adopted = 0u64
+    for (key, loc) in src.index.entries() {
+        if dst.index.get_view(key) is .Some(_) { continue }
+        let .Some(mapped_v) = file_map.get_view(loc.file_num) else { continue }
+        let new_loc = BlockLoc {
+            file_num: mapped_v,
+            data_offset: loc.data_offset,
+            data_len: loc.data_len,
+        }
+        let bhash = key.to_le_bytes()
+        btc.wire.write_hash32(mut append_buf, bhash)
+        append_buf.push_u32_le(new_loc.file_num)
+        append_buf.push_u64_le(new_loc.data_offset)
+        append_buf.push_u32_le(new_loc.data_len)
+        let _ = dst.index.insert(key, new_loc)
+        adopted = adopted + 1u64
+    }
+
+    if !append_buf.is_empty() {
+        let idx_fd = std.sys.Fs.open(blk_index_path(dst.dir), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move idx_fd)
+        std.sys.Fs.write_all(idx_fd, append_buf.view_of())?
+        std.sys.Fs.sync(idx_fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dst.dir))?
+
+    // Advance `dst.cur_file_num` past all adopted files so future appends start a fresh file.
+    dst.cur_file_num = next_fnum
+    dst.cur_file_size = 0u64
+    let _ = try { std.sys.Fs.remove_tree(src_dir)?; true } catch { std.sys.IoError { .. } => false }
+    adopted
+}

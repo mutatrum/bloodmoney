@@ -13,6 +13,15 @@ pub struct LiveConfig {
     pub max_tip_updates: u64 = 0u64, // 0 = run indefinitely; > 0 = stop after N tip updates (tests)
     pub archive_new_blocks: bool = true, // false in pruned+indexed mode (only sparse on-demand blocks cached)
     pub electrum_decoys: u64 = 0u64, // Neutrino-style era-matched decoy blocks per on-demand P2P fetch
+    pub backfill_datadir: str = "",
+    pub backfill_index_dir: str = "",
+    pub backfill_index_hot_limit: u64 = 50_000u64,
+    pub backfill_archive_format: btc.bloodbank.ArchiveFormat = btc.bloodbank.ArchiveFormat.Compact,
+    pub backfill_enable_blocks: bool = false,
+    pub backfill_enable_index: bool = false,
+    pub backfill_enable_stats: bool = false,
+    pub backfill_assumevalid_hash: str = "",
+    pub backfill_assumevalid_height: u32 = 0u32,
 }
 
 priv const ON_DEMAND_TIMEOUT_NS: u64 = 8_000_000_000u64
@@ -533,6 +542,45 @@ pub fn follow_tip_on_fds_full(
     mut electrum_opt: Option<ElectrumServer>,
     mut esplora_opt: Option<EsploraServer>,
     cfg: LiveConfig,
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+    std.sys.IoError,
+    P2pError,
+    btc.bloodline.HeaderError,
+    btc.pulse.ConnectError,
+    btc.bloodbank.StoreError,
+} {
+    let bg_res_ch = std.sync.Channel.new<BackfillOutcome>(1u64)
+    defer std.sync.Channel.release<BackfillOutcome>(move bg_res_ch)
+    let no_bg_pend: Option<btc.bloodbank.SnapshotPending> = .None
+    follow_tip_on_fds_internal(
+        move fds,
+        mut header_chain,
+        mut chainstate,
+        mut mempool,
+        mut archive_opt,
+        mut stratum_opt,
+        mut shindex_opt,
+        mut electrum_opt,
+        mut esplora_opt,
+        cfg,
+        bg_res_ch,
+        mut no_bg_pend,
+    )?
+}
+
+priv fn follow_tip_on_fds_internal(
+    move fds: Vec<std.os.Fd>,
+    mut header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.pulse.ChainState,
+    mut mempool: btc.newblood.Mempool,
+    mut archive_opt: Option<btc.bloodbank.BlockArchive>,
+    mut stratum_opt: Option<btc.stone.StratumServer>,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+    mut electrum_opt: Option<ElectrumServer>,
+    mut esplora_opt: Option<EsploraServer>,
+    cfg: LiveConfig,
+    bg_res_ch: std.sync.Channel<BackfillOutcome>,
+    mut bg_pending_opt: Option<btc.bloodbank.SnapshotPending>,
 ) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
@@ -1472,6 +1520,40 @@ pub fn follow_tip_on_fds_full(
             if move prev_esrv is .Some(pe) { pe.close() }
         }
 
+        // Poll background AssumeUTXO 0 -> snapshot verification & backfill (runs across all 5 modes).
+        if bg_pending_opt is .Some(pend) {
+            if bg_res_ch.try_recv() is .Ok(outcome) {
+                match outcome {
+                    BackfillOutcome.Verified { .. } => {
+                        let _ = adopt_backfill_into_live(
+                            cfg.backfill_datadir,
+                            pend,
+                            header_chain,
+                            mut chainstate,
+                            mut archive_opt,
+                            mut shindex_opt,
+                            cfg.backfill_index_dir,
+                            cfg.backfill_index_hot_limit,
+                            outcome,
+                        )?
+                    },
+                    BackfillOutcome.Paused { tip_height } => {
+                        let _ = try { std.sys.Stdio.write_out("AssumeUTXO background validation paused at height $tip_height (will resume on restart).\n")?; true } catch { _ => false }
+                    },
+                    BackfillOutcome.HashMismatch { .. } => {
+                        let _ = try { std.sys.Stdio.write_out("CRITICAL: AssumeUTXO background validation hash_serialized_3 MISMATCH! Snapshot anchor failed verification.\n")?; true } catch { _ => false }
+                    },
+                    BackfillOutcome.TipHashMismatch { .. } => {
+                        let _ = try { std.sys.Stdio.write_out("CRITICAL: AssumeUTXO background validation tip block hash MISMATCH!\n")?; true } catch { _ => false }
+                    },
+                    BackfillOutcome.Failed { reason } => {
+                        let _ = try { std.sys.Stdio.write_out("AssumeUTXO background validation failed: $reason\n")?; true } catch { _ => false }
+                    },
+                }
+                bg_pending_opt = .None
+            }
+        }
+
         // Poll Esplora + mempool.space HTTP/1.1 + WebSocket server (with off-loop disk workers).
         if std.mem.replace(mut esplora_opt, .None) is .Some(hsrv) {
             loop {
@@ -1485,6 +1567,7 @@ pub fn follow_tip_on_fds_full(
             } else {
                 (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
             }
+            hsrv.stats_opt = chainstate.stats.clone()
             hsrv.poll_once(
                 header_chain,
                 chainstate,
@@ -2122,7 +2205,7 @@ pub fn follow_tip_multi_addrs_full(
     mut electrum_opt: Option<ElectrumServer>,
     mut esplora_opt: Option<EsploraServer>,
     cfg: LiveConfig,
-) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, ShutdownSignal } fails {
+) -> LiveStats needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, btc.bloodtest.Sigs, btc.bloodbank.LibcMadvise, ShutdownSignal } fails {
     std.sys.IoError,
     P2pError,
     btc.bloodline.HeaderError,
@@ -2141,51 +2224,122 @@ pub fn follow_tip_multi_addrs_full(
     let total_txs_srv = 0u64
     let total_compact = 0u64
 
-    loop {
-        if ShutdownSignal.requested() is .Some(_) { break }
-        let fds = Vec.new<std.os.Fd>()
-        let tried = 0u64
-        while tried < addrs.len && fds.len() < peer_cap {
-            let idx = (cursor + tried) % addrs.len
-            tried = tried + 1u64
-            let conn: Option<std.os.Fd> = try {
-                let fd = std.sys.Net.connect(addrs[idx], .Some(dial_timeout))?
-                .Some(move fd)
-            } catch {
-                std.sys.IoError { .. } => .None,
-            }
-            if move conn is .Some(fd) {
-                fds.push_linear(move fd)
-            }
+    let bg_res_ch = std.sync.Channel.new<BackfillOutcome>(1u64)
+    defer std.sync.Channel.release<BackfillOutcome>(move bg_res_ch)
+    let bg_req_ch = std.sync.Channel.new<(Vec<std.sys.SocketAddr>, btc.bloodline.HeaderChain, BackfillConfig)>(1u64)
+    defer std.sync.Channel.release<(Vec<std.sys.SocketAddr>, btc.bloodline.HeaderChain, BackfillConfig)>(move bg_req_ch)
+
+    scope {
+        let bg_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        defer bg_tasks.drain_with { move t => let _ = t.join() }
+
+        let bg_pending_opt: Option<btc.bloodbank.SnapshotPending> = if cfg.backfill_datadir != "" {
+            btc.bloodbank.SnapshotPending.load(cfg.backfill_datadir)
+        } else {
+            .None
         }
-        cursor = if addrs.len > 0u64 { (cursor + tried) % addrs.len } else { 0u64 }
-        if fds.is_empty() {
-            close_fd_vec(move fds)
-            break
+        if bg_pending_opt is .Some(pend) {
+            let _ = try {
+                std.sys.Stdio.write_out("AssumeUTXO SNAPSHOT_PENDING detected (target height=${pend.snapshot_height}); starting throttled background 0 -> snapshot verification & backfill...\n")?
+                true
+            } catch {
+                _ => false,
+            }
+            let bcfg = BackfillConfig {
+                datadir: cfg.backfill_datadir.clone(),
+                pending: pend,
+                enable_blocks_bg: cfg.backfill_enable_blocks,
+                enable_index_bg: cfg.backfill_enable_index,
+                enable_stats_bg: cfg.backfill_enable_stats,
+                archive_format: cfg.backfill_archive_format,
+                halving_interval: cfg.halving_interval,
+                verify_scripts: cfg.verify_scripts,
+                assumevalid_hash: cfg.backfill_assumevalid_hash.clone(),
+                assumevalid_height: cfg.backfill_assumevalid_height,
+                hot_limit: 100_000u64,
+                shindex_hot_limit: cfg.backfill_index_hot_limit,
+                max_peers: 4u64,
+                now_unix: cfg.now_unix,
+                headers_path: cfg.headers_path.clone(),
+                peers_path: cfg.peers_path.clone(),
+            }
+            let _ = bg_req_ch.send((addrs.to_vec(), header_chain.clone(), bcfg))
+            let bt = fork {
+                if (try bg_req_ch.recv()) is .Ok((b_addrs, b_hc, b_cfg)) {
+                    let out = run_assumeutxo_backfill_p2p(b_addrs.view_of(), b_hc, b_cfg)
+                    let _ = bg_res_ch.send(out)
+                }
+            }
+            bg_tasks.push_linear(move bt)
         }
 
-        let st = follow_tip_on_fds_full(
-            move fds,
-            mut header_chain,
-            mut chainstate,
-            mut mempool,
-            mut archive_opt,
-            mut stratum_opt,
-            mut shindex_opt,
-            mut electrum_opt,
-            mut esplora_opt,
-            cfg.clone(),
-        )?
-        total_blocks = total_blocks + st.blocks_connected
-        total_mined = total_mined + st.blocks_mined
-        total_reorgs = total_reorgs + st.reorgs
-        total_served = total_served + st.blocks_served
-        total_hdrs = total_hdrs + st.headers_served
-        total_txs_acc = total_txs_acc + st.txs_accepted
-        total_txs_srv = total_txs_srv + st.txs_served
-        total_compact = total_compact + st.compact_blocks_reconstructed
-        if cfg.max_tip_updates > 0u64 {
-            break
+        loop {
+            if ShutdownSignal.requested() is .Some(_) { break }
+            // Also check backfill completion between reconnects (e.g. when Esplora is disabled).
+            if bg_pending_opt is .Some(pend) {
+                if bg_res_ch.try_recv() is .Ok(outcome) {
+                    if outcome is BackfillOutcome.Verified { .. } {
+                        let _ = adopt_backfill_into_live(
+                            cfg.backfill_datadir,
+                            pend,
+                            header_chain,
+                            mut chainstate,
+                            mut archive_opt,
+                            mut shindex_opt,
+                            cfg.backfill_index_dir,
+                            cfg.backfill_index_hot_limit,
+                            outcome,
+                        )?
+                    }
+                    bg_pending_opt = .None
+                }
+            }
+            let fds = Vec.new<std.os.Fd>()
+            let tried = 0u64
+            while tried < addrs.len && fds.len() < peer_cap {
+                let idx = (cursor + tried) % addrs.len
+                tried = tried + 1u64
+                let conn: Option<std.os.Fd> = try {
+                    let fd = std.sys.Net.connect(addrs[idx], .Some(dial_timeout))?
+                    .Some(move fd)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if move conn is .Some(fd) {
+                    fds.push_linear(move fd)
+                }
+            }
+            cursor = if addrs.len > 0u64 { (cursor + tried) % addrs.len } else { 0u64 }
+            if fds.is_empty() {
+                close_fd_vec(move fds)
+                break
+            }
+
+            let st = follow_tip_on_fds_internal(
+                move fds,
+                mut header_chain,
+                mut chainstate,
+                mut mempool,
+                mut archive_opt,
+                mut stratum_opt,
+                mut shindex_opt,
+                mut electrum_opt,
+                mut esplora_opt,
+                cfg.clone(),
+                bg_res_ch,
+                mut bg_pending_opt,
+            )?
+            total_blocks = total_blocks + st.blocks_connected
+            total_mined = total_mined + st.blocks_mined
+            total_reorgs = total_reorgs + st.reorgs
+            total_served = total_served + st.blocks_served
+            total_hdrs = total_hdrs + st.headers_served
+            total_txs_acc = total_txs_acc + st.txs_accepted
+            total_txs_srv = total_txs_srv + st.txs_served
+            total_compact = total_compact + st.compact_blocks_reconstructed
+            if cfg.max_tip_updates > 0u64 {
+                break
+            }
         }
     }
 

@@ -1,0 +1,395 @@
+/// Background `0 -> snapshot_height` AssumeUTXO verification & history backfill (`btc.veins`).
+///
+/// Phase 1 (`pruned` & `wallet`): validates blocks `0..=snapshot_height` in an isolated
+/// `$datadir/utxo_bg/` store, verifies `hash_serialized_3` against the AssumeUTXO anchor,
+/// and deletes `utxo_bg/` + `$datadir/SNAPSHOT_PENDING` (pausing/resuming cleanly across restarts).
+///
+/// Phase 2 (`indexed`, `archival` & `explorer`): additionally populates `blocks_bg/`, `index_bg/`,
+/// and `stats_bg/` during the same pass, then adopts them into live storage once verified.
+namespace btc.veins;
+
+@derive(std.Eq, std.Show)
+pub enum BackfillOutcome {
+    Verified {
+        snapshot_height: u32,
+        coins_verified: u64,
+        has_blocks_bg: bool,
+        has_index_bg: bool,
+        has_stats_bg: bool,
+    },
+    Paused {
+        tip_height: u32,
+    },
+    TipHashMismatch {
+        expected: [u8; 32],
+        got: [u8; 32],
+    },
+    HashMismatch {
+        expected: [u8; 32],
+        got: [u8; 32],
+    },
+    Failed {
+        reason: str,
+    },
+}
+
+pub struct BackfillConfig {
+    pub datadir: str,
+    pub pending: btc.bloodbank.SnapshotPending,
+    pub enable_blocks_bg: bool,
+    pub enable_index_bg: bool,
+    pub enable_stats_bg: bool,
+    pub archive_format: btc.bloodbank.ArchiveFormat = btc.bloodbank.ArchiveFormat.Compact,
+    pub halving_interval: u32 = 210_000u32,
+    pub verify_scripts: bool = true,
+    pub assumevalid_hash: str = "",
+    pub assumevalid_height: u32 = 0u32,
+    pub hot_limit: u64 = 100_000u64,
+    pub shindex_hot_limit: u64 = 50_000u64,
+    pub max_peers: u64 = 4u64,
+    pub now_unix: u32 = 0u32,
+    pub headers_path: str = "",
+    pub peers_path: str = "",
+}
+
+priv fn bg_utxo_dir(datadir: str) -> str { "$datadir/utxo_bg" }
+priv fn bg_blocks_dir(datadir: str) -> str { "$datadir/blocks_bg" }
+priv fn bg_index_dir(datadir: str) -> str { "$datadir/index_bg" }
+priv fn bg_stats_dir(datadir: str) -> str { "$datadir/stats_bg" }
+
+priv fn verify_backfill_tip(
+    mut bg_cs: btc.pulse.ChainState,
+    bcfg: BackfillConfig,
+) -> BackfillOutcome needs { std.sys.Fs } {
+    let target_h = bcfg.pending.snapshot_height
+    if !bg_cs.has_genesis || bg_cs.tip_height < target_h {
+        let _ = try { bg_cs.flush()?; true } catch { _ => false }
+        return BackfillOutcome.Paused { tip_height: bg_cs.tip_height }
+    }
+    if bg_cs.tip_hash != bcfg.pending.base_hash {
+        return BackfillOutcome.TipHashMismatch {
+            expected: bcfg.pending.base_hash,
+            got: bg_cs.tip_hash,
+        }
+    }
+    let _ = try { bg_cs.flush_pending_stats(true)?; true } catch { _ => false }
+    let hs3_res: Result<([u8; 32], u64), str> = try {
+        .Ok(btc.bloodbank.compute_utxo_hash_serialized_3(mut bg_cs.utxo)?)
+    } catch {
+        _ => .Err("Failed computing hash_serialized_3 on utxo_bg"),
+    }
+    match hs3_res {
+        .Err(reason) => BackfillOutcome.Failed { reason },
+        .Ok((got_hs3, coins_verified)) => {
+            if got_hs3 != bcfg.pending.expected_hash_serialized_3 {
+                BackfillOutcome.HashMismatch {
+                    expected: bcfg.pending.expected_hash_serialized_3,
+                    got: got_hs3,
+                }
+            } else {
+                BackfillOutcome.Verified {
+                    snapshot_height: target_h,
+                    coins_verified,
+                    has_blocks_bg: bcfg.enable_blocks_bg,
+                    has_index_bg: bcfg.enable_index_bg,
+                    has_stats_bg: bcfg.enable_stats_bg,
+                }
+            }
+        },
+    }
+}
+
+/// Runs throttled background `0 -> snapshot_height` AssumeUTXO validation & backfill over P2P.
+/// Safe to interrupt via `ShutdownSignal`: flushes `utxo_bg/` cleanly and resumes on next restart.
+pub fn run_assumeutxo_backfill_p2p(
+    addrs: [std.sys.SocketAddr],
+    header_chain: btc.bloodline.HeaderChain,
+    bcfg: BackfillConfig,
+) -> BackfillOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    btc.bloodtest.Sigs,
+    btc.bloodbank.LibcMadvise,
+    ShutdownSignal,
+} {
+    let udir = bg_utxo_dir(bcfg.datadir)
+    let cs_opt: Option<btc.pulse.ChainState> = try {
+        .Some(btc.pulse.ChainState.open(udir, bcfg.hot_limit, 0u64)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(bg_cs) = move cs_opt else {
+        return BackfillOutcome.Failed { reason: "Could not open utxo_bg" }
+    }
+    defer bg_cs.close()
+
+    if bcfg.enable_stats_bg {
+        let _ = try { bg_cs.enable_stats(bg_stats_dir(bcfg.datadir))?; true } catch { _ => false }
+    }
+
+    let target_h = bcfg.pending.snapshot_height
+    if !bg_cs.has_genesis || bg_cs.tip_height < target_h {
+        let remaining = if bg_cs.has_genesis {
+            (target_h - bg_cs.tip_height).to_u64()
+        } else {
+            target_h.to_u64() + 1u64
+        }
+        let bg_hc = header_chain.clone()
+        let ibd_cfg = IbdConfig {
+            batch_window: 16u64,
+            reorder_budget_bytes: 32u64 * 1_048_576u64,
+            max_header_rounds: 0u64,
+            max_blocks: remaining,
+            halving_interval: bcfg.halving_interval,
+            verify_scripts: bcfg.verify_scripts,
+            assumevalid_hash: bcfg.assumevalid_hash.clone(),
+            assumevalid_height: bcfg.assumevalid_height,
+            progress_every: 2000u64,
+            now_unix: bcfg.now_unix,
+            headers_path: "",
+            peers_path: bcfg.peers_path.clone(),
+            archive_dir: if bcfg.enable_blocks_bg { bg_blocks_dir(bcfg.datadir) } else { "" },
+            archive_format: bcfg.archive_format,
+            shindex_dir: if bcfg.enable_index_bg { bg_index_dir(bcfg.datadir) } else { "" },
+            shindex_hot_limit: bcfg.shindex_hot_limit,
+            max_peers_cap: bcfg.max_peers,
+            stage_dir: "",
+            stage_budget_bytes: 0u64,
+            max_reconnects: 2u64,
+        }
+        let ok = try {
+            let _ = ibd_sync_multi_addrs(addrs, bcfg.max_peers, mut bg_hc, mut bg_cs, ibd_cfg)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok && (!bg_cs.has_genesis || bg_cs.tip_height < target_h) {
+            let _ = try { bg_cs.flush()?; true } catch { _ => false }
+            return BackfillOutcome.Paused { tip_height: bg_cs.tip_height }
+        }
+    }
+
+    verify_backfill_tip(mut bg_cs, bcfg)
+}
+
+/// Runs deterministic `0 -> snapshot_height` AssumeUTXO validation & backfill from a local
+/// `BlockArchive` directory (used by tests and local-archive backfill).
+pub fn run_assumeutxo_backfill_local(
+    src_blocks_dir: str,
+    header_chain: btc.bloodline.HeaderChain,
+    bcfg: BackfillConfig,
+    max_step_height_opt: Option<u32>,
+) -> BackfillOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    btc.bloodtest.Sigs,
+    btc.bloodbank.LibcMadvise,
+} {
+    let udir = bg_utxo_dir(bcfg.datadir)
+    let cs_opt: Option<btc.pulse.ChainState> = try {
+        .Some(btc.pulse.ChainState.open(udir, bcfg.hot_limit, 0u64)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(bg_cs) = move cs_opt else {
+        return BackfillOutcome.Failed { reason: "Could not open utxo_bg" }
+    }
+    defer bg_cs.close()
+
+    if bcfg.enable_stats_bg {
+        let _ = try { bg_cs.enable_stats(bg_stats_dir(bcfg.datadir))?; true } catch { _ => false }
+    }
+
+    let target_h = bcfg.pending.snapshot_height
+    let cap_h = match max_step_height_opt {
+        .Some(mh) => if mh < target_h { mh } else { target_h },
+        .None => target_h,
+    }
+
+    if !bg_cs.has_genesis || bg_cs.tip_height < cap_h {
+        let bg_sh: Option<btc.bloodbank.ShIndex> = if bcfg.enable_index_bg {
+            try {
+                .Some(btc.bloodbank.ShIndex.open_with_hot_limit(bg_index_dir(bcfg.datadir), bcfg.shindex_hot_limit)?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let bg_arch: Option<btc.bloodbank.BlockArchive> = if bcfg.enable_blocks_bg {
+            try {
+                .Some(btc.bloodbank.BlockArchive.open_with_format(
+                    bg_blocks_dir(bcfg.datadir),
+                    header_chain.params.magic,
+                    0u64,
+                    bcfg.archive_format,
+                )?)
+            } catch {
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        let ibd_cfg = IbdConfig {
+            batch_window: 16u64,
+            max_header_rounds: 0u64,
+            max_blocks: 0u64,
+            halving_interval: bcfg.halving_interval,
+            verify_scripts: bcfg.verify_scripts,
+            assumevalid_hash: bcfg.assumevalid_hash.clone(),
+            assumevalid_height: bcfg.assumevalid_height,
+            progress_every: 2000u64,
+            now_unix: bcfg.now_unix,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+        let ok = try {
+            let _ = reindex_from_local_archive(
+                src_blocks_dir,
+                header_chain,
+                mut bg_cs,
+                ibd_cfg,
+                mut bg_sh,
+                mut bg_arch,
+                .Some(cap_h),
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok {
+            return BackfillOutcome.Failed { reason: "Local backfill reindex failed" }
+        }
+    }
+
+    verify_backfill_tip(mut bg_cs, bcfg)
+}
+
+/// Adopts verified background `blocks_bg/`, `stats_bg/`, and `index_bg/` into live node stores,
+/// then deletes `$datadir/utxo_bg/` and `$datadir/SNAPSHOT_PENDING`.
+pub fn adopt_backfill_into_live(
+    datadir: str,
+    pending: btc.bloodbank.SnapshotPending,
+    header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.pulse.ChainState,
+    mut archive_opt: Option<btc.bloodbank.BlockArchive>,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+    shindex_dir: str,
+    shindex_hot_limit: u64,
+    outcome: BackfillOutcome,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let BackfillOutcome.Verified {
+        snapshot_height,
+        coins_verified,
+        has_blocks_bg,
+        has_index_bg,
+        has_stats_bg,
+    } = outcome else {
+        return false
+    }
+
+    // 1. Adopt `blocks_bg/` -> live `BlockArchive` (`blocks/`).
+    if has_blocks_bg {
+        if std.mem.replace(mut archive_opt, .None) is .Some(arch) {
+            let mut_arch = arch
+            let adopted_blks = try {
+                mut_arch.adopt_from(bg_blocks_dir(datadir))?
+            } catch {
+                _ => 0u64,
+            }
+            let _ = try { std.sys.Stdio.write_out("AssumeUTXO backfill: adopted $adopted_blks blocks from blocks_bg/\n")?; true } catch { _ => false }
+            archive_opt = .Some(mut_arch)
+        }
+    }
+
+    // 2. Adopt `stats_bg/` -> live `BlockStatsStore` (`stats/`).
+    if has_stats_bg {
+        let _ = try { chainstate.flush_pending_stats(false)?; true } catch { _ => false }
+        if std.mem.replace(mut chainstate.stats, .None) is .Some(st) {
+            let mut_st = st
+            let adopted_rows = try {
+                mut_st.adopt_from(bg_stats_dir(datadir), snapshot_height)?
+            } catch {
+                _ => 0u64,
+            }
+            let _ = try { std.sys.Stdio.write_out("AssumeUTXO backfill: adopted $adopted_rows block stats rows from stats_bg/\n")?; true } catch { _ => false }
+            chainstate.stats = .Some(mut_st)
+        }
+    }
+
+    // 3. Adopt `index_bg/` -> live `ShIndex` (`index/`):
+    //    Catch `index_bg/` up across the small post-snapshot tail `snapshot_height+1..=tip`
+    //    using local `BlockArchive` (if available), then atomically swap `index_bg/` -> `index/`.
+    if has_index_bg && shindex_dir != "" && (shindex_opt is .Some(_)) {
+        let bdir = bg_index_dir(datadir)
+        let bg_si_opt: Option<btc.bloodbank.ShIndex> = try {
+            .Some(btc.bloodbank.ShIndex.open_with_hot_limit(bdir, shindex_hot_limit)?)
+        } catch {
+            _ => .None,
+        }
+        if bg_si_opt is .Some(bg_si) {
+            if archive_opt is .Some(arch) {
+                let ap = header_chain.active_path_hashes()
+                let tail_start = snapshot_height.to_u64() + 1u64
+                let tail_end = if chainstate.has_genesis { chainstate.tip_height.to_u64() + 1u64 } else { 0u64 }
+                let empty_spent = Vec.new<Vec<Vec<u8>>>()
+                let h = tail_start
+                while h < tail_end && h < ap.len() {
+                    let raw_opt: Option<Vec<u8>> = try { arch.get_raw_block(ap[h])? } catch { _ => .None }
+                    if raw_opt is .Some(raw) {
+                        if (try btc.wire.Block.decode_exact(raw.view_of())) is .Ok(blk) {
+                            let txids = Vec.with_capacity<[u8; 32]>(blk.txs.len())
+                            for tx in blk.txs { txids.push(tx.txid()) }
+                            let _ = try { bg_si.index_block_ibd(blk, txids.view_of(), h.to_u32(), empty_spent.view_of())?; true } catch { _ => false }
+                        }
+                    }
+                    h = h + 1u64
+                }
+            }
+            let _ = try { bg_si.flush()?; true } catch { _ => false }
+            // Drop old live ShIndex handle, swap directories, reopen unified ShIndex.
+            let _ = std.mem.replace(mut shindex_opt, .None)
+            let old_dir = "$shindex_dir.pre_backfill"
+            let _ = try { std.sys.Fs.remove_tree(old_dir)?; true } catch { std.sys.IoError { .. } => false }
+            let moved_old = try { std.sys.Fs.rename(shindex_dir, old_dir)?; true } catch { std.sys.IoError { .. } => false }
+            let moved_new = try { std.sys.Fs.rename(bdir, shindex_dir)?; true } catch { std.sys.IoError { .. } => false }
+            if moved_new {
+                let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(datadir))?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(old_dir)?; true } catch { std.sys.IoError { .. } => false }
+                let reopened: Option<btc.bloodbank.ShIndex> = try {
+                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, shindex_hot_limit)?)
+                } catch {
+                    _ => .None,
+                }
+                shindex_opt = move reopened
+                let _ = try { std.sys.Stdio.write_out("AssumeUTXO backfill: swapped unified index_bg/ -> $shindex_dir\n")?; true } catch { _ => false }
+            } else if moved_old {
+                let _ = try { std.sys.Fs.rename(old_dir, shindex_dir)?; true } catch { std.sys.IoError { .. } => false }
+                let reopened: Option<btc.bloodbank.ShIndex> = try {
+                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, shindex_hot_limit)?)
+                } catch {
+                    _ => .None,
+                }
+                shindex_opt = move reopened
+            }
+        }
+    }
+
+    // 4. Clean up `utxo_bg/` and remove `$datadir/SNAPSHOT_PENDING`.
+    let _ = try { std.sys.Fs.remove_tree(bg_utxo_dir(datadir))?; true } catch { std.sys.IoError { .. } => false }
+    btc.bloodbank.SnapshotPending.remove(datadir)
+    let _ = try {
+        std.sys.Stdio.write_out("AssumeUTXO background validation verified ($coins_verified live coins at height $snapshot_height); cleaned up utxo_bg/.\n")?
+        true
+    } catch {
+        _ => false,
+    }
+    true
+}

@@ -1,0 +1,172 @@
+namespace btc.veins;
+
+test "AssumeUTXO background backfill: Phase 1 pause/resume/hash-verify + Phase 2 blocks/index/stats adoption" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Null,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
+    } {
+        let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let src_arch = btc.bloodbank.BlockArchive.open("bf_src", params.magic, 0u64)?
+
+        // Build 5-block regtest chain (0..=4) in `bf_src`.
+        let gen_hdr = hc.nodes[0u64].header
+        let gen_hash = hc.nodes[0u64].hash
+        let gen_cb_hex = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        let gen_cb_raw = std.enc.hex_decode_vec(gen_cb_hex)?
+        let gen_txs = Vec.new<btc.wire.Tx>()
+        gen_txs.push(btc.wire.Tx.decode_exact(gen_cb_raw.view_of())?)
+        let gen_blk = btc.wire.Block { header: gen_hdr.clone(), txs: move gen_txs }
+        let gen_raw = std.bytes.Bytes.new()
+        gen_blk.encode(mut gen_raw)
+        let _ = src_arch.put_raw_block(gen_hash, gen_raw.view_of())?
+
+        let block_hashes = Vec.new<[u8; 32]>()
+        block_hashes.push(gen_hash)
+        let cb_txids = Vec.new<[u8; 32]>()
+        cb_txids.push(gen_blk.txs[0u64].txid())
+
+        let prev_hash = gen_hash
+        let prev_time = gen_hdr.time
+        for h in 1u32..5u32 {
+            let blk = mine_ibd_block(prev_hash, h, prev_time + 10u32)
+            let bhash = blk.header.block_hash()
+            let _ = hc.add_header(blk.header.clone(), prev_time + 600u32)?
+            let braw = std.bytes.Bytes.new()
+            blk.encode(mut braw)
+            let _ = src_arch.put_raw_block(bhash, braw.view_of())?
+            block_hashes.push(bhash)
+            cb_txids.push(blk.txs[0u64].txid())
+            prev_hash = bhash
+            prev_time = blk.header.time
+        }
+
+        // Compute ground-truth `hash_serialized_3` at snapshot_height = 2.
+        let ref_cs = btc.pulse.ChainState.open("bf_ref_utxo", 10_000u64, 0u64)?
+        defer ref_cs.close()
+        let no_sh: Option<btc.bloodbank.ShIndex> = .None
+        let no_da: Option<btc.bloodbank.BlockArchive> = .None
+        let ref_cfg = IbdConfig {
+            batch_window: 16u64,
+            max_header_rounds: 0u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 100u64,
+            now_unix: 0u32,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+        let _ = reindex_from_local_archive("bf_src", hc, mut ref_cs, ref_cfg, mut no_sh, mut no_da, .Some(2u32))?
+        let (gt_hs3, gt_coins) = btc.bloodbank.compute_utxo_hash_serialized_3(mut ref_cs.utxo)?
+        assert gt_coins == 2u64
+
+        // Prepare live explorer node directory (`bf_node`) simulating post-snapshot live blocks 3 & 4.
+        let datadir = "bf_node"
+        std.sys.Fs.make_dir_all(datadir)?
+        let pend = btc.bloodbank.SnapshotPending {
+            snapshot_height: 2u32,
+            base_hash: block_hashes[2u64],
+            expected_hash_serialized_3: gt_hs3,
+        }
+        pend.save(datadir)?
+        assert btc.bloodbank.SnapshotPending.load(datadir) is .Some(_)
+
+        // Live `blocks/`, `index/`, and `stats/` only have post-snapshot blocks 3 & 4 initially.
+        let live_arch = btc.bloodbank.BlockArchive.open("$datadir/blocks", params.magic, 0u64)?
+        let live_si = btc.bloodbank.ShIndex.open_with_hot_limit("$datadir/index", 10_000u64)?
+        let live_cs = btc.pulse.ChainState.open("$datadir/utxo", 10_000u64, 16u64)?
+        defer live_cs.close()
+        live_cs.tip_height = 4u32
+        live_cs.tip_hash = block_hashes[4u64]
+        live_cs.has_genesis = true
+        live_cs.enable_stats("$datadir/stats")?
+        let empty_u64 = Vec.new<u64>()
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+        for h in 3u32..5u32 {
+            let .Some(raw) = src_arch.get_raw_block(block_hashes[h.to_u64()])? else { assert false; return }
+            let _ = live_arch.put_raw_block(block_hashes[h.to_u64()], raw.view_of())?
+            let blk = btc.wire.Block.decode_exact(raw.view_of())?
+            let txids = [blk.txs[0u64].txid()]
+            live_si.index_block_ibd(blk, txids, h, empty_spent.view_of())?
+            if std.mem.replace(mut live_cs.stats, .None) is .Some(st) {
+                st.record_block(h, raw.len().to_u32(), (raw.len() * 4u64).to_u32(), 1u32, empty_u64.view_of(), empty_u64.view_of())?
+                st.sync()?
+                live_cs.stats = .Some(st)
+            }
+        }
+        live_si.flush()?
+        assert !live_arch.contains(block_hashes[0u64])
+        assert live_arch.contains(block_hashes[3u64])
+
+        let bcfg = BackfillConfig {
+            datadir: datadir.clone(),
+            pending: pend,
+            enable_blocks_bg: true,
+            enable_index_bg: true,
+            enable_stats_bg: true,
+            archive_format: btc.bloodbank.ArchiveFormat.Core,
+            halving_interval: 150u32,
+            verify_scripts: true,
+        }
+
+        // Step 1: Pause mid-backfill at height 1 -> must report Paused and keep SNAPSHOT_PENDING.
+        let out_paused = run_assumeutxo_backfill_local("bf_src", hc, bcfg.clone(), .Some(1u32))
+        assert out_paused is BackfillOutcome.Paused { tip_height: 1u32 }
+        assert btc.bloodbank.SnapshotPending.load(datadir) is .Some(_)
+
+        // Step 2: Tampered anchor check -> must report HashMismatch.
+        let bad_hs3 = gt_hs3
+        bad_hs3[0u64] = bad_hs3[0u64] ^ 0xffu8
+        let bad_cfg = bcfg.clone()
+        bad_cfg.pending.expected_hash_serialized_3 = bad_hs3
+        let out_bad = run_assumeutxo_backfill_local("bf_src", hc, bad_cfg, .None)
+        assert out_bad is BackfillOutcome.HashMismatch { .. }
+
+        // Step 3: Resume with real anchor -> must finish at height 2 and return Verified!
+        let out_ok = run_assumeutxo_backfill_local("bf_src", hc, bcfg, .None)
+        assert out_ok is BackfillOutcome.Verified { snapshot_height: 2u32, coins_verified: 2u64, .. }
+
+        // Step 4: Adopt Phase 2 stores into live node.
+        let arch_opt: Option<btc.bloodbank.BlockArchive> = .Some(live_arch)
+        let si_opt: Option<btc.bloodbank.ShIndex> = .Some(live_si)
+        let adopted = adopt_backfill_into_live(
+            datadir,
+            pend,
+            hc,
+            mut live_cs,
+            mut arch_opt,
+            mut si_opt,
+            "$datadir/index",
+            10_000u64,
+            out_ok,
+        )?
+        assert adopted
+
+        // Verify SNAPSHOT_PENDING and utxo_bg/ are cleaned up.
+        assert btc.bloodbank.SnapshotPending.load(datadir) is .None
+        assert !std.sys.Fs.exists("$datadir/utxo_bg")?
+
+        // Verify live BlockArchive now has ALL 5 blocks (0..=4).
+        let .Some(final_arch) = arch_opt else { assert false; return }
+        for h in 0u64..5u64 {
+            assert final_arch.contains(block_hashes[h])
+        }
+
+        // Verify live BlockStatsStore has BOTH pre-snapshot (0..=2) and post-snapshot (3..=4) rows.
+        let .Some(final_st) = live_cs.stats else { assert false; return }
+        for h in 0u32..5u32 {
+            assert final_st.get_block_stats(h) is .Some(_)
+        }
+
+        // Verify live ShIndex finds txids from BOTH pre-snapshot (h=1,2) and post-snapshot (h=3,4).
+        let .Some(final_si) = si_opt else { assert false; return }
+        for h in 1u64..5u64 {
+            assert !final_si.find_tx_candidates(cb_txids[h]).is_empty()
+        }
+    }
+}

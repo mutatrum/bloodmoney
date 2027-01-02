@@ -4,7 +4,7 @@ A Bitcoin full node focused on Initial Block Download (IBD), written in [Blood](
 
 ## Status
 
-Full IBD, archival, Cluster Mempool, Stratum Local mining, Electrum 1.4, and Esplora / `mempool.space` frontend node (`95/95` workspace tests passing on `blood 0.0.30`, verified under `--asan`, `--release --guard=underflow`, VM coverage-guided `--fuzz`, and `SimFs` power-loss cut sweeps), live-validated on Bitcoin mainnet from **genesis to tip (`982,764+`)** (`165.7M` live UTXOs in **~11 to 13 GiB** `WSEG0005`, full archival + `SHSEG004` + `stats/` running live on both x86_64 and Raspberry Pi 5 `aarch64`), plus `1m 51s` cold-start AssumeUTXO import (`mainnet-965000-utxos.dat`). See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
+Full IBD, archival, Cluster Mempool, Stratum Local mining, Electrum 1.4, and Esplora / `mempool.space` frontend node (`96/96` workspace tests passing on `blood 0.0.30`, verified under `--asan`, `--release --guard=underflow`, VM coverage-guided `--fuzz`, and `SimFs` power-loss cut sweeps), live-validated on Bitcoin mainnet from **genesis to tip (`982,764+`)** (`165.7M` live UTXOs in **~11 to 13 GiB** `WSEG0005`, full archival + `SHSEG004` + `stats/` running live on both x86_64 and Raspberry Pi 5 `aarch64`), plus `1m 51s` cold-start AssumeUTXO import (`mainnet-965000-utxos.dat`) with automatic background `0 -> snapshot` verification & Phase 2 history backfill. See [PLAN.md](PLAN.md) for architecture details and [logs/README.md](logs/README.md) for mainnet benchmark history.
 
 ## Architecture
 
@@ -26,11 +26,11 @@ Select a node role with **`BLOODMONEY_MODE`** (`pruned`, `wallet`, `indexed`, `a
 |---|---|---|---|---|---|
 | **`pruned`** *(default)* | Minimal validating / Stratum Local mining node | **~12 GiB** | `headers.bin`, `utxo/` (`WSEG0005`) | Native (~2 min) | Off |
 | **`wallet`** | Fast-start live-UTXO wallet + mining node | **~14 GiB** | `pruned` + `WSEG0005` `SHX` (~1.75 GiB) | Native (~2 min) | `< 1 ms` live balances & UTXOs + mempool (no spent pre-history) |
-| **`indexed`** | Personal full-history wallet + mining node | **~85 GiB** | `wallet` + `index/` (`SHSEG004`: `tx_by_id` + `sh_to_txs`) + sparse `blocks/` cache | Genesis IBD* | Full history (on-demand P2P + decoys) + `< 1 ms` live UTXOs |
-| **`archival`** | Pure block seeder / archival relay | **~515 GiB** (`compact`) / **~720 GiB** (`core`) | `pruned` + full `blocks/` (`BMB1` or `core`) | Genesis IBD* | Off (serves P2P `getdata`) |
-| **`explorer`** | Full sovereign node (`mempool-frontend` + Sparrow) | **~595 GiB** (`compact`) / **~800 GiB** (`core`) | `archival` + `WSEG0005` `SHX` + `index/` (`SHSEG004`) + `stats/` (`block_stats.bin` + `tx_fees.bin`) | Genesis IBD* | Full history (100% local) + `mempool.space` UI/WS + `< 1 ms` mega-address UTXOs |
+| **`indexed`** | Personal full-history wallet + mining node | **~85 GiB** | `wallet` + `index/` (`SHSEG004`: `tx_by_id` + `sh_to_txs`) + sparse `blocks/` cache | Native (~2 min + bg backfill) | Full history (on-demand P2P + decoys) + `< 1 ms` live UTXOs |
+| **`archival`** | Pure block seeder / archival relay | **~515 GiB** (`compact`) / **~720 GiB** (`core`) | `pruned` + full `blocks/` (`BMB1` or `core`) | Native (~2 min + bg backfill) | Off (serves P2P `getdata`) |
+| **`explorer`** | Full sovereign node (`mempool-frontend` + Sparrow) | **~595 GiB** (`compact`) / **~800 GiB** (`core`) | `archival` + `WSEG0005` `SHX` + `index/` (`SHSEG004`) + `stats/` (`block_stats.bin` + `tx_fees.bin`) | Native (~2 min + bg backfill) | Full history (100% local) + `mempool.space` UI/WS + `< 1 ms` mega-address UTXOs |
 
-*\*`indexed`, `archival`, and `explorer` require blocks `0..snapshot_height` for complete history until background genesis-to-snapshot IBD is added.*
+*All 5 modes boot from a `utxo.dat` snapshot in ~2 minutes; `SNAPSHOT_PENDING` triggers throttled background `0 -> snapshot_height` verification (`utxo_bg/`) and automatic Phase 2 adoption of `blocks_bg/`, `index_bg/`, and `stats_bg/` into live storage.*
 
 ## Workspace layout
 

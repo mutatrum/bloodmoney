@@ -615,7 +615,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         let lms = (std.sys.Clock.now() - lt0) / 1_000_000u64
                         let lbase_hex = btc.wire.hash_to_display_hex(lst.base_hash)
                         let lhs3_hex = btc.wire.hash_to_display_hex(lst.hash_serialized_3)
-                        std.sys.Stdio.write_out("AssumeUTXO loaded: coins=${lst.coins_loaded} txs=${lst.txs_loaded} base_height=${lst.base_height} base_hash=$lbase_hex hash_serialized_3=$lhs3_hex elapsed=${lms}ms\n")?
+                        let sp = btc.bloodbank.SnapshotPending {
+                            snapshot_height: lst.base_height,
+                            base_hash: lst.base_hash,
+                            expected_hash_serialized_3: lst.hash_serialized_3,
+                        }
+                        sp.save(datadir)?
+                        std.sys.Stdio.write_out("AssumeUTXO loaded: coins=${lst.coins_loaded} txs=${lst.txs_loaded} base_height=${lst.base_height} base_hash=$lbase_hex hash_serialized_3=$lhs3_hex elapsed=${lms}ms (wrote SNAPSHOT_PENDING for background verification)\n")?
                     }
                 }
             }
@@ -798,7 +804,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 max_blocks,
                 halving_interval: halving,
                 verify_scripts,
-                assumevalid_hash,
+                assumevalid_hash: assumevalid_hash.clone(),
                 assumevalid_height,
                 progress_every,
                 now_unix,
@@ -1312,6 +1318,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                                 max_tip_updates: 0u64,
                                 archive_new_blocks: enable_archive,
                                 electrum_decoys,
+                                backfill_datadir: datadir.clone(),
+                                backfill_index_dir: shindex_dir.clone(),
+                                backfill_index_hot_limit: live_shindex_hot,
+                                backfill_archive_format: archive_format,
+                                backfill_enable_blocks: enable_archive,
+                                backfill_enable_index: enable_shindex,
+                                backfill_enable_stats: enable_archive && enable_shindex,
+                                backfill_assumevalid_hash: assumevalid_hash.clone(),
+                                backfill_assumevalid_height: assumevalid_height,
                             }
                             let _ = btc.veins.follow_tip_multi_addrs_full(
                                 addrs.view_of(),
