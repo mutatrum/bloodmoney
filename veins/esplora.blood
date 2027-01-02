@@ -792,10 +792,11 @@ pub linear struct EsploraClient {
     pub ws_track_txid: Option<[u8; 32]>,
     pub ws_track_mempool_block: Option<u64>,
     pub ws_track_mb_seq: u64,
+    pub ws_track_prev_txids: Map<uint.U256, bool>,
 }
 
 priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
-    let EsploraClient { id, fd, rx_buf, tx_buf, alive, is_ws, ws_want_blocks, ws_want_mempool_blocks, ws_want_stats, ws_track_sh, ws_track_txid, ws_track_mempool_block, ws_track_mb_seq } = move c
+    let EsploraClient { id, fd, rx_buf, tx_buf, alive, is_ws, ws_want_blocks, ws_want_mempool_blocks, ws_want_stats, ws_track_sh, ws_track_txid, ws_track_mempool_block, ws_track_mb_seq, ws_track_prev_txids } = move c
     let _ = id
     let _ = rx_buf
     let _ = tx_buf
@@ -808,6 +809,7 @@ priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
     let _ = ws_track_txid
     let _ = ws_track_mempool_block
     let _ = ws_track_mb_seq
+    let _ = ws_track_prev_txids
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -837,6 +839,9 @@ pub linear struct EsploraServer {
     pub last_blocks_tip_h: u32,
     pub last_cache_ns: u64,
     pub last_ws_push_ns: u64,
+    pub last_fast_ws_ns: u64,
+    pub last_fast_admitted_vsize: u64,
+    pub last_fast_rbf_len: u64,
     pub last_mp_count: u64,
     pub stats_2h: Vec<MempoolStatPoint>,
     pub last_stat_ns: u64,
@@ -862,6 +867,9 @@ pub fn EsploraServer.bind(addr: std.sys.SocketAddr) -> EsploraServer needs { std
         last_blocks_tip_h: 0xffff_ffffu32,
         last_cache_ns: 0u64,
         last_ws_push_ns: 0u64,
+        last_fast_ws_ns: 0u64,
+        last_fast_admitted_vsize: 0u64,
+        last_fast_rbf_len: 0u64,
         last_mp_count: 0u64,
         stats_2h: Vec.with_capacity<MempoolStatPoint>(120u64),
         last_stat_ns: 0u64,
@@ -885,6 +893,9 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
         last_blocks_tip_h,
         last_cache_ns,
         last_ws_push_ns,
+        last_fast_ws_ns,
+        last_fast_admitted_vsize,
+        last_fast_rbf_len,
         last_mp_count,
         stats_2h,
         last_stat_ns,
@@ -902,6 +913,9 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
     let _ = last_blocks_tip_h
     let _ = last_cache_ns
     let _ = last_ws_push_ns
+    let _ = last_fast_ws_ns
+    let _ = last_fast_admitted_vsize
+    let _ = last_fast_rbf_len
     let _ = last_mp_count
     let _ = stats_2h
     let _ = last_stat_ns
@@ -1342,15 +1356,65 @@ pub fn EsploraServer.push_ws_update(
             }
             if s.clients[i].ws_track_mempool_block is .Some(bidx) {
                 s.clients[i].ws_track_mb_seq = s.clients[i].ws_track_mb_seq + 1u64
-                let mb_j = esplora_projected_block_txs_json(mempool, bidx, s.clients[i].ws_track_mb_seq)
-                let mb_frame = ws_encode_frame(1u8, std.bytes.of_str(mb_j).view_of())
-                if s.clients[i].tx_buf.len() + mb_frame.len() <= ESPLORA_MAX_TX_BYTES {
-                    for b in mb_frame { s.clients[i].tx_buf.push(b) }
+                let mb_opt: Option<str> = if is_new_block || s.clients[i].ws_track_prev_txids.is_empty() {
+                    .Some(esplora_projected_block_txs_snapshot_json(mempool, bidx, s.clients[i].ws_track_mb_seq, mut s.clients[i].ws_track_prev_txids))
+                } else {
+                    esplora_projected_block_txs_delta_json(mempool, bidx, s.clients[i].ws_track_mb_seq, mut s.clients[i].ws_track_prev_txids)
+                }
+                if mb_opt is .Some(mb_j) {
+                    let mb_frame = ws_encode_frame(1u8, std.bytes.of_str(mb_j).view_of())
+                    if s.clients[i].tx_buf.len() + mb_frame.len() <= ESPLORA_MAX_TX_BYTES {
+                        for b in mb_frame { s.clients[i].tx_buf.push(b) }
+                    }
                 }
             }
         }
     }
     s.last_ws_push_ns = now_ns
+    s.last_fast_ws_ns = now_ns
+    s.last_fast_admitted_vsize = mempool.admitted_vsize_total
+    s.last_fast_rbf_len = mempool.recent_rbf.len()
+}
+
+/// Pushes a lightweight sub-second (~500ms) WebSocket update carrying only recent transactions,
+/// recent RBF replacements, and incremental Mempool Goggles `{added, removed, changed}` deltas.
+pub fn EsploraServer.push_ws_fast_tx_update(
+    mut s: EsploraServer,
+    mempool: btc.newblood.Mempool,
+    now_ns: u64,
+) {
+    let has_ws = false
+    for i in 0u64..s.clients.len() {
+        if s.clients[i].alive && s.clients[i].is_ws {
+            has_ws = true
+            break
+        }
+    }
+    s.last_fast_ws_ns = now_ns
+    s.last_fast_admitted_vsize = mempool.admitted_vsize_total
+    s.last_fast_rbf_len = mempool.recent_rbf.len()
+    if !has_ws { return }
+    let fast_j = esplora_ws_fast_tx_tick_json(mempool)
+    let frame = ws_encode_frame(1u8, std.bytes.of_str(fast_j).view_of())
+    for i in 0u64..s.clients.len() {
+        if s.clients[i].alive && s.clients[i].is_ws {
+            if s.clients[i].tx_buf.len() + frame.len() <= ESPLORA_MAX_TX_BYTES {
+                for b in frame { s.clients[i].tx_buf.push(b) }
+            }
+            if s.clients[i].ws_track_mempool_block is .Some(bidx) {
+                if !s.clients[i].ws_track_prev_txids.is_empty() {
+                    let next_seq = s.clients[i].ws_track_mb_seq + 1u64
+                    if esplora_projected_block_txs_delta_json(mempool, bidx, next_seq, mut s.clients[i].ws_track_prev_txids) is .Some(dj) {
+                        s.clients[i].ws_track_mb_seq = next_seq
+                        let df = ws_encode_frame(1u8, std.bytes.of_str(dj).view_of())
+                        if s.clients[i].tx_buf.len() + df.len() <= ESPLORA_MAX_TX_BYTES {
+                            for b in df { s.clients[i].tx_buf.push(b) }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Routes one parsed HTTP/1.1 request, answering in-RAM endpoints immediately or enqueueing
@@ -2422,14 +2486,16 @@ priv fn handle_ws_client_message(
                     let bidx = idx_i.to_u64()
                     s.clients[cidx].ws_track_mempool_block = .Some(bidx)
                     s.clients[cidx].ws_track_mb_seq = s.clients[cidx].ws_track_mb_seq + 1u64
-                    let mb_j = esplora_projected_block_txs_json(mempool, bidx, s.clients[cidx].ws_track_mb_seq)
+                    let mb_j = esplora_projected_block_txs_snapshot_json(mempool, bidx, s.clients[cidx].ws_track_mb_seq, mut s.clients[cidx].ws_track_prev_txids)
                     queue_client_ws_text(mut s, cid, mb_j)
                 } else {
                     s.clients[cidx].ws_track_mempool_block = .None
+                    s.clients[cidx].ws_track_prev_txids.clear()
                 }
             },
             .None => {
                 s.clients[cidx].ws_track_mempool_block = .None
+                s.clients[cidx].ws_track_prev_txids.clear()
             },
         }
     }
@@ -2477,6 +2543,7 @@ pub fn EsploraServer.poll_once(
                     ws_track_txid: .None,
                     ws_track_mempool_block: .None,
                     ws_track_mb_seq: 0u64,
+                    ws_track_prev_txids: Map.new<uint.U256, bool>(),
                 })
             },
             .Err(_) => break,
@@ -2556,7 +2623,14 @@ pub fn EsploraServer.poll_once(
         }
     }
 
-    // 3. Periodic ~3s WebSocket mempool push when mempool count changed (no `"blocks"` repeat).
+    // 3a. Sub-second (~500ms) fast WebSocket tick for cheap feeds (`transactions`, `rbfLatestSummary`, Goggles delta).
+    if now_ns > s.last_fast_ws_ns && (now_ns - s.last_fast_ws_ns) >= 500_000_000u64 {
+        if mempool.admitted_vsize_total != s.last_fast_admitted_vsize || mempool.recent_rbf.len() != s.last_fast_rbf_len {
+            s.push_ws_fast_tx_update(mempool, now_ns)
+        }
+    }
+
+    // 3b. Periodic ~3s WebSocket aggregate mempool push when mempool count changed (no `"blocks"` repeat).
     if now_ns > s.last_ws_push_ns && (now_ns - s.last_ws_push_ns) >= 3_000_000_000u64 {
         if mempool.entries.len() != s.last_mp_count {
             s.push_ws_update(header_chain, mempool, archive_opt, now_unix, now_ns, false)

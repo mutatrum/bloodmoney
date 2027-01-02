@@ -1,0 +1,503 @@
+/// Cluster Mempool (`btc.newblood`):
+/// Maintains connected components (`<= MAX_CLUSTER_SIZE = 64` txs) linearized into
+/// strictly-decreasing-feerate topological chunks inside a `std.BTreeMap<ChunkOrderKey, u64>`.
+///
+/// Unlocks all four in one shot:
+/// 1. O(K) streaming for `esplora_mempool_blocks_json` and Mempool Goggles (zero full-mempool sort),
+/// 2. O(K) streaming for Stratum block template assembly + deferred exact-weight tail sealing,
+/// 3. O(log N) lowest-chunk-feerate RAM-cap eviction (`last_key_value_cloned`),
+/// 4. Exact feerate-diagram RBF evaluation (matching Bitcoin Core v32 Cluster Mempool policy).
+namespace btc.newblood;
+
+pub const MAX_CLUSTER_SIZE: u64 = 64u64
+
+/// Ordering key for `Mempool.chunk_order` (`BTreeMap`): sorts **descending** by exact rational
+/// feerate (`fee / vsize` via `U256` cross-multiplication), tie-breaking ascending by `chunk_id`.
+/// Therefore `BTreeMap` iteration yields highest-feerate chunks first, and `last_key_value_cloned()`
+/// yields the lowest-feerate eviction candidate in O(log N).
+@derive(Copy, std.Eq, std.Show)
+pub struct ChunkOrderKey {
+    pub fee: i64,
+    pub vsize: u64,
+    pub chunk_id: u64,
+}
+
+impl std.Ord for ChunkOrderKey {
+    fn cmp(a: ChunkOrderKey, b: ChunkOrderKey) -> std.Ordering {
+        let va = if a.vsize == 0u64 { 1u64 } else { a.vsize }
+        let vb = if b.vsize == 0u64 { 1u64 } else { b.vsize }
+        let fa = if a.fee < 0i64 { 0u64 } else { a.fee.to_u64() }
+        let fb = if b.fee < 0i64 { 0u64 } else { b.fee.to_u64() }
+        let lhs = uint.U256.from_u64(fa).wrapping_mul(uint.U256.from_u64(vb))
+        let rhs = uint.U256.from_u64(fb).wrapping_mul(uint.U256.from_u64(va))
+        // Descending by feerate: higher feerate compares `Less` so it comes first in BTreeMap.
+        if lhs > rhs {
+            return std.Ordering.Less
+        }
+        if lhs < rhs {
+            return std.Ordering.Greater
+        }
+        if a.chunk_id < b.chunk_id {
+            std.Ordering.Less
+        } else if a.chunk_id > b.chunk_id {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    }
+
+    fn unordered(v: ChunkOrderKey) -> bool {
+        let _ = v
+        false
+    }
+}
+
+/// One pre-linearized, topologically-ordered chunk of transactions from a single cluster.
+/// Every chunk's feerate is strictly less than any ancestor chunk in the same cluster, so
+/// streaming chunks in `ChunkOrderKey` order across all clusters is guaranteed topologically valid.
+pub struct MempoolChunk {
+    pub id: u64,
+    pub tx_keys: Vec<uint.U256>,
+    pub fee: i64,
+    pub vsize: u64,
+    pub weight: u64,
+    pub sigop_cost: u64,
+    pub approx_bytes: u64,
+}
+
+pub fn MempoolChunk.order_key(c: MempoolChunk) -> ChunkOrderKey {
+    ChunkOrderKey { fee: c.fee, vsize: c.vsize, chunk_id: c.id }
+}
+
+priv enum StopChunkScan {
+    Done,
+}
+
+/// Exact rational comparison: returns true if `fee_a / vsize_a >= fee_b / vsize_b`.
+priv fn feerate_ge(fee_a: i64, vsize_a: u64, fee_b: i64, vsize_b: u64) -> bool {
+    !feerate_lt(fee_a, vsize_a, fee_b, vsize_b)
+}
+
+/// Collects the connected component (undirected parent+child graph) containing `seed`,
+/// stopping once all reachable mempool entries are collected.
+priv fn collect_cluster_component(
+    mp: Mempool,
+    seed: uint.U256,
+    mut global_seen: Map<uint.U256, bool>,
+) -> Vec<uint.U256> {
+    let comp = Vec.new<uint.U256>()
+    if global_seen.get_view(seed) is .Some(_) { return comp }
+    if mp.entries.get_view(seed) is .None { return comp }
+    let _ = global_seen.insert(seed, true)
+    comp.push(seed)
+    let qi = 0u64
+    while qi < comp.len() {
+        let cur = comp[qi]
+        qi = qi + 1u64
+        if mp.entries.get_view(cur) is .Some(e) {
+            for p in e.parents {
+                let pk = uint.U256.from_le_bytes(p)
+                if global_seen.get_view(pk) is .None && (mp.entries.get_view(pk) is .Some(_)) {
+                    let _ = global_seen.insert(pk, true)
+                    comp.push(pk)
+                }
+            }
+            for c in e.children {
+                let ck = uint.U256.from_le_bytes(c)
+                if global_seen.get_view(ck) is .None && (mp.entries.get_view(ck) is .Some(_)) {
+                    let _ = global_seen.insert(ck, true)
+                    comp.push(ck)
+                }
+            }
+        }
+    }
+    comp
+}
+
+/// Checks if admitting a new tx with `parents` would keep the resulting merged cluster within
+/// `MAX_CLUSTER_SIZE` (after excluding `conflicts` and their descendants).
+pub fn check_cluster_size_limit(
+    mp: Mempool,
+    parents: [[u8; 32]],
+    conflicts: [uint.U256],
+) -> bool {
+    if parents.is_empty() { return true }
+    let excluded = Map.new<uint.U256, bool>()
+    for ck in conflicts {
+        let descs = collect_descendants(mp, ck)
+        for dk in descs { let _ = excluded.insert(dk, true) }
+    }
+    let seen = Map.new<uint.U256, bool>()
+    let count = 1u64 // the new tx itself
+    let queue = Vec.new<uint.U256>()
+    for p in parents {
+        let pk = uint.U256.from_le_bytes(p)
+        if excluded.get_view(pk) is .Some(_) { continue }
+        if seen.get_view(pk) is .None && (mp.entries.get_view(pk) is .Some(_)) {
+            let _ = seen.insert(pk, true)
+            queue.push(pk)
+            count = count + 1u64
+            if count > MAX_CLUSTER_SIZE { return false }
+        }
+    }
+    let qi = 0u64
+    while qi < queue.len() {
+        let cur = queue[qi]
+        qi = qi + 1u64
+        if mp.entries.get_view(cur) is .Some(e) {
+            for p in e.parents {
+                let pk = uint.U256.from_le_bytes(p)
+                if excluded.get_view(pk) is .Some(_) { continue }
+                if seen.get_view(pk) is .None && (mp.entries.get_view(pk) is .Some(_)) {
+                    let _ = seen.insert(pk, true)
+                    queue.push(pk)
+                    count = count + 1u64
+                    if count > MAX_CLUSTER_SIZE { return false }
+                }
+            }
+            for c in e.children {
+                let ck = uint.U256.from_le_bytes(c)
+                if excluded.get_view(ck) is .Some(_) { continue }
+                if seen.get_view(ck) is .None && (mp.entries.get_view(ck) is .Some(_)) {
+                    let _ = seen.insert(ck, true)
+                    queue.push(ck)
+                    count = count + 1u64
+                    if count > MAX_CLUSTER_SIZE { return false }
+                }
+            }
+        }
+    }
+    count <= MAX_CLUSTER_SIZE
+}
+
+/// DFS helper collecting unincluded in-cluster ancestors of `target` in topological order.
+priv fn collect_unincluded_in_cluster(
+    mp: Mempool,
+    target: uint.U256,
+    in_cluster: Map<uint.U256, bool>,
+    included: Map<uint.U256, bool>,
+    mut visited: Map<uint.U256, bool>,
+    mut out: Vec<uint.U256>,
+) {
+    if included.get_view(target) is .Some(_) { return }
+    if visited.get_view(target) is .Some(_) { return }
+    if in_cluster.get_view(target) is .None { return }
+    let _ = visited.insert(target, true)
+    if mp.entries.get_view(target) is .Some(e) {
+        let parents = e.parents.clone()
+        for p in parents {
+            let pk = uint.U256.from_le_bytes(p)
+            collect_unincluded_in_cluster(mp, pk, in_cluster, included, mut visited, mut out)
+        }
+        out.push(target)
+    }
+}
+
+/// Linearizes a cluster (`cluster_keys.len <= MAX_CLUSTER_SIZE`) by greedily picking the
+/// highest-feerate remaining ancestor set, then merges adjacent chunks with non-decreasing
+/// feerates (monotone convex hull) so chunks have strictly decreasing feerates.
+priv fn linearize_and_chunk(
+    mp: Mempool,
+    cluster_keys: [uint.U256],
+    mut next_chunk_id: u64,
+) -> Vec<MempoolChunk> {
+    let n = cluster_keys.len
+    if n == 0u64 { return Vec.new<MempoolChunk>() }
+    if n == 1u64 {
+        let k = cluster_keys[0u64]
+        if mp.entries.get_view(k) is .Some(e) {
+            let cid = next_chunk_id
+            next_chunk_id = next_chunk_id + 1u64
+            let tks = Vec.with_capacity<uint.U256>(1u64)
+            tks.push(k)
+            let out = Vec.with_capacity<MempoolChunk>(1u64)
+            out.push(MempoolChunk {
+                id: cid,
+                tx_keys: move tks,
+                fee: e.fee,
+                vsize: e.vsize,
+                weight: e.weight,
+                sigop_cost: e.sigop_cost,
+                approx_bytes: e.approx_bytes,
+            })
+            return out
+        }
+        return Vec.new<MempoolChunk>()
+    }
+
+    let in_cluster = Map.with_capacity<uint.U256, bool>(n)
+    for k in cluster_keys { let _ = in_cluster.insert(k, true) }
+
+    // 1. Greedy ancestor-set topological linearization.
+    let included = Map.with_capacity<uint.U256, bool>(n)
+    let linear = Vec.with_capacity<uint.U256>(n)
+    while linear.len() < n {
+        let best_pkg = Vec.new<uint.U256>()
+        let best_fee = 0i64
+        let best_vsize = 1u64
+        let has_best = false
+
+        for k in cluster_keys {
+            if included.get_view(k) is .Some(_) { continue }
+            let visited = Map.new<uint.U256, bool>()
+            let pkg = Vec.new<uint.U256>()
+            collect_unincluded_in_cluster(mp, k, in_cluster, included, mut visited, mut pkg)
+            if pkg.is_empty() { continue }
+            let pfee = 0i64
+            let pvs = 0u64
+            for pk in pkg {
+                if mp.entries.get_view(pk) is .Some(e) {
+                    pfee = pfee + e.fee
+                    pvs = pvs + e.vsize
+                }
+            }
+            if pvs == 0u64 { pvs = 1u64 }
+            if !has_best || feerate_lt(best_fee, best_vsize, pfee, pvs) {
+                has_best = true
+                best_fee = pfee
+                best_vsize = pvs
+                best_pkg = move pkg
+            }
+        }
+        if !has_best || best_pkg.is_empty() { break }
+        for pk in best_pkg {
+            if included.get_view(pk) is .None {
+                let _ = included.insert(pk, true)
+                linear.push(pk)
+            }
+        }
+    }
+
+    // 2. Monotone stack chunking: merge consecutive chunks whenever `feerate(last) >= feerate(prev)`.
+    let chunks = Vec.with_capacity<MempoolChunk>(linear.len())
+    for k in linear {
+        if mp.entries.get_view(k) is .Some(e) {
+            let cid = next_chunk_id
+            next_chunk_id = next_chunk_id + 1u64
+            let tks = Vec.with_capacity<uint.U256>(1u64)
+            tks.push(k)
+            chunks.push(MempoolChunk {
+                id: cid,
+                tx_keys: move tks,
+                fee: e.fee,
+                vsize: e.vsize,
+                weight: e.weight,
+                sigop_cost: e.sigop_cost,
+                approx_bytes: e.approx_bytes,
+            })
+            while chunks.len() >= 2u64 {
+                let last_i = chunks.len() - 1u64
+                let prev_i = last_i - 1u64
+                if feerate_ge(chunks[last_i].fee, chunks[last_i].vsize, chunks[prev_i].fee, chunks[prev_i].vsize) {
+                    if (try chunks.pop()) is .Ok(top) {
+                        for tk in top.tx_keys {
+                            chunks[prev_i].tx_keys.push(tk)
+                        }
+                        chunks[prev_i].fee = chunks[prev_i].fee + top.fee
+                        chunks[prev_i].vsize = chunks[prev_i].vsize + top.vsize
+                        chunks[prev_i].weight = chunks[prev_i].weight + top.weight
+                        chunks[prev_i].sigop_cost = chunks[prev_i].sigop_cost + top.sigop_cost
+                        chunks[prev_i].approx_bytes = chunks[prev_i].approx_bytes + top.approx_bytes
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    chunks
+}
+
+/// Removes a chunk by `cid` from `mp.chunks`, `mp.chunk_order`, and `mp.tx_to_chunk`.
+priv fn remove_chunk_by_id(mut mp: Mempool, cid: u64) {
+    if mp.chunks.remove(cid) is .Some(c) {
+        let _ = mp.chunk_order.remove(c.order_key())
+        for tk in c.tx_keys {
+            let _ = mp.tx_to_chunk.remove(tk)
+        }
+    }
+}
+
+/// Installs newly computed chunks into `mp.chunks`, `mp.chunk_order`, and `mp.tx_to_chunk`.
+priv fn install_chunks(mut mp: Mempool, move new_chunks: Vec<MempoolChunk>) {
+    for c in move new_chunks {
+        let cid = c.id
+        let okey = c.order_key()
+        for tk in c.tx_keys {
+            let _ = mp.tx_to_chunk.insert(tk, cid)
+        }
+        let _ = mp.chunk_order.insert(okey, cid)
+        let _ = mp.chunks.insert(cid, move c)
+    }
+}
+
+/// Updates the cluster chunk index after inserting `key` into `mp.entries`.
+/// Uses an O(log N) zero-BFS fast path for singleton transactions (no parents).
+pub fn cluster_on_tx_inserted(mut mp: Mempool, key: uint.U256) {
+    let is_singleton = match mp.entries.get_view(key) {
+        .Some(e) => e.parents.is_empty() && e.children.is_empty(),
+        .None => return,
+    }
+    if is_singleton {
+        if mp.entries.get_view(key) is .Some(e) {
+            let cid = mp.next_chunk_id
+            mp.next_chunk_id = mp.next_chunk_id + 1u64
+            let tks = Vec.with_capacity<uint.U256>(1u64)
+            tks.push(key)
+            let chunk = MempoolChunk {
+                id: cid,
+                tx_keys: move tks,
+                fee: e.fee,
+                vsize: e.vsize,
+                weight: e.weight,
+                sigop_cost: e.sigop_cost,
+                approx_bytes: e.approx_bytes,
+            }
+            let okey = chunk.order_key()
+            let _ = mp.tx_to_chunk.insert(key, cid)
+            let _ = mp.chunk_order.insert(okey, cid)
+            let _ = mp.chunks.insert(cid, move chunk)
+        }
+        return
+    }
+    // Multi-tx cluster: collect connected component, remove old chunks, re-linearize & install.
+    let seen = Map.new<uint.U256, bool>()
+    let comp = collect_cluster_component(mp, key, mut seen)
+    for tk in comp {
+        if mp.tx_to_chunk.get_view(tk) is .Some(cid_v) {
+            remove_chunk_by_id(mut mp, cid_v)
+        }
+    }
+    let next_id = mp.next_chunk_id
+    let new_chunks = linearize_and_chunk(mp, comp.view_of(), mut next_id)
+    mp.next_chunk_id = next_id
+    install_chunks(mut mp, move new_chunks)
+}
+
+/// Updates the cluster chunk index after removing `key` from `mp.entries`.
+/// `neighbors` holds the former parents and children of `key` that may still be in `mp.entries`.
+pub fn cluster_on_tx_removed(mut mp: Mempool, key: uint.U256, neighbors: [uint.U256]) {
+    if mp.tx_to_chunk.get_view(key) is .Some(cid_v) {
+        remove_chunk_by_id(mut mp, cid_v)
+    }
+    if neighbors.is_empty() { return }
+    let seen = Map.new<uint.U256, bool>()
+    for nb in neighbors {
+        if seen.get_view(nb) is .Some(_) { continue }
+        if mp.entries.get_view(nb) is .None { continue }
+        let comp = collect_cluster_component(mp, nb, mut seen)
+        if comp.is_empty() { continue }
+        for tk in comp {
+            if mp.tx_to_chunk.get_view(tk) is .Some(cid_v) {
+                remove_chunk_by_id(mut mp, cid_v)
+            }
+        }
+        let next_id = mp.next_chunk_id
+        let new_chunks = linearize_and_chunk(mp, comp.view_of(), mut next_id)
+        mp.next_chunk_id = next_id
+        install_chunks(mut mp, move new_chunks)
+    }
+}
+
+/// Evaluates piecewise-linear feerate diagram `(cum_vsize, cum_fee)` at size `x` (returning
+/// scaled fee `num / den` via exact cross-multiplication).
+priv fn diagram_fee_at(pts: [(u64, i64)], x: u64) -> (i64, u64) {
+    if pts.is_empty() { return (0i64, 1u64) }
+    let n = pts.len
+    let (last_v, last_f) = pts[n - 1u64]
+    if x >= last_v { return (last_f, 1u64) }
+    let prev_v = 0u64
+    let prev_f = 0i64
+    for i in 0u64..n {
+        let (cv, cf) = pts[i]
+        if x <= cv {
+            let seg_v = cv - prev_v
+            if seg_v == 0u64 { return (cf, 1u64) }
+            let dx = x - prev_v
+            let seg_f = cf - prev_f
+            // fee(x) = prev_f + seg_f * dx / seg_v = (prev_f * seg_v + seg_f * dx) / seg_v
+            return (prev_f * seg_v.to_i64() + seg_f * dx.to_i64(), seg_v)
+        }
+        prev_v = cv
+        prev_f = cf
+    }
+    (last_f, 1u64)
+}
+
+/// Exact Bitcoin Core v32 Cluster Mempool feerate-diagram comparison:
+/// returns `true` iff `new_chunks` is everywhere `>=` `old_chunks` and strictly better at the end.
+pub fn feerate_diagram_better(old_chunks: [(u64, i64)], new_chunks: [(u64, i64)]) -> bool {
+    // Build cumulative `(cum_vsize, cum_fee)` points (chunks must already be sorted descending by feerate).
+    let old_pts = Vec.with_capacity<(u64, i64)>(old_chunks.len)
+    let ov = 0u64
+    let of = 0i64
+    for (v, f) in old_chunks {
+        ov = ov + v
+        of = of + f
+        old_pts.push((ov, of))
+    }
+    let new_pts = Vec.with_capacity<(u64, i64)>(new_chunks.len)
+    let nv = 0u64
+    let nf = 0i64
+    for (v, f) in new_chunks {
+        nv = nv + v
+        nf = nf + f
+        new_pts.push((nv, nf))
+    }
+    if nf <= of { return false }
+
+    // Check every x-coordinate breakpoint from both diagrams.
+    for (x, _) in old_pts {
+        let (onum, oden) = diagram_fee_at(old_pts.view_of(), x)
+        let (nnum, nden) = diagram_fee_at(new_pts.view_of(), x)
+        if nnum * oden.to_i64() < onum * nden.to_i64() { return false }
+    }
+    for (x, _) in new_pts {
+        let (onum, oden) = diagram_fee_at(old_pts.view_of(), x)
+        let (nnum, nden) = diagram_fee_at(new_pts.view_of(), x)
+        if nnum * oden.to_i64() < onum * nden.to_i64() { return false }
+    }
+    true
+}
+
+priv fn check_stop(stop: bool) fails { StopChunkScan } {
+    if stop { fail StopChunkScan.Done }
+}
+
+priv fn stream_top_chunks_inner(
+    mp: Mempool,
+    max_weight: u64,
+    f: MempoolChunk -> bool,
+) fails { StopChunkScan } {
+    let acc_weight = 0u64
+    mp.chunk_order.for_each({ _, cid =>
+        if mp.chunks.get_view(cid) is .Some(c) {
+            check_stop(!f(c))?
+            acc_weight = acc_weight + c.weight
+            check_stop(max_weight > 0u64 && acc_weight >= max_weight)?
+        }
+    })
+}
+
+/// Streams top-feerate pre-linearized chunks from `mp.chunk_order` in **O(K)** until
+/// `acc_weight >= max_weight` (or `f` returns `false`), ignoring the rest of the mempool.
+pub fn Mempool.stream_top_chunks(
+    mp: Mempool,
+    max_weight: u64,
+    f: MempoolChunk -> bool,
+) {
+    let _ = try {
+        stream_top_chunks_inner(mp, max_weight, f)?
+        true
+    } catch {
+        StopChunkScan.Done => true,
+    }
+}
+
+/// Returns the lowest-feerate chunk ID in O(log N) for bounded-RAM eviction.
+pub fn Mempool.lowest_feerate_chunk_id(mp: Mempool) -> Option<u64> {
+    match mp.chunk_order.last_key_value_cloned() {
+        .Some((_, cid)) => .Some(cid),
+        .None => .None,
+    }
+}

@@ -109,6 +109,20 @@ test "BlockTemplate packs CPFP packages topologically, respects weight/finality,
         assert tpl_tight.txs[1u64].txid == id_c
         assert tpl_tight.total_fees == 10_200i64
 
+        // Deferred exact-weight sealing: same DeferredTemplate sealed with exact smaller coinbase
+        // weight fits all 3 txs ([P, C, M]), while a larger coinbase reserve seals only [P, C].
+        let dt_cfg = TemplateConfig {
+            max_weight: 1_000u64 + two_tx_weight + tpl.txs[2u64].weight,
+            coinbase_reserve_weight: 4_000u64,
+            max_sigops: DEFAULT_BLOCK_MAX_SIGOPS,
+            min_tx_feerate: DEFAULT_MIN_TEMPLATE_FEERATE,
+        }
+        let dt = build_deferred_template(hc, cs, mp, params.genesis.time + 60u32, dt_cfg)
+        let sealed_exact = dt.seal(1_000u64, 4u64)
+        assert sealed_exact.txs.len() == 3u64
+        let sealed_large_cb = dt.seal(1_004u64, 4u64)
+        assert sealed_large_cb.txs.len() == 2u64
+
         // Assemble full candidate block (BIP34 coinbase + BIP141 witness commitment + Merkle root)
         // and verify it passes full `ChainState.connect_block` consensus checks!
         let payout = Vec.new<u8>()

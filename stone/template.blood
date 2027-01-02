@@ -116,15 +116,40 @@ priv fn halving_interval_for_chain(id: btc.bloodline.ChainId) -> u32 {
     }
 }
 
-/// Builds a consensus-valid `BlockTemplate` at `chainstate.tip_height + 1` by greedily packing
-/// the highest ancestor-feerate packages from `mempool`.
-pub fn build_block_template(
+/// One pre-validated chunk of transactions inside a `DeferredTemplate`.
+pub struct DeferredChunk {
+    pub txs: Vec<TemplateTx>,
+    pub fee: i64,
+    pub weight: u64,
+    pub sigops: u64,
+}
+
+/// Over-packed (>4M WU) candidate block template built in O(K) from Cluster Mempool chunks.
+/// Call `.seal(coinbase_weight, coinbase_sigops)` once the exact coinbase script/weight is
+/// finalized to pack the exact tail without wasting a static 8,000 WU coinbase reserve.
+pub struct DeferredTemplate {
+    pub version: i32,
+    pub prev_block_hash: [u8; 32],
+    pub height: u32,
+    pub bits: u32,
+    pub target: uint.U256,
+    pub cur_time: u32,
+    pub min_time: u32,
+    pub subsidy: i64,
+    pub max_weight: u64,
+    pub max_sigops: u64,
+    pub chunks: Vec<DeferredChunk>,
+}
+
+/// Builds a `DeferredTemplate` at `chainstate.tip_height + 1` by streaming pre-linearized
+/// Cluster Mempool chunks in **O(K)** (zero full-mempool sort, zero DFS) up to `max_weight + 16,000` WU.
+pub fn build_deferred_template(
     header_chain: btc.bloodline.HeaderChain,
     chainstate: btc.pulse.ChainState,
     mempool: btc.newblood.Mempool,
     cur_time_sec: u32,
     cfg: TemplateConfig,
-) -> BlockTemplate {
+) -> DeferredTemplate {
     let next_height = chainstate.tip_height + 1u32
     let mtp = if !header_chain.nodes.is_empty() && header_chain.tip_hash() == chainstate.tip_hash {
         header_chain.median_time_past(header_chain.best_idx)
@@ -149,96 +174,67 @@ pub fn build_block_template(
     let subsidy = btc.bloodtest.block_subsidy(next_height, halving_interval_for_chain(header_chain.params.id))
 
     let max_w = if cfg.max_weight == 0u64 { DEFAULT_BLOCK_MAX_WEIGHT } else { cfg.max_weight }
-    let reserve_w = if cfg.coinbase_reserve_weight >= max_w { 0u64 } else { cfg.coinbase_reserve_weight }
-    let tx_weight_budget = max_w - reserve_w
     let max_sigops = if cfg.max_sigops == 0u64 { DEFAULT_BLOCK_MAX_SIGOPS } else { cfg.max_sigops }
-    let tx_sigop_budget = if max_sigops > DEFAULT_COINBASE_RESERVE_SIGOPS {
-        max_sigops - DEFAULT_COINBASE_RESERVE_SIGOPS
-    } else {
-        0u64
-    }
+    let snapshot_budget = max_w + 16_000u64
 
-    let candidates = mempool.top_by_ancestor_feerate()
-    let included = Map.new<uint.U256, u64>()
-    let txs = Vec.new<TemplateTx>()
-    let total_weight = reserve_w
-    let total_sigops = 0u64
-    let total_fees = 0i64
+    let chunks = Vec.new<DeferredChunk>()
+    let snapped_w = 0u64
+    let skipped_txs = Map.new<uint.U256, bool>()
 
-    for cand in candidates {
-        let cand_key = uint.U256.from_le_bytes(cand.txid)
-        if included.get_view(cand_key) is .Some(_) { continue }
-
-        let visited = Map.new<uint.U256, bool>()
-        let pkg_keys = Vec.new<uint.U256>()
-        collect_unincluded_package(mempool, cand_key, included, mut visited, mut pkg_keys)
-        if pkg_keys.is_empty() { continue }
-
-        let pkg_weight = 0u64
-        let pkg_sigops = 0u64
-        let pkg_fee = 0i64
-        let pkg_ok = true
-
-        for pk in pkg_keys {
-            match mempool.entries.get_view(pk) {
+    mempool.stream_top_chunks(snapshot_budget, { c =>
+        let c_vsize = if c.vsize == 0u64 { (c.weight + 3u64) / 4u64 } else { c.vsize }
+        let min_c_fee = ((c_vsize * cfg.min_tx_feerate + 999u64) / 1000u64).to_i64()
+        if c.fee < min_c_fee {
+            return false // Chunks are strictly decreasing by feerate: stop immediately!
+        }
+        let c_txs = Vec.with_capacity<TemplateTx>(c.tx_keys.len())
+        let c_ok = true
+        for tk in c.tx_keys {
+            match mempool.entries.get_view(tk) {
                 .Some(e) => {
-                    // BIP113: check nLockTime finality against tip MTP.
                     if !btc.bloodtest.is_final_tx(e.tx, next_height, mtp) {
-                        pkg_ok = false
+                        c_ok = false
                         break
                     }
-                    pkg_weight = pkg_weight + e.weight
-                    pkg_sigops = pkg_sigops + e.sigop_cost
-                    pkg_fee = pkg_fee + e.fee
+                    // If an ancestor chunk was skipped (e.g. non-final), skip dependent chunks too.
+                    for p in e.parents {
+                        if skipped_txs.get_view(uint.U256.from_le_bytes(p)) is .Some(_) {
+                            c_ok = false
+                            break
+                        }
+                    }
+                    if !c_ok { break }
+                    c_txs.push(TemplateTx {
+                        tx: e.tx.clone(),
+                        txid: e.txid,
+                        wtxid: e.wtxid,
+                        fee: e.fee,
+                        weight: e.weight,
+                        sigops: e.sigop_cost,
+                        depends: Vec.new<u64>(),
+                    })
                 },
                 .None => {
-                    pkg_ok = false
+                    c_ok = false
                     break
                 },
             }
         }
-        if !pkg_ok { continue }
-
-        let used_tx_weight = total_weight - reserve_w
-        if used_tx_weight + pkg_weight > tx_weight_budget { continue }
-        if total_sigops + pkg_sigops > tx_sigop_budget { continue }
-
-        // Enforce minimum package feerate floor (sat/kvB).
-        let pkg_vsize = (pkg_weight + 3u64) / 4u64
-        let min_pkg_fee = ((pkg_vsize * cfg.min_tx_feerate + 999u64) / 1000u64).to_i64()
-        if pkg_fee < min_pkg_fee { continue }
-
-        // Commit package in parent-before-child topological order.
-        for pk in pkg_keys {
-            if mempool.entries.get_view(pk) is .Some(e) {
-                let deps = Vec.new<u64>()
-                for p in e.parents {
-                    let p_key = uint.U256.from_le_bytes(p)
-                    if included.get_view(p_key) is .Some(idx_v) {
-                        deps.push(idx_v)
-                    }
-                }
-                let one_based = txs.len() + 1u64
-                let _ = included.insert(pk, one_based)
-                txs.push(TemplateTx {
-                    tx: e.tx.clone(),
-                    txid: e.txid,
-                    wtxid: e.wtxid,
-                    fee: e.fee,
-                    weight: e.weight,
-                    sigops: e.sigop_cost,
-                    depends: move deps,
-                })
-                total_weight = total_weight + e.weight
-                total_sigops = total_sigops + e.sigop_cost
-                total_fees = total_fees + e.fee
-            }
+        if !c_ok {
+            for tk in c.tx_keys { let _ = skipped_txs.insert(tk, true) }
+            return true
         }
-    }
+        snapped_w = snapped_w + c.weight
+        chunks.push(DeferredChunk {
+            txs: move c_txs,
+            fee: c.fee,
+            weight: c.weight,
+            sigops: c.sigop_cost,
+        })
+        snapped_w < snapshot_budget
+    })
 
-    let (witness_commitment_hash, default_witness_commitment) = compute_witness_commitment(txs.view_of())
-
-    BlockTemplate {
+    DeferredTemplate {
         version: DEFAULT_BLOCK_VERSION,
         prev_block_hash: chainstate.tip_hash,
         height: next_height,
@@ -247,14 +243,109 @@ pub fn build_block_template(
         cur_time,
         min_time,
         subsidy,
+        max_weight: max_w,
+        max_sigops,
+        chunks,
+    }
+}
+
+/// Seals a `DeferredTemplate` with the exact `coinbase_weight` and `coinbase_sigops`,
+/// packing the highest-feerate prefix plus exact-fitting tail chunks, computing BIP22/23
+/// 1-based `depends` indices and the BIP141 `witness_commitment`.
+pub fn DeferredTemplate.seal(
+    dt: DeferredTemplate,
+    coinbase_weight: u64,
+    coinbase_sigops: u64,
+) -> BlockTemplate {
+    let tx_weight_budget = if coinbase_weight >= dt.max_weight { 0u64 } else { dt.max_weight - coinbase_weight }
+    let tx_sigop_budget = if coinbase_sigops >= dt.max_sigops { 0u64 } else { dt.max_sigops - coinbase_sigops }
+
+    let included = Map.new<uint.U256, u64>()
+    let skipped = Map.new<uint.U256, bool>()
+    let txs = Vec.new<TemplateTx>()
+    let used_weight = 0u64
+    let used_sigops = 0u64
+    let total_fees = 0i64
+
+    for chunk in dt.chunks {
+        if used_weight + chunk.weight > tx_weight_budget || used_sigops + chunk.sigops > tx_sigop_budget {
+            for ct in chunk.txs { let _ = skipped.insert(uint.U256.from_le_bytes(ct.txid), true) }
+            continue
+        }
+        // Skip this chunk if any parent tx in an earlier chunk of the same cluster was skipped for weight/sigops.
+        let deps_ok = true
+        for ct in chunk.txs {
+            for inp in ct.tx.inputs {
+                if skipped.get_view(uint.U256.from_le_bytes(inp.prevout.txid)) is .Some(_) {
+                    deps_ok = false
+                    break
+                }
+            }
+            if !deps_ok { break }
+        }
+        if !deps_ok {
+            for ct in chunk.txs { let _ = skipped.insert(uint.U256.from_le_bytes(ct.txid), true) }
+            continue
+        }
+        // Commit chunk in pre-linearized parent-before-child topological order.
+        for ct in chunk.txs {
+            let deps = Vec.new<u64>()
+            for inp in ct.tx.inputs {
+                let p_key = uint.U256.from_le_bytes(inp.prevout.txid)
+                if included.get_view(p_key) is .Some(idx_v) {
+                    deps.push(idx_v)
+                }
+            }
+            let one_based = txs.len() + 1u64
+            let _ = included.insert(uint.U256.from_le_bytes(ct.txid), one_based)
+            txs.push(TemplateTx {
+                tx: ct.tx.clone(),
+                txid: ct.txid,
+                wtxid: ct.wtxid,
+                fee: ct.fee,
+                weight: ct.weight,
+                sigops: ct.sigops,
+                depends: move deps,
+            })
+        }
+        used_weight = used_weight + chunk.weight
+        used_sigops = used_sigops + chunk.sigops
+        total_fees = total_fees + chunk.fee
+    }
+
+    let (witness_commitment_hash, default_witness_commitment) = compute_witness_commitment(txs.view_of())
+
+    BlockTemplate {
+        version: dt.version,
+        prev_block_hash: dt.prev_block_hash,
+        height: dt.height,
+        bits: dt.bits,
+        target: dt.target,
+        cur_time: dt.cur_time,
+        min_time: dt.min_time,
+        subsidy: dt.subsidy,
         total_fees,
-        coinbase_value: subsidy + total_fees,
-        total_weight,
-        total_sigops,
+        coinbase_value: dt.subsidy + total_fees,
+        total_weight: coinbase_weight + used_weight,
+        total_sigops: used_sigops,
         txs,
         witness_commitment_hash,
         default_witness_commitment,
     }
+}
+
+/// Builds a consensus-valid `BlockTemplate` at `chainstate.tip_height + 1` in O(K) from
+/// Cluster Mempool chunks (via `build_deferred_template(...).seal(...)`).
+pub fn build_block_template(
+    header_chain: btc.bloodline.HeaderChain,
+    chainstate: btc.pulse.ChainState,
+    mempool: btc.newblood.Mempool,
+    cur_time_sec: u32,
+    cfg: TemplateConfig,
+) -> BlockTemplate {
+    let dt = build_deferred_template(header_chain, chainstate, mempool, cur_time_sec, cfg)
+    let reserve_w = if cfg.coinbase_reserve_weight >= dt.max_weight { 0u64 } else { cfg.coinbase_reserve_weight }
+    dt.seal(reserve_w, DEFAULT_COINBASE_RESERVE_SIGOPS)
 }
 
 /// Builds a consensus-valid BIP34 + BIP141 coinbase transaction paying `tpl.coinbase_value`

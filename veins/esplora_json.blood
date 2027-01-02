@@ -462,39 +462,55 @@ pub fn esplora_fee_estimates_json(mp: btc.newblood.Mempool) -> str {
     "{\"1\":$f1,\"2\":$f2,\"3\":$f3,\"6\":$f6,\"12\":$f12,\"24\":$f24,\"144\":$f144}"
 }
 
-/// Projects up to 8 upcoming mempool blocks (4M weight each) from `mp.top_summaries_by_ancestor_feerate()`
-/// for `mempool-frontend`'s `GET /api/v1/fees/mempool-blocks` (O(N log N), zero Tx clones/encodes).
+/// Projects up to 8 upcoming mempool blocks (4M weight each) directly from Cluster Mempool's
+/// maintained sorted chunk index in **O(K)** with chunk-level aggregation (zero full-mempool sort,
+/// zero per-tx scanning inside multi-tx chunks, completely skipping low-fee tail beyond block 8).
 pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
     if mp.entries.is_empty() { return "[]" }
-    let ranked = mp.top_summaries_by_ancestor_feerate()
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_byte(0x5bu8)
 
-    let idx = 0u64
     let blk_n = 0u64
-    while idx < ranked.len() && blk_n < MAX_PROJ_BLOCKS {
-        let blk_weight = 0u64
-        let blk_size = 0u64
-        let blk_vsize = 0u64
-        let blk_ntx = 0u64
-        let blk_fees = 0i64
-        let rates = Vec.new<f64>()
+    let blk_weight = 0u64
+    let blk_size = 0u64
+    let blk_vsize = 0u64
+    let blk_ntx = 0u64
+    let blk_fees = 0i64
+    let rates = Vec.new<f64>()
+    let max_scan_weight = MAX_PROJ_BLOCKS * MAX_PROJ_BLOCK_WEIGHT + 400_000u64
 
-        while idx < ranked.len() {
-            let e = ranked[idx]
-            if blk_ntx > 0u64 && blk_weight + e.weight > MAX_PROJ_BLOCK_WEIGHT {
-                break
-            }
-            blk_weight = blk_weight + e.weight
-            blk_size = blk_size + e.approx_bytes
-            blk_vsize = blk_vsize + e.vsize
-            blk_ntx = blk_ntx + 1u64
-            blk_fees = blk_fees + e.fee
-            let rate = if e.vsize > 0u64 { e.fee.to_f64() / e.vsize.to_f64() } else { 1.0 }
-            rates.push(rate)
-            idx = idx + 1u64
+    mp.stream_top_chunks(max_scan_weight, { c =>
+        if blk_ntx > 0u64 && blk_weight + c.weight > MAX_PROJ_BLOCK_WEIGHT {
+            let n_r = rates.len()
+            let min_r = rates[n_r - 1u64]
+            let max_r = rates[0u64]
+            let p90 = rates[(n_r - 1u64) / 10u64]
+            let p75 = rates[(n_r - 1u64) / 4u64]
+            let med_r = rates[n_r / 2u64]
+            let p25 = rates[((n_r - 1u64) * 3u64) / 4u64]
+            let p10 = rates[((n_r - 1u64) * 9u64) / 10u64]
+            if blk_n > 0u64 { out.push_byte(0x2cu8) }
+            let item = "{\"blockSize\":$blk_size,\"blockVSize\":$blk_vsize,\"nTx\":$blk_ntx,\"totalFees\":$blk_fees,\"medianFee\":$med_r,\"feeRange\":[$min_r,$p10,$p25,$med_r,$p75,$p90,$max_r]}"
+            out.push_bytes(std.bytes.of_str(item).view_of())
+            blk_n = blk_n + 1u64
+            blk_weight = 0u64
+            blk_size = 0u64
+            blk_vsize = 0u64
+            blk_ntx = 0u64
+            blk_fees = 0i64
+            rates.clear()
+            if blk_n >= MAX_PROJ_BLOCKS { return false }
         }
-        if blk_ntx == 0u64 { break }
+        blk_weight = blk_weight + c.weight
+        blk_size = blk_size + c.approx_bytes
+        blk_vsize = blk_vsize + c.vsize
+        blk_ntx = blk_ntx + c.tx_keys.len()
+        blk_fees = blk_fees + c.fee
+        let rate = if c.vsize > 0u64 { c.fee.to_f64() / c.vsize.to_f64() } else { 1.0 }
+        rates.push(rate)
+        true
+    })
+    if blk_ntx > 0u64 && blk_n < MAX_PROJ_BLOCKS {
         let n_r = rates.len()
         let min_r = rates[n_r - 1u64]
         let max_r = rates[0u64]
@@ -506,7 +522,6 @@ pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
         if blk_n > 0u64 { out.push_byte(0x2cu8) }
         let item = "{\"blockSize\":$blk_size,\"blockVSize\":$blk_vsize,\"nTx\":$blk_ntx,\"totalFees\":$blk_fees,\"medianFee\":$med_r,\"feeRange\":[$min_r,$p10,$p25,$med_r,$p75,$p90,$max_r]}"
         out.push_bytes(std.bytes.of_str(item).view_of())
-        blk_n = blk_n + 1u64
     }
     out.push_byte(0x5du8)
     match try std.text.from_utf8(out.into_vec()) {
@@ -515,18 +530,15 @@ pub fn esplora_mempool_blocks_json(mp: btc.newblood.Mempool) -> str {
     }
 }
 
-/// Formats `{"projected-block-transactions":{"index":...,"sequence":...,"blockTransactions":[...]}}`
-/// for `mempool-frontend`'s Mempool Goggles (`{"track-mempool-block": <idx>}`).
-pub fn esplora_projected_block_txs_json(
+/// Collects the `MempoolSummary` rows belonging to projected block `block_index` in O(K).
+priv fn collect_projected_block_summaries(
     mp: btc.newblood.Mempool,
     block_index: u64,
-    seq: u64,
-) -> str {
-    let head = "{\"projected-block-transactions\":{\"index\":$block_index,\"sequence\":$seq,\"blockTransactions\":["
-    if mp.entries.is_empty() || block_index >= MAX_PROJ_BLOCKS {
-        return "$head]}}"
-    }
-    let ranked = mp.top_summaries_by_ancestor_feerate()
+) -> Vec<btc.newblood.MempoolSummary> {
+    let out = Vec.new<btc.newblood.MempoolSummary>()
+    if mp.entries.is_empty() || block_index >= MAX_PROJ_BLOCKS { return out }
+    let max_w = (block_index + 1u64) * MAX_PROJ_BLOCK_WEIGHT + 400_000u64
+    let ranked = mp.top_chunk_summaries(max_w)
     let idx = 0u64
     let blk_n = 0u64
     while idx < ranked.len() && blk_n < block_index {
@@ -543,29 +555,121 @@ pub fn esplora_projected_block_txs_json(
         }
         blk_n = blk_n + 1u64
     }
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_bytes(std.bytes.of_str(head).view_of())
     let blk_weight = 0u64
-    let blk_ntx = 0u64
     while idx < ranked.len() {
         let e = ranked[idx]
-        if blk_ntx > 0u64 && blk_weight + e.weight > MAX_PROJ_BLOCK_WEIGHT {
+        if !out.is_empty() && blk_weight + e.weight > MAX_PROJ_BLOCK_WEIGHT {
             break
         }
-        if blk_ntx > 0u64 { out.push_byte(0x2cu8) }
+        out.push(e)
+        blk_weight = blk_weight + e.weight
+        idx = idx + 1u64
+    }
+    out
+}
+
+/// Formats `{"projected-block-transactions":{"index":...,"sequence":...,"blockTransactions":[...]}}`
+/// for `mempool-frontend`'s Mempool Goggles (`{"track-mempool-block": <idx>}`), populating
+/// `prev_txids` for subsequent incremental delta frames.
+pub fn esplora_projected_block_txs_snapshot_json(
+    mp: btc.newblood.Mempool,
+    block_index: u64,
+    seq: u64,
+    mut prev_txids: Map<uint.U256, bool>,
+) -> str {
+    prev_txids.clear()
+    let head = "{\"projected-block-transactions\":{\"index\":$block_index,\"sequence\":$seq,\"blockTransactions\":["
+    let rows = collect_projected_block_summaries(mp, block_index)
+    if rows.is_empty() {
+        return "$head]}}"
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_bytes(std.bytes.of_str(head).view_of())
+    for i in 0u64..rows.len() {
+        let e = rows[i]
+        let _ = prev_txids.insert(uint.U256.from_le_bytes(e.txid), true)
+        if i > 0u64 { out.push_byte(0x2cu8) }
         let hx = hash32_display_hex(e.txid)
         let rate = if e.vsize > 0u64 { e.fee.to_f64() / e.vsize.to_f64() } else { 1.0 }
         let row = "[\"$hx\",${e.fee},${e.vsize},${e.output_value},$rate,${e.flags},${e.added_time},0]"
         out.push_bytes(std.bytes.of_str(row).view_of())
-        blk_weight = blk_weight + e.weight
-        blk_ntx = blk_ntx + 1u64
-        idx = idx + 1u64
     }
     out.push_bytes(std.bytes.of_str("]}}").view_of())
     match try std.text.from_utf8(out.into_vec()) {
         .Ok(s) => s,
         .Err(_) => "$head]}}",
     }
+}
+
+/// Formats `{"projected-block-transactions":{"index":...,"sequence":...,"blockTransactions":[...]}}`
+/// (stateless convenience wrapper).
+pub fn esplora_projected_block_txs_json(
+    mp: btc.newblood.Mempool,
+    block_index: u64,
+    seq: u64,
+) -> str {
+    let dummy = Map.new<uint.U256, bool>()
+    esplora_projected_block_txs_snapshot_json(mp, block_index, seq, mut dummy)
+}
+
+/// Computes an incremental Mempool Goggles delta (`{added, removed, changed}`) against `prev_txids`
+/// and updates `prev_txids` in place. Returns `.None` if the projected block membership did not change.
+pub fn esplora_projected_block_txs_delta_json(
+    mp: btc.newblood.Mempool,
+    block_index: u64,
+    seq: u64,
+    mut prev_txids: Map<uint.U256, bool>,
+) -> Option<str> {
+    let rows = collect_projected_block_summaries(mp, block_index)
+    let cur_map = Map.with_capacity<uint.U256, bool>(rows.len())
+    let added = Vec.new<btc.newblood.MempoolSummary>()
+    for e in rows {
+        let k = uint.U256.from_le_bytes(e.txid)
+        let _ = cur_map.insert(k, true)
+        if prev_txids.get_view(k) is .None {
+            added.push(e)
+        }
+    }
+    let removed = Vec.new<[u8; 32]>()
+    prev_txids.for_each({ k, _ =>
+        if cur_map.get_view(k) is .None {
+            removed.push(k.to_le_bytes())
+        }
+    })
+    if added.is_empty() && removed.is_empty() {
+        return .None
+    }
+    prev_txids = move cur_map
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let head = "{\"projected-block-transactions\":{\"index\":$block_index,\"sequence\":$seq,\"delta\":{\"added\":["
+    out.push_bytes(std.bytes.of_str(head).view_of())
+    for i in 0u64..added.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let e = added[i]
+        let hx = hash32_display_hex(e.txid)
+        let rate = if e.vsize > 0u64 { e.fee.to_f64() / e.vsize.to_f64() } else { 1.0 }
+        let row = "[\"$hx\",${e.fee},${e.vsize},${e.output_value},$rate,${e.flags},${e.added_time},0]"
+        out.push_bytes(std.bytes.of_str(row).view_of())
+    }
+    out.push_bytes(std.bytes.of_str("],\"removed\":[").view_of())
+    for i in 0u64..removed.len() {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let hx = hash32_display_hex(removed[i])
+        let q = "\"$hx\""
+        out.push_bytes(std.bytes.of_str(q).view_of())
+    }
+    out.push_bytes(std.bytes.of_str("],\"changed\":[]}}}").view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Formats a lightweight ~500ms WebSocket fast tick pushing only recent transactions and RBFs.
+pub fn esplora_ws_fast_tx_tick_json(mp: btc.newblood.Mempool) -> str {
+    let txs_j = esplora_mempool_recent_json(mp)
+    let rbf_j = esplora_replacements_json(mp, 6u64)
+    "{\"transactions\":$txs_j,\"rbfLatestSummary\":$rbf_j}"
 }
 
 priv fn sat_kvb_to_sat_vb_f64(sat_kvb: u64) -> f64 {

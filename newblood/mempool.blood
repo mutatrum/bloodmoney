@@ -95,6 +95,11 @@ pub struct Mempool {
     pub recent_rbf: Vec<RbfReplacement>,
     /// Bounded 16-entry ring buffer of most recently admitted tx keys (newest last, O(1) recent txs).
     pub recent_txids: Vec<uint.U256>,
+    /// Cluster Mempool: pre-linearized topological chunks indexed by `ChunkOrderKey` (descending feerate).
+    pub chunks: Map<u64, MempoolChunk>,
+    pub tx_to_chunk: Map<uint.U256, u64>,
+    pub chunk_order: std.BTreeMap<ChunkOrderKey, u64>,
+    pub next_chunk_id: u64,
 }
 
 pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
@@ -118,6 +123,10 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         admitted_vsize_total: 0u64,
         recent_rbf: Vec.new<RbfReplacement>(),
         recent_txids: Vec.new<uint.U256>(),
+        chunks: Map.new<u64, MempoolChunk>(),
+        tx_to_chunk: Map.new<uint.U256, u64>(),
+        chunk_order: std.BTreeMap.new<ChunkOrderKey, u64>(),
+        next_chunk_id: 1u64,
     }
 }
 
@@ -354,6 +363,7 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
             affected.push(ck)
         }
     }
+    cluster_on_tx_removed(mut mp, key, affected.view_of())
     affected
 }
 
@@ -392,31 +402,20 @@ priv fn feerate_lt(fee_a: i64, vsize_a: u64, fee_b: i64, vsize_b: u64) -> bool {
     lhs < rhs
 }
 
-/// Evicts the lowest descendant-feerate packages until `mp.total_bytes <= mp.max_bytes`,
-/// raising `mempool_min_feerate` above the evicted package fee-rate.
+/// Evicts the lowest-feerate chunks in O(log N) via `mp.chunk_order.last_key_value_cloned()`
+/// until `mp.total_bytes <= mp.max_bytes`, raising `mempool_min_feerate` above the evicted rate.
 priv fn evict_to_limit(mut mp: Mempool) {
     while mp.total_bytes > mp.max_bytes && !mp.entries.is_empty() {
-        let worst_key: Option<uint.U256> = .None
-        let worst_fee = 0i64
-        let worst_vsize = 1u64
-        mp.entries.for_each({ k, e =>
-            match worst_key {
-                .None => {
-                    worst_key = .Some(k)
-                    worst_fee = e.descendant_fee
-                    worst_vsize = if e.descendant_vsize == 0u64 { 1u64 } else { e.descendant_vsize }
-                },
-                .Some(_) => {
-                    let ev = if e.descendant_vsize == 0u64 { 1u64 } else { e.descendant_vsize }
-                    if feerate_lt(e.descendant_fee, ev, worst_fee, worst_vsize) {
-                        worst_key = .Some(k)
-                        worst_fee = e.descendant_fee
-                        worst_vsize = ev
-                    }
-                },
-            }
-        })
-        let .Some(wk) = worst_key else { break }
+        let .Some(cid) = mp.lowest_feerate_chunk_id() else { break }
+        let (worst_fee, worst_vsize, wk_opt): (i64, u64, Option<uint.U256>) = match mp.chunks.get_view(cid) {
+            .Some(c) => {
+                let first_k: Option<uint.U256> = if !c.tx_keys.is_empty() { .Some(c.tx_keys[0u64]) } else { .None }
+                let vs = if c.vsize == 0u64 { 1u64 } else { c.vsize }
+                (c.fee, vs, first_k)
+            },
+            .None => (0i64, 1u64, .None),
+        }
+        let .Some(wk) = wk_opt else { break }
         let evicted_rate = if worst_fee > 0i64 {
             ((worst_fee.to_u64() * 1000u64) / worst_vsize) + 1_000u64
         } else {
@@ -691,6 +690,11 @@ priv fn accept_tx_inner(
         }
     }
 
+    // Enforce cluster size cap (`MAX_CLUSTER_SIZE = 64`) before mutating state.
+    if !check_cluster_size_limit(mp, parents.view_of(), conflicts.view_of()) {
+        fail MempoolError.TooManyAncestors
+    }
+
     // Record recent RBF replacement and evict RBF-replaced conflicts (if any).
     if !conflicts.is_empty() {
         if mp.recent_rbf.len() >= 16u64 {
@@ -786,13 +790,14 @@ priv fn accept_tx_inner(
         let _ = mp.entries.modify(pk, { mut pe => pe.children.push(txid) })
     }
 
-    // Recompute ancestor/descendant stats for the new tx and all its ancestors.
+    // Recompute ancestor/descendant stats and update the sorted cluster chunk index.
     recompute_entry_stats(mut mp, key)
     for ak in anc_list {
         recompute_entry_stats(mut mp, ak)
     }
+    cluster_on_tx_inserted(mut mp, key)
 
-    // Enforce bounded RAM cap via lowest descendant-feerate eviction.
+    // Enforce bounded RAM cap via O(log N) lowest-chunk-feerate eviction.
     evict_to_limit(mut mp)
     if mp.entries.get_view(key) is .None {
         fail MempoolError.FeeBelowMin { fee, min_fee: min_fee_for_vsize(vsize, mp.mempool_min_feerate) }
@@ -978,43 +983,39 @@ priv fn sift_down_summaries(mut a: Vec<MempoolSummary>, start: u64, end: u64) {
     }
 }
 
-/// Returns lightweight `MempoolSummary` records sorted in O(N log N) descending by ancestor fee-rate
-/// with zero `Tx` clones, ideal for `mempool-blocks` projection.
-pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSummary> {
-    let out = Vec.with_capacity<MempoolSummary>(mp.entries.len())
-    mp.entries.for_each({ _, e =>
-        let out_val = 0i64
-        for o in e.tx.outputs { out_val = out_val + o.value }
-        let fl = if e.bip125_replaceable { 16u64 } else { 0u64 }
-        out.push(MempoolSummary {
-            txid: e.txid,
-            fee: e.fee,
-            vsize: e.vsize,
-            weight: e.weight,
-            approx_bytes: e.approx_bytes,
-            output_value: out_val,
-            added_time: e.added_time,
-            flags: fl,
-            ancestor_fee: e.ancestor_fee,
-            ancestor_vsize: e.ancestor_vsize,
-        })
+/// Streams lightweight `MempoolSummary` records in **O(K)** Core v32 cluster-chunk mining order
+/// up to `max_weight` (0 = all), with zero full-mempool sort and zero `Tx` clones.
+pub fn Mempool.top_chunk_summaries(mp: Mempool, max_weight: u64) -> Vec<MempoolSummary> {
+    let out = Vec.with_capacity<MempoolSummary>(if max_weight > 0u64 { 4096u64 } else { mp.entries.len() })
+    mp.stream_top_chunks(max_weight, { c =>
+        for tk in c.tx_keys {
+            if mp.entries.get_view(tk) is .Some(e) {
+                let out_val = 0i64
+                for o in e.tx.outputs { out_val = out_val + o.value }
+                let fl = if e.bip125_replaceable { 16u64 } else { 0u64 }
+                out.push(MempoolSummary {
+                    txid: e.txid,
+                    fee: e.fee,
+                    vsize: e.vsize,
+                    weight: e.weight,
+                    approx_bytes: e.approx_bytes,
+                    output_value: out_val,
+                    added_time: e.added_time,
+                    flags: fl,
+                    ancestor_fee: c.fee,
+                    ancestor_vsize: c.vsize,
+                })
+            }
+        }
+        true
     })
-    let n = out.len()
-    if n < 2u64 { return out }
-    let start = n / 2u64
-    while start > 0u64 {
-        start = start - 1u64
-        sift_down_summaries(mut out, start, n)
-    }
-    let end = n
-    while end > 1u64 {
-        end = end - 1u64
-        let tmp = out[0u64]
-        out[0u64] = out[end]
-        out[end] = tmp
-        sift_down_summaries(mut out, 0u64, end)
-    }
     out
+}
+
+/// Returns lightweight `MempoolSummary` records in Core v32 cluster-chunk mining order
+/// (O(K), zero heapsort, zero `Tx` clones).
+pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSummary> {
+    mp.top_chunk_summaries(0u64)
 }
 
 /// Returns all mempool entries sorted in O(N log N) by descending ancestor fee-rate
