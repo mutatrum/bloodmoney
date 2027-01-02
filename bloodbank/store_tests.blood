@@ -517,3 +517,120 @@ test "WSEG0005 orders data records descending by height across flushes and compa
         assert c_newest.slot < c_new.slot && c_new.slot < c_old.slot
     }
 }
+
+test "ColdSegment rejects corrupted buckets with zero or out-of-bounds 40-bit record offsets without trapping" {
+    provide { std.sys.MemFs } {
+        let probe_op = make_outpoint(77u32, 0u32)
+        let probe_op2 = make_outpoint(88u32, 0u32)
+        let probe_op3 = make_outpoint(99u32, 0u32)
+        let live_op = make_outpoint(1u32, 0u32)
+        {
+            let store = GenUtxoStore.open("utxo_repro", 10_000u64)?
+            defer store.close()
+            store.put(live_op, make_entry(1000i64, 1u32))
+            store.flush([1u8; 32], 1u32)?
+        }
+
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("utxo_repro/seg_1.bin", mut raw)?
+        let bv = raw.view_of()
+        let nb = read_u64_at(bv, 16u64)
+        let np = read_u64_at(bv, 24u64)
+        let bo = read_u64_at(bv, 32u64)
+        let part_size = nb / np
+        let mask = part_size - 1u64
+        let patched = raw.into_vec()
+
+        // Case 1: nonzero tag24 with low 40 bits all zero (`lo40 == 0` -> previously trapped on `0u64 - 1u64`).
+        // Also place a second poison bucket right after it with `lo40 == 0xffff_ffff_ffff & ((1 << 40) - 1)` (max 40-bit value)
+        // and a third pointing inside the segment header (`rec_off == 0`, i.e., `lo40 == 1`).
+        let k1 = OutPointKey.from_outpoint(probe_op)
+        let h1 = hash_txid_v3(k1.txid)
+        let part1 = if np == 1u64 { 0u64 } else { (h1 >> 60u64) & (np - 1u64) }
+        let tag1 = (h1 >> 36u64) & 0x00ff_ffffu64
+        let poison_zero_lo40 = tag1 << 40u64
+        let step1 = 0u64
+        while step1 < part_size {
+            let bidx = part1 * part_size + ((h1 + step1) & mask)
+            let boff = bo + bidx * 8u64
+            if read_u64_at(patched.view_of(), boff) == 0u64 {
+                for i in 0u64..8u64 {
+                    patched[boff + i] = ((poison_zero_lo40 >> (i * 8u64)) & 0xffu64).to_u8()
+                }
+                break
+            }
+            step1 = step1 + 1u64
+        }
+
+        // Case 2: max 40-bit offset (`0x0000_00ff_ffff_ffff`) exceeding `buckets_offset`.
+        let k2 = OutPointKey.from_outpoint(probe_op2)
+        let h2 = hash_txid_v3(k2.txid)
+        let part2 = if np == 1u64 { 0u64 } else { (h2 >> 60u64) & (np - 1u64) }
+        let tag2 = (h2 >> 36u64) & 0x00ff_ffffu64
+        let poison_max_lo40 = (tag2 << 40u64) | 0x0000_00ff_ffff_ffffu64
+        let step2 = 0u64
+        while step2 < part_size {
+            let bidx = part2 * part_size + ((h2 + step2) & mask)
+            let boff = bo + bidx * 8u64
+            if read_u64_at(patched.view_of(), boff) == 0u64 {
+                for i in 0u64..8u64 {
+                    patched[boff + i] = ((poison_max_lo40 >> (i * 8u64)) & 0xffu64).to_u8()
+                }
+                break
+            }
+            step2 = step2 + 1u64
+        }
+
+        // Case 3: `lo40 == 1` (`rec_off == 0`, pointing inside the segment header before `SEG_V5_HEADER_LEN`).
+        let k3 = OutPointKey.from_outpoint(probe_op3)
+        let h3 = hash_txid_v3(k3.txid)
+        let part3 = if np == 1u64 { 0u64 } else { (h3 >> 60u64) & (np - 1u64) }
+        let tag3 = (h3 >> 36u64) & 0x00ff_ffffu64
+        let poison_hdr_off = (tag3 << 40u64) | 1u64
+        let step3 = 0u64
+        while step3 < part_size {
+            let bidx = part3 * part_size + ((h3 + step3) & mask)
+            let boff = bo + bidx * 8u64
+            if read_u64_at(patched.view_of(), boff) == 0u64 {
+                for i in 0u64..8u64 {
+                    patched[boff + i] = ((poison_hdr_off >> (i * 8u64)) & 0xffu64).to_u8()
+                }
+                break
+            }
+            step3 = step3 + 1u64
+        }
+
+        std.sys.Fs.write_atomic("utxo_repro/seg_1.bin", patched.view_of())?
+
+        let reopened = GenUtxoStore.open("utxo_repro", 10_000u64)?
+        defer reopened.close()
+
+        assert reopened.get(probe_op)? is .None
+        assert reopened.get(probe_op2)? is .None
+        assert reopened.get(probe_op3)? is .None
+        assert reopened.get(live_op)? == .Some(make_entry(1000i64, 1u32))
+
+        // Verify batch lookup path (`get_cold_batch` / `get_cold_batch_loc`) and prefetcher also handle poison buckets cleanly.
+        let batch = Vec.new<OutPointKey>()
+        for _ in 0u64..12u64 {
+            batch.push(k1)
+            batch.push(k2)
+            batch.push(k3)
+        }
+        provide { LibcMadvise } {
+            reopened.prefetch_cold_willneed(batch.view_of())
+        }
+        provide { std.tasks.Tasks.Deterministic } {
+            let bres = reopened.get_cold_batch(batch.view_of())
+            assert bres.len() == 36u64
+            for r in bres {
+                assert r is .Ok(.None)
+            }
+            let lres = reopened.get_cold_batch_loc(batch.view_of())
+            assert lres.len() == 36u64
+            for r in lres {
+                assert r is .Ok(.None)
+            }
+        }
+    }
+}
