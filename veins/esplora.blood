@@ -30,6 +30,8 @@ pub enum EsploraDiskKind {
     AddrStats,
     AddrTxsPage,
     AddrUtxo,
+    MiningRewardStats,
+    MiningPools,
 }
 
 /// Disk-bound Esplora HTTP query offloaded to a background worker thread so archive/disk reads
@@ -69,6 +71,7 @@ pub struct EsploraDiskResult {
     pub mempool_spent_cnt: u64,
     pub mempool_spent_sum: i64,
     pub mempool_tx_cnt: u64,
+    pub mining_json_body: str = "",
 }
 
 priv fn archive_get_quiet(arch: btc.bloodbank.BlockArchive, bh: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -165,6 +168,116 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
             out.push_byte(0x5du8)
             let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
             make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+        },
+        EsploraDiskKind.MiningRewardStats => {
+            let tip_h = job.block_height
+            let count = job.recent_nodes.len()
+            let start_h = if count > 0u64 { tip_h - (count - 1u64).to_u32() } else { tip_h }
+            let total_reward = 0i64
+            let total_fee = 0i64
+            let total_tx = 0u64
+            for i in 0u64..count {
+                let (node, _) = job.recent_nodes[i]
+                if archive_get_quiet(job.archive, node.hash) is .Some(raw) {
+                    let (tx_cnt, _, _, fees, reward, _, _) = quick_block_metrics(raw.view_of(), node.height)
+                    total_tx = total_tx + tx_cnt
+                    total_fee = total_fee + fees
+                    total_reward = total_reward + reward
+                } else {
+                    total_reward = total_reward + btc.bloodtest.block_subsidy(node.height, 210_000u32)
+                }
+            }
+            let body = "{\"startBlock\":$start_h,\"endBlock\":$tip_h,\"totalReward\":\"$total_reward\",\"totalFee\":\"$total_fee\",\"totalTx\":\"$total_tx\"}"
+            let resp = http_build_response("200 OK", "application/json", body)
+            EsploraDiskResult {
+                client_id: job.client_id,
+                kind: job.kind,
+                response_bytes: move resp,
+                cand_outpoints: move empty_cands,
+                addr_str: job.addr_str.clone(),
+                addr_tx_count: tip_h.to_u64(),
+                mempool_funded_cnt: 0u64,
+                mempool_funded_sum: 0i64,
+                mempool_spent_cnt: 0u64,
+                mempool_spent_sum: 0i64,
+                mempool_tx_cnt: 0u64,
+                mining_json_body: body,
+            }
+        },
+        EsploraDiskKind.MiningPools => {
+            let tip_h = job.block_height
+            let count = job.recent_nodes.len()
+            let pool_map = Map.new<str, PoolAgg>()
+            for i in 0u64..count {
+                let (node, _) = job.recent_nodes[i]
+                let (pname, pslug, is_empty) = if archive_get_quiet(job.archive, node.hash) is .Some(raw) {
+                    let (tx_cnt, _, _, _, _, pn, ps) = quick_block_metrics(raw.view_of(), node.height)
+                    (pn, ps, tx_cnt <= 1u64)
+                } else {
+                    ("Unknown", "unknown", false)
+                }
+                let emp_add = if is_empty { 1u64 } else { 0u64 }
+                if !pool_map.modify(pslug, { mut entry =>
+                    entry.count = entry.count + 1u64
+                    entry.empty = entry.empty + emp_add
+                }) {
+                    let _ = pool_map.insert(pslug, PoolAgg { name: pname, count: 1u64, empty: emp_add })
+                }
+            }
+            let rows = Vec.new<(str, str, u64, u64)>()
+            for (sl, val) in move pool_map.into_entries() {
+                rows.push((sl, val.name, val.count, val.empty))
+            }
+            let ri = 1u64
+            while ri < rows.len() {
+                let cur = rows[ri].clone()
+                let (_, _, cur_c, _) = cur
+                let rj = ri
+                while rj > 0u64 {
+                    let (_, _, prev_c, _) = rows[rj - 1u64]
+                    if prev_c < cur_c {
+                        rows[rj] = rows[rj - 1u64].clone()
+                        rj = rj - 1u64
+                    } else {
+                        break
+                    }
+                }
+                rows[rj] = move cur
+                ri = ri + 1u64
+            }
+            let est_hr = if count > 0u64 {
+                let (tip_node, _) = job.recent_nodes[0u64]
+                bits_to_difficulty_f64(tip_node.header.bits) * 4294967296.0 / 600.0
+            } else {
+                0.0
+            }
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            out.push_bytes(std.bytes.of_str("{\"pools\":[").view_of())
+            for pi in 0u64..rows.len() {
+                if pi > 0u64 { out.push_byte(0x2cu8) }
+                let (sl, nm, cnt, emp) = rows[pi]
+                let pid = pi + 1u64
+                let it = "{\"poolId\":$pid,\"name\":\"$nm\",\"slug\":\"$sl\",\"link\":\"\",\"blockCount\":$cnt,\"rank\":$pid,\"emptyBlocks\":$emp,\"poolUniqueId\":$pid}"
+                out.push_bytes(std.bytes.of_str(it).view_of())
+            }
+            let tail = "],\"blockCount\":$count,\"lastEstimatedHashrate\":$est_hr}"
+            out.push_bytes(std.bytes.of_str(tail).view_of())
+            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "{\"pools\":[],\"blockCount\":0,\"lastEstimatedHashrate\":0}" }
+            let resp = http_build_response("200 OK", "application/json", body)
+            EsploraDiskResult {
+                client_id: job.client_id,
+                kind: job.kind,
+                response_bytes: move resp,
+                cand_outpoints: move empty_cands,
+                addr_str: job.addr_str.clone(),
+                addr_tx_count: tip_h.to_u64(),
+                mempool_funded_cnt: 0u64,
+                mempool_funded_sum: 0i64,
+                mempool_spent_cnt: 0u64,
+                mempool_spent_sum: 0i64,
+                mempool_tx_cnt: 0u64,
+                mining_json_body: body,
+            }
         },
         EsploraDiskKind.BlockTxids => {
             let raw_opt = archive_get_quiet(job.archive, job.block_hash)
@@ -688,6 +801,13 @@ pub fn EsploraServer.apply_disk_result(
     mempool: btc.newblood.Mempool,
 ) needs { std.sys.Fs } {
     if !res.response_bytes.is_empty() {
+        if (res.kind is EsploraDiskKind.MiningRewardStats || res.kind is EsploraDiskKind.MiningPools)
+            && res.addr_str.len > 0u64
+            && res.mining_json_body.len > 0u64
+            && res.addr_tx_count == s.cached_mining_tip_h.to_u64()
+        {
+            let _ = s.cached_mining_json.insert(res.addr_str.clone(), res.mining_json_body.clone())
+        }
         queue_client_bytes(mut s, res.client_id, res.response_bytes.view_of())
         return
     }
@@ -1278,35 +1398,48 @@ pub fn EsploraServer.handle_http_request(
                 s.cached_mining_tip_h = tip_h
             }
             let ckey = "reward:$n_blks"
-            let body = match s.cached_mining_json.get_view(ckey) {
-                .Some(cv) => cv.to_owned(),
-                .None => {
-                    let count = if tip_h.to_u64() + 1u64 < n_blks { tip_h.to_u64() + 1u64 } else { n_blks }
-                    let start_h = tip_h - (count - 1u64).to_u32()
-                    let total_reward = 0i64
-                    let total_fee = 0i64
-                    let total_tx = 0u64
-                    for back in 0u64..count {
-                        let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
-                        let node = header_chain.nodes[idx]
-                        if archive_opt is .Some(arch) {
-                            if archive_get_quiet(arch, node.hash) is .Some(raw) {
-                                let (tx_cnt, _, _, fees, reward, _, _) = quick_block_metrics(raw.view_of(), node.height)
-                                total_tx = total_tx + tx_cnt
-                                total_fee = total_fee + fees
-                                total_reward = total_reward + reward
-                            } else {
-                                total_reward = total_reward + btc.bloodtest.block_subsidy(node.height, 210_000u32)
-                            }
-                        } else {
-                            total_reward = total_reward + btc.bloodtest.block_subsidy(node.height, 210_000u32)
-                        }
-                    }
-                    let j = "{\"startBlock\":$start_h,\"endBlock\":$tip_h,\"totalReward\":\"$total_reward\",\"totalFee\":\"$total_fee\",\"totalTx\":\"$total_tx\"}"
-                    let _ = s.cached_mining_json.insert(ckey, j.clone())
-                    j
-                },
+            if s.cached_mining_json.get_view(ckey) is .Some(cv) {
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", cv.to_owned()).view_of())
+                return
             }
+            let count = if tip_h.to_u64() + 1u64 < n_blks { tip_h.to_u64() + 1u64 } else { n_blks }
+            if archive_opt is .Some(arch) {
+                let nodes = Vec.with_capacity<(btc.bloodline.HeaderNode, u32)>(count)
+                for back in 0u64..count {
+                    let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
+                    nodes.push((header_chain.nodes[idx], 0u32))
+                }
+                s.pending_disk_jobs.push(EsploraDiskJob {
+                    client_id: cid,
+                    kind: EsploraDiskKind.MiningRewardStats,
+                    chain_id: header_chain.params.id,
+                    include_extras: false,
+                    start_index: 0u64,
+                    block_hash: [0u8; 32],
+                    block_height: tip_h,
+                    block_node: .None,
+                    mediantime: 0u32,
+                    recent_nodes: move nodes,
+                    txid: [0u8; 32],
+                    tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+                    addr_str: ckey,
+                    addr_spk: Vec.new<u8>(),
+                    addr_sh: [0u8; 32],
+                    addr_tx_count: 0u64,
+                    addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
+                    mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                    archive: arch.clone(),
+                })
+                return
+            }
+            let start_h = tip_h - (count - 1u64).to_u32()
+            let total_reward = 0i64
+            for back in 0u64..count {
+                let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
+                total_reward = total_reward + btc.bloodtest.block_subsidy(header_chain.nodes[idx].height, 210_000u32)
+            }
+            let body = "{\"startBlock\":$start_h,\"endBlock\":$tip_h,\"totalReward\":\"$total_reward\",\"totalFee\":\"0\",\"totalTx\":\"0\"}"
+            let _ = s.cached_mining_json.insert(ckey, body.clone())
             queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
             return
         }
@@ -1323,73 +1456,44 @@ pub fn EsploraServer.handle_http_request(
                 s.cached_mining_tip_h = tip_h
             }
             let ckey = "pools:$period_s"
-            let body = match s.cached_mining_json.get_view(ckey) {
-                .Some(cv) => cv.to_owned(),
-                .None => {
-                    let count = if tip_h.to_u64() + 1u64 < n_blks { tip_h.to_u64() + 1u64 } else { n_blks }
-                    let pool_map = Map.new<str, PoolAgg>()
-                    for back in 0u64..count {
-                        let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
-                        let node = header_chain.nodes[idx]
-                        let (pname, pslug, is_empty) = if archive_opt is .Some(arch) {
-                            if archive_get_quiet(arch, node.hash) is .Some(raw) {
-                                let (tx_cnt, _, _, _, _, pn, ps) = quick_block_metrics(raw.view_of(), node.height)
-                                (pn, ps, tx_cnt <= 1u64)
-                            } else {
-                                ("Unknown", "unknown", false)
-                            }
-                        } else {
-                            ("Unknown", "unknown", false)
-                        }
-                        let emp_add = if is_empty { 1u64 } else { 0u64 }
-                        if !pool_map.modify(pslug, { mut entry =>
-                            entry.count = entry.count + 1u64
-                            entry.empty = entry.empty + emp_add
-                        }) {
-                            let _ = pool_map.insert(pslug, PoolAgg { name: pname, count: 1u64, empty: emp_add })
-                        }
-                    }
-                    let rows = Vec.new<(str, str, u64, u64)>()
-                    for (sl, val) in move pool_map.into_entries() {
-                        rows.push((sl, val.name, val.count, val.empty))
-                    }
-                    // Insertion sort descending by blockCount
-                    let ri = 1u64
-                    while ri < rows.len() {
-                        let cur = rows[ri].clone()
-                        let (_, _, cur_c, _) = cur
-                        let rj = ri
-                        while rj > 0u64 {
-                            let (_, _, prev_c, _) = rows[rj - 1u64]
-                            if prev_c < cur_c {
-                                rows[rj] = rows[rj - 1u64].clone()
-                                rj = rj - 1u64
-                            } else {
-                                break
-                            }
-                        }
-                        rows[rj] = move cur
-                        ri = ri + 1u64
-                    }
-                    let tip_node = header_chain.nodes[header_chain.best_idx]
-                    let diff = bits_to_difficulty_f64(tip_node.header.bits)
-                    let est_hr = diff * 4294967296.0 / 600.0
-                    let out = std.bytes.Bytes.with_capacity(2048u64)
-                    out.push_bytes(std.bytes.of_str("{\"pools\":[").view_of())
-                    for pi in 0u64..rows.len() {
-                        if pi > 0u64 { out.push_byte(0x2cu8) }
-                        let (sl, nm, cnt, emp) = rows[pi]
-                        let pid = pi + 1u64
-                        let it = "{\"poolId\":$pid,\"name\":\"$nm\",\"slug\":\"$sl\",\"link\":\"\",\"blockCount\":$cnt,\"rank\":$pid,\"emptyBlocks\":$emp,\"poolUniqueId\":$pid}"
-                        out.push_bytes(std.bytes.of_str(it).view_of())
-                    }
-                    let tail = "],\"blockCount\":$count,\"lastEstimatedHashrate\":$est_hr}"
-                    out.push_bytes(std.bytes.of_str(tail).view_of())
-                    let j = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "{\"pools\":[],\"blockCount\":0,\"lastEstimatedHashrate\":0}" }
-                    let _ = s.cached_mining_json.insert(ckey, j.clone())
-                    j
-                },
+            if s.cached_mining_json.get_view(ckey) is .Some(cv) {
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", cv.to_owned()).view_of())
+                return
             }
+            let count = if tip_h.to_u64() + 1u64 < n_blks { tip_h.to_u64() + 1u64 } else { n_blks }
+            if archive_opt is .Some(arch) {
+                let nodes = Vec.with_capacity<(btc.bloodline.HeaderNode, u32)>(count)
+                for back in 0u64..count {
+                    let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
+                    nodes.push((header_chain.nodes[idx], 0u32))
+                }
+                s.pending_disk_jobs.push(EsploraDiskJob {
+                    client_id: cid,
+                    kind: EsploraDiskKind.MiningPools,
+                    chain_id: header_chain.params.id,
+                    include_extras: false,
+                    start_index: 0u64,
+                    block_hash: [0u8; 32],
+                    block_height: tip_h,
+                    block_node: .None,
+                    mediantime: 0u32,
+                    recent_nodes: move nodes,
+                    txid: [0u8; 32],
+                    tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+                    addr_str: ckey,
+                    addr_spk: Vec.new<u8>(),
+                    addr_sh: [0u8; 32],
+                    addr_tx_count: 0u64,
+                    addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
+                    mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                    archive: arch.clone(),
+                })
+                return
+            }
+            let tip_node = header_chain.nodes[header_chain.best_idx]
+            let est_hr = bits_to_difficulty_f64(tip_node.header.bits) * 4294967296.0 / 600.0
+            let body = "{\"pools\":[{\"poolId\":1,\"name\":\"Unknown\",\"slug\":\"unknown\",\"link\":\"\",\"blockCount\":$count,\"rank\":1,\"emptyBlocks\":0,\"poolUniqueId\":1}],\"blockCount\":$count,\"lastEstimatedHashrate\":$est_hr}"
+            let _ = s.cached_mining_json.insert(ckey, body.clone())
             queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
             return
         }

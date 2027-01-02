@@ -2085,6 +2085,7 @@ priv fn ibd_sync_multi_core(
     let sh_idx_res_ch = std.sync.Channel.new<ShIndexBatchResult>(1u64)
     defer std.sync.Channel.release<ShIndexBatchResult>(move sh_idx_res_ch)
     let inflight_sh_index = false
+    let staged_next_dec: Option<Vec<Result<DecodedBatchBlock, BatchDecodeErr>>> = .None
 
     scope {
         let dl_tasks = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
@@ -2149,9 +2150,9 @@ priv fn ibd_sync_multi_core(
                 }
             }
 
-            // Stage A: pull the next contiguous 8-block batch from the dedicated P2P downloader
+            // Stage A: pull the next contiguous batch from the dedicated P2P downloader
             // thread and decode + BMB1-encode in a background `par_map` overlapping with Stage B.
-            if !inflight_decode {
+            if !inflight_decode && (staged_next_dec is .None) {
                 let dl_closed = false
                 let raw_batch = dl_ready_ch.recv_timeout(50_000_000u64).unwrap_or_else { move e =>
                     if e is std.sync.RecvTimeoutError.Closed { dl_closed = true }
@@ -2186,18 +2187,24 @@ priv fn ibd_sync_multi_core(
                 pending_decode.push_linear(move dt)
                 inflight_decode = true
             }
-            if inflight_decode {
-                let dec_res = match try decode_res_ch.recv() {
-                    .Ok(v) => v,
-                    .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
+            if inflight_decode || (staged_next_dec is .Some(_)) {
+                let dec_res = match std.mem.replace(mut staged_next_dec, .None) {
+                    .Some(v) => v,
+                    .None => {
+                        let v = match try decode_res_ch.recv() {
+                            .Ok(r) => r,
+                            .Err(_) => Vec.new<Result<DecodedBatchBlock, BatchDecodeErr>>(),
+                        }
+                        while !pending_decode.is_empty() {
+                            match try pending_decode.pop_linear() {
+                                .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
+                                .Err(_) => break,
+                            }
+                        }
+                        inflight_decode = false
+                        v
+                    },
                 }
-                while !pending_decode.is_empty() {
-                    match try pending_decode.pop_linear() {
-                        .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
-                        .Err(_) => break,
-                    }
-                }
-                inflight_decode = false
 
                 // Immediately kick off Batch N+1 decode + BMB1 BEFORE connecting Batch N!
                 let next_batch = dl_ready_ch.try_recv().unwrap_or(Vec.new<RawBlockWork>())
@@ -2268,6 +2275,39 @@ priv fn ibd_sync_multi_core(
                 mut batch_jobs,
             )?
             chainstate.max_undo = saved_max_undo
+
+            // Overlap Batch N+1 cold-UTXO NVMe readahead (`madvise(MADV_WILLNEED)`) with
+            // Batch N's BlockArchive writes + ShIndex prehash/commit + flush!
+            if inflight_decode && (staged_next_dec is .None) && !chainstate.utxo.segments.is_empty() {
+                if decode_res_ch.try_recv() is .Ok(next_dec) {
+                    while !pending_decode.is_empty() {
+                        match try pending_decode.pop_linear() {
+                            .Ok(t) => { let _ = std.tasks.Task.join_ok(move t) },
+                            .Err(_) => break,
+                        }
+                    }
+                    inflight_decode = false
+                    let next_cold = Vec.new<btc.bloodbank.OutPointKey>()
+                    for item in next_dec {
+                        if item is .Ok(db) {
+                            let ti = 1u64
+                            while ti < db.prechecked.block.txs.len() {
+                                for inp in db.prechecked.block.txs[ti].inputs {
+                                    let k = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+                                    if chainstate.utxo.hot.get_view(k) is .None {
+                                        next_cold.push(k)
+                                    }
+                                }
+                                ti = ti + 1u64
+                            }
+                        }
+                    }
+                    if !next_cold.is_empty() {
+                        chainstate.utxo.prefetch_cold_willneed(next_cold.view_of())
+                    }
+                    staged_next_dec = .Some(move next_dec)
+                }
+            }
 
             let sh_heights = Vec.with_capacity<u32>(if shindex_enabled { n_blks } else { 0u64 })
             let sh_spent = Vec.with_capacity<Vec<Vec<Vec<u8>>>>(if shindex_enabled { n_blks } else { 0u64 })
