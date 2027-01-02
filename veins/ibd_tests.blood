@@ -792,3 +792,135 @@ test "Multi-peer IBD with rolling disk stage and direct Core archive staging" {
         assert arch.contains(tip10)
     }
 }
+
+test "Single-peer IBD enforces reorder_budget_bytes, drops unsolicited blocks, and re-requests overflowed blocks" {
+    let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+    let magic = params.magic
+    let base_t = params.genesis.time + 10u32
+
+    let blk1 = mine_ibd_block(params.genesis.block_hash(), 1u32, base_t)
+    let blk2 = mine_ibd_block(blk1.header.block_hash(), 2u32, base_t + 10u32)
+    let blk3 = mine_ibd_block(blk2.header.block_hash(), 3u32, base_t + 20u32)
+    let blk4 = mine_ibd_block(blk3.header.block_hash(), 4u32, base_t + 30u32)
+    let b3_hash = blk3.header.block_hash()
+    let tip4 = blk4.header.block_hash()
+
+    let hdrs = Vec.new<btc.wire.Header>()
+    hdrs.push(blk1.header.clone())
+    hdrs.push(blk2.header.clone())
+    hdrs.push(blk3.header.clone())
+    hdrs.push(blk4.header.clone())
+
+    // Exact serialized size of a single regtest block (~130 bytes) -> budget fits 1 out-of-order block, not 2.
+    let b2_raw = blk2.to_bytes()
+    let one_blk_bytes = b2_raw.len()
+    assert block_encoded_len(blk2) == one_blk_bytes
+
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.NetEnv,
+        std.sys.MemFs,
+        std.sys.SystemStdio,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
+        ShutdownSignal.None,
+    } {
+        let (client_fd, server_fd) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        send_msg(
+            server_fd,
+            magic,
+            P2pMessage.Version(VersionPayload {
+                version: PROTOCOL_VERSION,
+                services: 1u64,
+                timestamp: 1_700_000_000i64,
+                nonce: 99u64,
+                user_agent: "/mock-flood/",
+                start_height: 4i32,
+                relay: false,
+            }),
+        )?
+        send_msg(server_fd, magic, P2pMessage.Verack)?
+        send_msg(server_fd, magic, P2pMessage.Headers(hdrs))?
+
+        // Flood 64 distinct-hash unsolicited junk blocks before serving wanted height 1.
+        for i in 0u32..64u32 {
+            let junk_hdr = btc.wire.Header {
+                version: 0x2000_0000i32,
+                prev_block: [0xabu8; 32],
+                merkle_root: [0xcdu8; 32],
+                time: base_t + i,
+                bits: 0x207f_ffffu32,
+                nonce: i + 1_000_000u32,
+            }
+            let junk_txs = Vec.new<btc.wire.Tx>()
+            junk_txs.push(blk1.txs[0u64].clone())
+            send_msg(server_fd, magic, P2pMessage.Block(btc.wire.Block { header: junk_hdr, txs: junk_txs }))?
+        }
+
+        // Send valid blocks 2, 3, 4 out of order while budget only permits 1 buffered block:
+        // blk2 fits in reorder; blk3 and blk4 overflow reorder_budget_bytes and are dropped + marked for re-request.
+        send_msg(server_fd, magic, P2pMessage.Block(blk2.clone()))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk3.clone()))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk4.clone()))?
+        // Now deliver blk1 -> connects blk1, drains buffered blk2, then re-requests [3, 4]; peer serves blk3, blk4.
+        send_msg(server_fd, magic, P2pMessage.Block(blk1))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk3))?
+        send_msg(server_fd, magic, P2pMessage.Block(blk4))?
+
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let cs = btc.pulse.ChainState.open("ibd_reorder_cap_utxo", 100u64, 288u64)?
+        defer cs.close()
+
+        let cfg = IbdConfig {
+            batch_window: 4u64,
+            reorder_budget_bytes: one_blk_bytes + 16u64,
+            max_header_rounds: 4u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 0u64,
+            now_unix: 0u32,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+
+        let st = ibd_sync_on_fd(client_fd, mut hc, mut cs, cfg)?
+        assert st.headers_synced == 4u64
+        assert st.blocks_connected == 4u64
+        assert st.tip_height == 4u32
+        assert cs.tip_hash == tip4
+
+        // Inspect outbound frames sent by `ibd_sync_on_fd` on `server_fd` to confirm:
+        // 1. Initial `getdata` requested [1, 2, 3, 4].
+        // 2. Second `getdata` re-requested ONLY [3, 4] (since blk2 stayed buffered within budget,
+        //    while blk3 and blk4 were dropped due to reorder_budget_bytes overflow).
+        let rx_buf = PeerBuf.new()
+        let getdata_batches = Vec.new<Vec<[u8; 32]>>()
+        while fill_buf_nonblocking(server_fd, mut rx_buf) {
+            let popped = false
+            while try_pop_msg(magic, mut rx_buf)? is .Some(m) {
+                popped = true
+                if m is P2pMessage.GetData(invs) {
+                    let hs = Vec.with_capacity<[u8; 32]>(invs.len())
+                    for inv in invs {
+                        hs.push(inv.hash)
+                    }
+                    getdata_batches.push(move hs)
+                }
+            }
+            if !popped { break }
+        }
+        assert getdata_batches.len() == 2u64
+        assert getdata_batches[0u64].len() == 4u64
+        assert getdata_batches[1u64].len() == 2u64
+        assert getdata_batches[1u64][0u64] == b3_hash
+        assert getdata_batches[1u64][1u64] == tip4
+    }
+}
+

@@ -117,6 +117,49 @@ pub fn resolve_assumevalid_height(
     0u32
 }
 
+priv const DEFAULT_SINGLE_REORDER_BUDGET_BYTES: u64 = 67_108_864u64 // 64 MiB fallback cap when reorder_budget_bytes == 0
+
+priv fn compact_size_len(v: u64) -> u64 {
+    if v < 0xfdu64 {
+        1u64
+    } else if v <= 0xffffu64 {
+        3u64
+    } else if v <= 0xffff_ffffu64 {
+        5u64
+    } else {
+        9u64
+    }
+}
+
+priv fn block_encoded_len(blk: btc.wire.Block) -> u64 {
+    let n = 80u64 + compact_size_len(blk.txs.len())
+    for tx in blk.txs {
+        let has_wit = tx.has_witness()
+        n = n + 4u64 + (if has_wit { 2u64 } else { 0u64 }) + compact_size_len(tx.inputs.len())
+        for inp in tx.inputs {
+            let slen = inp.script_sig.len()
+            n = n + 36u64 + compact_size_len(slen) + slen + 4u64
+        }
+        n = n + compact_size_len(tx.outputs.len())
+        for outp in tx.outputs {
+            let plen = outp.script_pubkey.len()
+            n = n + 8u64 + compact_size_len(plen) + plen
+        }
+        if has_wit {
+            for inp in tx.inputs {
+                let wlen = inp.witness.len()
+                n = n + compact_size_len(wlen)
+                for wi in 0u64..wlen {
+                    let ilen = inp.witness.item(wi).len
+                    n = n + compact_size_len(ilen) + ilen
+                }
+            }
+        }
+        n = n + 4u64
+    }
+    n
+}
+
 priv fn log_ibd_progress(
     chainstate: btc.pulse.ChainState,
     blocks_connected: u64,
@@ -317,7 +360,18 @@ pub fn ibd_sync_on_fd(
         .None
     }
     let reorder = Map.new<uint.U256, btc.wire.Block>()
+    let reorder_sizes = Map.new<uint.U256, u64>()
+    let reorder_bytes = 0u64
+    let in_flight_heights = Map.new<uint.U256, u64>()
+    let dropped_from: Option<u64> = .None
+    let dropped_at_bytes = 0u64
     let win = if cfg.batch_window == 0u64 { 32u64 } else { cfg.batch_window }
+    let max_reorder_len = win * 2u64 + 64u64
+    let eff_reorder_budget = if cfg.reorder_budget_bytes == 0u64 {
+        DEFAULT_SINGLE_REORDER_BUDGET_BYTES
+    } else {
+        cfg.reorder_budget_bytes
+    }
     let refill_at = win / 2u64
     let start_ns = std.sys.Clock.now()
 
@@ -326,26 +380,12 @@ pub fn ibd_sync_on_fd(
     let av_height = resolve_assumevalid_height(active_path.view_of(), cfg)
 
     while target_connect < target_end {
-        // Keep the pipeline full: whenever in-flight drops to <= win/2, request up to `win` ahead.
-        let in_flight = requested_height - target_connect
-        if requested_height < target_end && in_flight <= refill_at {
-            let req_end = if target_connect + win < target_end {
-                target_connect + win
-            } else {
-                target_end
-            }
-            if req_end > requested_height {
-                let invs = Vec.with_capacity<InvVector>(req_end - requested_height)
-                for h in requested_height..req_end {
-                    invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: active_path[h] })
-                }
-                send_msg(fd, magic, P2pMessage.GetData(move invs))?
-                requested_height = req_end
-            }
-        }
-
         let want_key = uint.U256.from_le_bytes(active_path[target_connect])
         if reorder.remove(want_key) is .Some(blk) {
+            if reorder_sizes.remove(want_key) is .Some(sz) {
+                reorder_bytes = reorder_bytes.saturating_sub(sz)
+            }
+            let _ = in_flight_heights.remove(want_key)
             let h_u32 = target_connect.to_u32()
             let ntx = blk.txs.len()
             chainstate.connect_block(
@@ -378,11 +418,54 @@ pub fn ibd_sync_on_fd(
             continue
         }
 
+        // Keep the pipeline full: whenever in-flight drops to <= win/2, request up to `win` ahead
+        // (pausing getdata refill when reorder buffer has overflowed or lacks room).
+        if dropped_from is .Some(df) {
+            // Rewind and re-request dropped heights once at least one buffered block has drained
+            // below the pre-drop high-water mark (`reorder_bytes < dropped_at_bytes`), or once
+            // `target_connect` reaches `df` directly.
+            if reorder_bytes < dropped_at_bytes || reorder_bytes == 0u64 || df <= target_connect {
+                if df < requested_height {
+                    requested_height = if df > target_connect { df } else { target_connect }
+                }
+                dropped_from = .None
+            }
+        }
+        let reorder_has_room = reorder_bytes < eff_reorder_budget && reorder.len() < max_reorder_len
+        let in_flight = if requested_height > target_connect {
+            requested_height - target_connect
+        } else {
+            0u64
+        }
+        if requested_height < target_end && in_flight <= refill_at && reorder_has_room && (dropped_from is .None) {
+            let req_end = if target_connect + win < target_end {
+                target_connect + win
+            } else {
+                target_end
+            }
+            if req_end > requested_height {
+                let invs = Vec.with_capacity<InvVector>(req_end - requested_height)
+                for h in requested_height..req_end {
+                    let bh = active_path[h]
+                    let bkey = uint.U256.from_le_bytes(bh)
+                    if reorder.get_view(bkey) is .None {
+                        let _ = in_flight_heights.insert(bkey, h)
+                        invs.push(InvVector { kind: MSG_WITNESS_BLOCK, hash: bh })
+                    }
+                }
+                if !invs.is_empty() {
+                    send_msg(fd, magic, P2pMessage.GetData(move invs))?
+                }
+                requested_height = req_end
+            }
+        }
+
         let msg = recv_msg(fd, magic, mut buf)?
         match msg {
             P2pMessage.Block(blk) => {
                 let bhash_key = uint.U256.from_le_bytes(blk.header.block_hash())
                 if bhash_key == want_key {
+                    let _ = in_flight_heights.remove(want_key)
                     let h_u32 = target_connect.to_u32()
                     let ntx = blk.txs.len()
                     chainstate.connect_block(
@@ -412,8 +495,25 @@ pub fn ibd_sync_on_fd(
                     if cfg.progress_every > 0u64 && (chainstate.tip_height.to_u64() % cfg.progress_every) == 0u64 {
                         log_ibd_progress(chainstate, blocks_connected, total_txs, start_ns)?
                     }
-                } else {
-                    let _ = reorder.insert(bhash_key, move blk)
+                } else if in_flight_heights.remove(bhash_key) is .Some(bh) {
+                    if bh > target_connect && (reorder.get_view(bhash_key) is .None) {
+                        let blk_bytes = block_encoded_len(blk)
+                        if reorder_bytes + blk_bytes <= eff_reorder_budget && reorder.len() < max_reorder_len {
+                            let _ = reorder.insert(bhash_key, move blk)
+                            let _ = reorder_sizes.insert(bhash_key, blk_bytes)
+                            reorder_bytes = reorder_bytes + blk_bytes
+                        } else {
+                            // Reorder budget exceeded for this height: drop the out-of-order block
+                            // and record the lowest dropped height so `getdata` refills from there
+                            // once `target_connect` advances and drains buffered blocks.
+                            if dropped_from is .Some(df) {
+                                if bh < df { dropped_from = .Some(bh) }
+                            } else {
+                                dropped_from = .Some(bh)
+                                dropped_at_bytes = reorder_bytes
+                            }
+                        }
+                    }
                 }
             },
             P2pMessage.Ping(p) => {
