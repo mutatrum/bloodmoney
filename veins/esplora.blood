@@ -67,6 +67,8 @@ pub struct EsploraDiskJob {
     pub addr_tx_count: u64,
     pub addr_blocks: Vec<([u8; 32], u32, u32, Vec<u32>)>, // (block_hash, height, block_time, sorted tx_pos)
     pub mempool_txs: Vec<(btc.wire.Tx, [u8; 32], i64)>,
+    pub spent_values: Vec<i64> = Vec.new<i64>(),
+    pub stats: Option<btc.bloodbank.BlockStatsStore> = .None,
     pub archive: btc.bloodbank.BlockArchive,
     pub pending_txs: Vec<PendingTxMeta> = Vec.new<PendingTxMeta>(),
     pub pending_is_array: bool = false,
@@ -214,7 +216,11 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
                 return make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
             }
             let (tx_cnt, sz, wt, fees, reward, pool_n, pool_s) = quick_block_metrics(raw.view_of(), node.height)
-            let body = esplora_block_json_with_pool(node, job.mediantime, tx_cnt, sz, wt, job.include_extras, fees, reward, pool_n, pool_s)
+            let stats_rec: Option<btc.bloodbank.BlockStatsRec> = match job.stats {
+                .Some(st) => st.get_block_stats(node.height),
+                .None => .None,
+            }
+            let body = esplora_block_json_with_pool_and_stats(node, job.mediantime, tx_cnt, sz, wt, job.include_extras, fees, reward, pool_n, pool_s, stats_rec)
             make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
         },
         EsploraDiskKind.BlockSummaryTxs => {
@@ -224,6 +230,16 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
             }
             if (try btc.wire.Block.decode_exact(raw.view_of())) is .Ok(blk) {
                 let out = std.bytes.Bytes.with_capacity(blk.txs.len() * 110u64 + 8u64)
+                let sv_cursor = 0u64
+                let has_spent = !job.spent_values.is_empty()
+                let disk_fees = if !has_spent {
+                    match job.stats {
+                        .Some(st) => st.get_block_tx_fees(job.block_height) ?? Vec.new<u64>(),
+                        .None => Vec.new<u64>(),
+                    }
+                } else {
+                    Vec.new<u64>()
+                }
                 out.push_byte(0x5bu8)
                 for i in 0u64..blk.txs.len() {
                     if i > 0u64 { out.push_byte(0x2cu8) }
@@ -232,7 +248,22 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
                     let vs = (tx.weight() + 3u64) / 4u64
                     let val = 0i64
                     for o in tx.outputs { val = val + o.value }
-                    let item = "{\"txid\":\"$hx\",\"fee\":0,\"vsize\":$vs,\"value\":$val}"
+                    let fee = 0i64
+                    if i > 0u64 {
+                        if has_spent && sv_cursor + tx.inputs.len() <= job.spent_values.len() {
+                            let in_sum = 0i64
+                            for _ in 0u64..tx.inputs.len() {
+                                in_sum = in_sum + job.spent_values[sv_cursor]
+                                sv_cursor = sv_cursor + 1u64
+                            }
+                            if in_sum >= val {
+                                fee = in_sum - val
+                            }
+                        } else if (i - 1u64) < disk_fees.len() {
+                            fee = disk_fees[i - 1u64].to_i64()
+                        }
+                    }
+                    let item = "{\"txid\":\"$hx\",\"fee\":$fee,\"vsize\":$vs,\"value\":$val}"
                     out.push_bytes(std.bytes.of_str(item).view_of())
                 }
                 out.push_byte(0x5du8)
@@ -274,7 +305,11 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
                 let item = match raw_opt {
                     .Some(raw) => {
                         let (tx_cnt, sz, wt, fees, reward, pool_n, pool_s) = quick_block_metrics(raw.view_of(), node.height)
-                        esplora_block_json_with_pool(node, mtp, tx_cnt, sz, wt, job.include_extras, fees, reward, pool_n, pool_s)
+                        let stats_rec: Option<btc.bloodbank.BlockStatsRec> = match job.stats {
+                            .Some(st) => st.get_block_stats(node.height),
+                            .None => .None,
+                        }
+                        esplora_block_json_with_pool_and_stats(node, mtp, tx_cnt, sz, wt, job.include_extras, fees, reward, pool_n, pool_s, stats_rec)
                     },
                     .None => esplora_block_json(node, mtp, 0u64, 80u64, 320u64, job.include_extras, 0i64, 0i64),
                 }
@@ -293,7 +328,16 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
             let total_tx = 0u64
             for i in 0u64..count {
                 let (node, _) = job.recent_nodes[i]
-                if archive_get_quiet(job.archive, node.hash) is .Some(raw) {
+                let stats_rec: Option<btc.bloodbank.BlockStatsRec> = match job.stats {
+                    .Some(st) => st.get_block_stats(node.height),
+                    .None => .None,
+                }
+                if stats_rec is .Some(rec) {
+                    let sub = btc.bloodtest.block_subsidy(node.height, 210_000u32)
+                    total_tx = total_tx + rec.tx_count.to_u64()
+                    total_fee = total_fee + rec.total_fees.to_i64()
+                    total_reward = total_reward + sub + rec.total_fees.to_i64()
+                } else if archive_get_quiet(job.archive, node.hash) is .Some(raw) {
                     let (tx_cnt, _, _, fees, reward, _, _) = quick_block_metrics(raw.view_of(), node.height)
                     total_tx = total_tx + tx_cnt
                     total_fee = total_fee + fees
@@ -882,6 +926,7 @@ pub linear struct EsploraServer {
     pub cached_mining_json: Map<str, str>,
     pub pending_disk_jobs: Vec<EsploraDiskJob>,
     pub broadcast_txs: Vec<(btc.wire.Tx, [u8; 32])>,
+    pub stats_opt: Option<btc.bloodbank.BlockStatsStore> = .None,
 }
 
 pub fn EsploraServer.bind(addr: std.sys.SocketAddr) -> EsploraServer needs { std.sys.Net } fails { std.sys.IoError } {
@@ -936,7 +981,9 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
         cached_mining_json,
         pending_disk_jobs,
         broadcast_txs,
+        stats_opt,
     } = move s
+    let _ = stats_opt
     let _ = next_client_id
     let _ = cached_mempool_blocks
     let _ = cached_recent_blocks
@@ -1231,7 +1278,11 @@ pub fn EsploraServer.refresh_caches(
                 match archive_get_quiet(arch, node.hash) {
                     .Some(raw) => {
                         let (tx_cnt, sz, wt, fees, reward, pool_n, pool_s) = quick_block_metrics(raw.view_of(), node.height)
-                        esplora_block_json_with_pool(node, mtp, tx_cnt, sz, wt, true, fees, reward, pool_n, pool_s)
+                        let stats_rec: Option<btc.bloodbank.BlockStatsRec> = match s.stats_opt {
+                            .Some(st) => st.get_block_stats(node.height),
+                            .None => .None,
+                        }
+                        esplora_block_json_with_pool_and_stats(node, mtp, tx_cnt, sz, wt, true, fees, reward, pool_n, pool_s, stats_rec)
                     },
                     .None => {
                         if back == 0u64 { tip_archive_missed = true }
@@ -1793,6 +1844,7 @@ pub fn EsploraServer.handle_http_request(
                     addr_tx_count: 0u64,
                     addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
                     mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                    stats: chainstate.stats.clone(),
                     archive: arch.clone(),
                 })
                 return
@@ -1851,6 +1903,7 @@ pub fn EsploraServer.handle_http_request(
                     addr_tx_count: 0u64,
                     addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
                     mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                    stats: chainstate.stats.clone(),
                     archive: arch.clone(),
                 })
                 return
@@ -1937,6 +1990,7 @@ pub fn EsploraServer.handle_http_request(
                 addr_tx_count: 0u64,
                 addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
                 mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                stats: chainstate.stats.clone(),
                 archive: arch.clone(),
             })
         } else {
@@ -2015,6 +2069,7 @@ pub fn EsploraServer.handle_http_request(
                 addr_tx_count: 0u64,
                 addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
                 mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                stats: chainstate.stats.clone(),
                 archive: arch.clone(),
             })
         } else {
@@ -2097,6 +2152,21 @@ pub fn EsploraServer.handle_http_request(
         } else {
             0u64
         }
+        let spent_vals = Vec.new<i64>()
+        if action == "summary" {
+            let ui = chainstate.undo_log.len()
+            while ui > 0u64 {
+                ui = ui - 1u64
+                if chainstate.undo_log[ui].block_hash == bhash {
+                    for op in chainstate.undo_log[ui].ops {
+                        if op is btc.pulse.UndoOp.Spent { entry, .. } {
+                            spent_vals.push(entry.value)
+                        }
+                    }
+                    break
+                }
+            }
+        }
         s.pending_disk_jobs.push(EsploraDiskJob {
             client_id: cid,
             kind,
@@ -2116,6 +2186,8 @@ pub fn EsploraServer.handle_http_request(
             addr_tx_count: 0u64,
             addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
             mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+            spent_values: move spent_vals,
+            stats: chainstate.stats.clone(),
             archive: arch.clone(),
         })
         return
@@ -2551,6 +2623,9 @@ pub fn EsploraServer.poll_once(
     now_unix: u64,
     now_ns: u64,
 ) needs { std.sys.Net, std.sys.Fs, btc.bloodtest.Sigs } {
+    if s.stats_opt is .None && chainstate.stats is .Some(st) {
+        s.stats_opt = .Some(st.clone())
+    }
     // 1. Accept any pending incoming TCP connections.
     loop {
         if s.clients.len() >= ESPLORA_MAX_CLIENTS { break }

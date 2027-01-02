@@ -1,0 +1,122 @@
+namespace btc.bloodbank;
+
+test "BlockStatsStore records, reads, truncates on reorg, and handles sparse pre-upgrade heights" {
+    provide { std.sys.MemFs } {
+        let st = BlockStatsStore.open("stats_test", 0u32, false)?
+        // Genesis (coinbase only)
+        let empty_f = Vec.new<u64>()
+        let empty_v = Vec.new<u64>()
+        st.record_block(0u32, 285u32, 1140u32, 1u32, empty_f.view_of(), empty_v.view_of())?
+        // Block 1: 4 non-coinbase txs with fees 100, 500, 2000, 10000 and vsizes 100, 250, 200, 500
+        // Feerates (sat/vB * 100): 100, 200, 1000, 2000
+        let f1 = Vec.new<u64>()
+        f1.push(2000u64)
+        f1.push(100u64)
+        f1.push(10_000u64)
+        f1.push(500u64)
+        let v1 = Vec.new<u64>()
+        v1.push(200u64)
+        v1.push(100u64)
+        v1.push(500u64)
+        v1.push(250u64)
+        st.record_block(1u32, 1500u32, 5200u32, 5u32, f1.view_of(), v1.view_of())?
+        // Block 2: 1 non-coinbase tx
+        let f2 = Vec.new<u64>()
+        f2.push(123_456u64)
+        let v2 = Vec.new<u64>()
+        v2.push(200u64)
+        st.record_block(2u32, 800u32, 2800u32, 2u32, f2.view_of(), v2.view_of())?
+        st.sync()?
+
+        let .Some(r0) = st.get_block_stats(0u32) else { assert false; return }
+        assert r0.tx_count == 1u32
+        assert r0.total_fees == 0u64
+        let .Some(tf0) = st.get_block_tx_fees(0u32) else { assert false; return }
+        assert tf0.is_empty()
+
+        let .Some(r1) = st.get_block_stats(1u32) else { assert false; return }
+        assert r1.tx_count == 5u32
+        assert r1.total_fees == 12_600u64
+        assert r1.fee_range_x100[0u64] == 100u32
+        assert r1.fee_range_x100[6u64] == 2000u32
+        assert r1.median_fee_x100 == 1000u32
+        let .Some(tf1) = st.get_block_tx_fees(1u32) else { assert false; return }
+        assert tf1.len() == 4u64
+        assert tf1[0u64] == 2000u64 && tf1[1u64] == 100u64 && tf1[2u64] == 10_000u64 && tf1[3u64] == 500u64
+
+        // Reorg rollback to height 1: block 2 must disappear, block 1 must remain intact
+        st.truncate_to_height(1u32, true)?
+        assert st.get_block_stats(2u32) is .None
+        let .Some(tf1_after) = st.get_block_tx_fees(1u32) else { assert false; return }
+        assert tf1_after.len() == 4u64 && tf1_after[2u64] == 10_000u64
+
+        // Reopen with tip_height=1 verifies crash-recovery truncation
+        let st2 = BlockStatsStore.open("stats_test", 1u32, true)?
+        let .Some(r1_re) = st2.get_block_stats(1u32) else { assert false; return }
+        assert r1_re.total_fees == 12_600u64
+
+        // Sparse upgrade: recording at height 10 leaves heights 2..9 returning .None
+        st2.record_block(10u32, 900u32, 3000u32, 2u32, f2.view_of(), v2.view_of())?
+        assert st2.get_block_stats(5u32) is .None
+        let .Some(r10) = st2.get_block_stats(10u32) else { assert false; return }
+        assert r10.total_fees == 123_456u64
+    }
+}
+
+layer BlockStatsCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let st = try {
+            BlockStatsStore.open("stats_crash", 0u32, false)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "stats_crash" },
+        }
+        let f1 = Vec.new<u64>()
+        f1.push(1500u64)
+        let v1 = Vec.new<u64>()
+        v1.push(150u64)
+        st.record_block(0u32, 500u32, 2000u32, 2u32, f1.view_of(), v1.view_of())?
+        st.sync()?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let st = try {
+            BlockStatsStore.open("stats_crash", 0u32, true)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "stats_crash" },
+        }
+        let f2 = Vec.new<u64>()
+        f2.push(4200u64)
+        f2.push(8400u64)
+        let v2 = Vec.new<u64>()
+        v2.push(210u64)
+        v2.push(210u64)
+        st.record_block(1u32, 1000u32, 3500u32, 3u32, f2.view_of(), v2.view_of())?
+        st.sync()?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        // Opening at tip_height=0 (simulating crash before MANIFEST updated to 1) must always
+        // recover height 0 intact and truncate any partial height 1 writes cleanly!
+        let st_opt: Option<BlockStatsStore> = try {
+            .Some(BlockStatsStore.open("stats_crash", 0u32, true)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(st) = st_opt else { return false }
+        let .Some(r0) = st.get_block_stats(0u32) else { return false }
+        if r0.total_fees != 1500u64 { return false }
+        let .Some(tf0) = st.get_block_tx_fees(0u32) else { return false }
+        tf0.len() == 1u64 && tf0[0u64] == 1500u64 && (st.get_block_stats(1u32) is .None)
+    }
+}
+
+test "BlockStatsStore survives simulated power loss at every Fs edge during record_block + sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, BlockStatsCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}

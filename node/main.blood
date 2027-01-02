@@ -630,6 +630,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                 },
             }
             defer cs.close()
+            if enable_archive && enable_shindex {
+                let stats_dir = "$datadir/stats"
+                let st_ok = try {
+                    cs.enable_stats(stats_dir)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !st_ok {
+                    std.sys.Stdio.write_out("Warning: could not open explorer stats in $stats_dir (continuing without stats)\n")?
+                }
+            }
             let open_ms = (std.sys.Clock.now() - open_t0) / 1_000_000u64
             if !cs.utxo.segments.is_empty() {
                 let b_kb = cs.utxo.bloom_bytes() / 1024u64
@@ -739,7 +751,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             }
             let archive_dir = if enable_archive { "$datadir/blocks" } else { "" }
             let live_blocks_dir = if enable_archive || enable_sparse_cache { "$datadir/blocks" } else { "" }
-            let shindex_dir = if enable_shindex { "$datadir/shindex" } else { "" }
+            let shindex_dir = if enable_shindex {
+                let new_idx = "$datadir/index"
+                let legacy_idx = "$datadir/shindex"
+                let new_exists = try { std.sys.Fs.exists(new_idx)? } catch { std.sys.IoError { .. } => false }
+                let legacy_exists = try { std.sys.Fs.exists(legacy_idx)? } catch { std.sys.IoError { .. } => false }
+                if !new_exists && legacy_exists {
+                    let renamed = try { std.sys.Fs.rename(legacy_idx, new_idx)?; true } catch { std.sys.IoError { .. } => false }
+                    if renamed {
+                        std.sys.Stdio.write_out("Migrated legacy index directory $legacy_idx -> $new_idx\n")?
+                        new_idx
+                    } else {
+                        legacy_idx
+                    }
+                } else {
+                    new_idx
+                }
+            } else {
+                ""
+            }
             let follow_tip = match std.sys.Env.var("BLOODMONEY_FOLLOW") {
                 .Some(v) => v == "1" || v == "true",
                 .None => false,
@@ -905,6 +935,44 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                     }
                     sig_tasks.push_linear(move stask)
                     try {
+                        if std.sys.Env.var("BLOODMONEY_REINDEX_FROM") is .Some(reindex_src) && reindex_src != "" {
+                            std.sys.Stdio.write_out("Reindexing from local archive $reindex_src (headers tip=${header_chain.tip_height()}, max_blocks=$max_blocks)...\n")?
+                            let max_h_opt: Option<u32> = if max_blocks > 0u64 {
+                                let base = if cs.has_genesis { cs.tip_height.to_u64() } else { 0u64 }
+                                .Some((base + max_blocks).to_u32())
+                            } else {
+                                .None
+                            }
+                            let r_sh: Option<btc.bloodbank.ShIndex> = if enable_shindex {
+                                try {
+                                    .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, shindex_hot_limit)?)
+                                } catch {
+                                    _ => .None,
+                                }
+                            } else {
+                                .None
+                            }
+                            let r_arch: Option<btc.bloodbank.BlockArchive> = if enable_archive {
+                                try {
+                                    .Some(btc.bloodbank.BlockArchive.open_with_format(archive_dir, params.magic, 0u64, archive_format)?)
+                                } catch {
+                                    _ => .None,
+                                }
+                            } else {
+                                .None
+                            }
+                            let rstats = btc.veins.reindex_from_local_archive(
+                                reindex_src,
+                                header_chain,
+                                mut cs,
+                                cfg,
+                                mut r_sh,
+                                mut r_arch,
+                                max_h_opt,
+                            )?
+                            std.sys.Stdio.write_out("Reindex complete: blocks=${rstats.blocks_connected} txs=${rstats.txs_connected} tip=${rstats.tip_height} elapsed=${rstats.elapsed_ms}ms\n")?
+                            return 0u8
+                        }
                         let stats = if addrs.len() > 1u64 {
                             btc.veins.ibd_sync_multi_addrs(addrs.view_of(), max_peers, mut header_chain, mut cs, cfg)?
                         } else {

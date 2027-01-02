@@ -128,6 +128,36 @@ pub fn esplora_block_json_with_pool(
     pool_name: str,
     pool_slug: str,
 ) -> str {
+    esplora_block_json_with_pool_and_stats(
+        node,
+        mediantime,
+        tx_count,
+        size,
+        weight,
+        include_extras,
+        total_fees,
+        reward,
+        pool_name,
+        pool_slug,
+        .None,
+    )
+}
+
+/// Formats an Esplora `/api/block/:hash` or `/api/v1/block/:hash` JSON object with mining pool
+/// attribution and optional exact `BlockStatsRec` (`medianFee` + 7-point `feeRange`).
+pub fn esplora_block_json_with_pool_and_stats(
+    node: btc.bloodline.HeaderNode,
+    mediantime: u32,
+    tx_count: u64,
+    size: u64,
+    weight: u64,
+    include_extras: bool,
+    total_fees: i64,
+    reward: i64,
+    pool_name: str,
+    pool_slug: str,
+    stats_opt: Option<btc.bloodbank.BlockStatsRec>,
+) -> str {
     let id_hex = hash32_display_hex(node.hash)
     let mr_hex = hash32_display_hex(node.header.merkle_root)
     let prev_hex = hash32_display_hex(node.header.prev_block)
@@ -140,11 +170,28 @@ pub fn esplora_block_json_with_pool(
     if !include_extras {
         return "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff}"
     }
+    let eff_fees = match stats_opt {
+        .Some(rec) => rec.total_fees.to_i64(),
+        .None => total_fees,
+    }
     let vsize = (weight + 3u64) / 4u64
-    let avg_fee: i64 = if tx_count > 1u64 { total_fees / (tx_count - 1u64).to_i64() } else { 0i64 }
-    let avg_rate: f64 = if vsize > 0u64 { total_fees.to_f64() / vsize.to_f64() } else { 0.0 }
-    let med_rate = avg_rate
-    "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff,\"extras\":{\"totalFees\":$total_fees,\"medianFee\":$med_rate,\"feeRange\":[$med_rate,$med_rate],\"reward\":$reward,\"pool\":{\"id\":0,\"name\":\"$pool_name\",\"slug\":\"$pool_slug\"},\"avgFee\":$avg_fee,\"avgFeeRate\":$avg_rate}}"
+    let avg_fee: i64 = if tx_count > 1u64 { eff_fees / (tx_count - 1u64).to_i64() } else { 0i64 }
+    let avg_rate: f64 = if vsize > 0u64 { eff_fees.to_f64() / vsize.to_f64() } else { 0.0 }
+    let (med_rate, fee_range_str) = match stats_opt {
+        .Some(rec) => {
+            let m = rec.median_fee_x100.to_f64() / 100.0
+            let r0 = rec.fee_range_x100[0u64].to_f64() / 100.0
+            let r1 = rec.fee_range_x100[1u64].to_f64() / 100.0
+            let r2 = rec.fee_range_x100[2u64].to_f64() / 100.0
+            let r3 = rec.fee_range_x100[3u64].to_f64() / 100.0
+            let r4 = rec.fee_range_x100[4u64].to_f64() / 100.0
+            let r5 = rec.fee_range_x100[5u64].to_f64() / 100.0
+            let r6 = rec.fee_range_x100[6u64].to_f64() / 100.0
+            (m, "[$r0,$r1,$r2,$r3,$r4,$r5,$r6]")
+        },
+        .None => (avg_rate, "[$avg_rate,$avg_rate]"),
+    }
+    "{\"id\":\"$id_hex\",\"height\":${node.height},\"version\":${node.header.version},\"timestamp\":${node.header.time},\"tx_count\":$tx_count,\"size\":$size,\"weight\":$weight,\"merkle_root\":\"$mr_hex\",\"previousblockhash\":$prev_field,\"mediantime\":$mediantime,\"nonce\":${node.header.nonce},\"bits\":${node.header.bits},\"difficulty\":$diff,\"extras\":{\"totalFees\":$eff_fees,\"medianFee\":$med_rate,\"feeRange\":$fee_range_str,\"reward\":$reward,\"pool\":{\"id\":0,\"name\":\"$pool_name\",\"slug\":\"$pool_slug\"},\"avgFee\":$avg_fee,\"avgFeeRate\":$avg_rate}}"
 }
 
 /// Formats `GET /api/block/:hash/status` JSON (`{ in_best_chain, height, next_best }`).

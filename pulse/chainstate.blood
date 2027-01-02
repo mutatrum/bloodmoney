@@ -53,6 +53,16 @@ pub enum ChainEvent {
     TipChanged { hash: [u8; 32], height: u32 },
 }
 
+/// Buffered per-block fee stats awaiting flush to `stats/` (`block_stats.bin` + `tx_fees.bin`).
+pub struct PendingBlockStats {
+    pub height: u32,
+    pub size: u32,
+    pub weight: u32,
+    pub tx_count: u32,
+    pub tx_fees: Vec<u64>,
+    pub tx_vsizes: Vec<u64>,
+}
+
 /// Sequential block-connect owner holding the linear `GenUtxoStore`, rolling undo log, and event queue.
 pub linear struct ChainState {
     pub utxo: btc.bloodbank.GenUtxoStore,
@@ -63,6 +73,9 @@ pub linear struct ChainState {
     pub block_times: Vec<u32>,
     pub undo_log: Vec<BlockUndo>,
     pub events: Vec<ChainEvent>,
+    pub stats: Option<btc.bloodbank.BlockStatsStore>,
+    pub pending_stats: Vec<PendingBlockStats>,
+    pub stats_truncate_target: Option<(u32, bool)>,
 }
 
 priv fn write_utxo_entry_undo(mut out: std.bytes.Bytes, e: btc.bloodbank.UtxoEntry) {
@@ -223,11 +236,26 @@ pub fn ChainState.open(
         block_times: Vec.new<u32>(),
         undo_log,
         events: Vec.new<ChainEvent>(),
+        stats: .None,
+        pending_stats: Vec.new<PendingBlockStats>(),
+        stats_truncate_target: .None,
     }
 }
 
 pub fn ChainState.close(move cs: ChainState) {
-    let ChainState { utxo, tip_hash, tip_height, has_genesis, max_undo, block_times, undo_log, events } = cs
+    let ChainState {
+        utxo,
+        tip_hash,
+        tip_height,
+        has_genesis,
+        max_undo,
+        block_times,
+        undo_log,
+        events,
+        stats,
+        pending_stats,
+        stats_truncate_target,
+    } = cs
     let _ = tip_hash
     let _ = tip_height
     let _ = has_genesis
@@ -235,10 +263,54 @@ pub fn ChainState.close(move cs: ChainState) {
     let _ = block_times
     let _ = undo_log
     let _ = events
+    let _ = stats
+    let _ = pending_stats
+    let _ = stats_truncate_target
     utxo.close()
 }
 
+/// Enables height-indexed explorer stats (`$dir/block_stats.bin` + `$dir/tx_fees.bin`).
+pub fn ChainState.enable_stats(
+    mut cs: ChainState,
+    dir: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, btc.bloodbank.StatsError } {
+    let st = btc.bloodbank.BlockStatsStore.open(dir, cs.tip_height, cs.has_genesis)?
+    cs.stats = .Some(st)
+    cs.pending_stats = Vec.new<PendingBlockStats>()
+    cs.stats_truncate_target = .None
+}
+
+/// Flushes any pending reorg truncations and block stats records to `stats/`, optionally syncing.
+pub fn ChainState.flush_pending_stats(
+    mut cs: ChainState,
+    sync_disk: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.mem.replace(mut cs.stats, .None) is .Some(st) {
+        let mut_st = st
+        if cs.stats_truncate_target is .Some((th, hg)) {
+            mut_st.truncate_to_height(th, hg)?
+            cs.stats_truncate_target = .None
+        }
+        let pending = std.mem.replace(mut cs.pending_stats, Vec.new<PendingBlockStats>())
+        for ps in move pending {
+            mut_st.record_block(
+                ps.height,
+                ps.size,
+                ps.weight,
+                ps.tx_count,
+                ps.tx_fees.view_of(),
+                ps.tx_vsizes.view_of(),
+            )?
+        }
+        if sync_disk {
+            mut_st.sync()?
+        }
+        cs.stats = .Some(mut_st)
+    }
+}
+
 pub fn ChainState.flush(mut cs: ChainState) needs { std.sys.Fs } fails { std.sys.IoError, btc.bloodbank.StoreError } {
+    cs.flush_pending_stats(true)?
     cs.utxo.flush(cs.tip_hash, cs.tip_height)?
     save_undo_log(cs.utxo.dir, cs.undo_log.view_of())?
 }
@@ -263,6 +335,7 @@ pub fn ChainState.rewind_to_active_path(
 pub fn ChainState.flush_defer_compact(
     mut cs: ChainState,
 ) -> Option<btc.bloodbank.CompactionJob> needs { std.sys.Fs } fails { std.sys.IoError, btc.bloodbank.StoreError } {
+    cs.flush_pending_stats(true)?
     cs.utxo.flush_defer_compact(cs.tip_hash, cs.tip_height)?
 }
 
@@ -515,7 +588,9 @@ pub fn ChainState.connect_block_batch_parallel(
     let saved_has_genesis = cs.has_genesis
     let saved_times_len = cs.block_times.len()
     let saved_undo_len = cs.undo_log.len()
+    let saved_stats_len = cs.pending_stats.len()
     let saved_jobs_len = out_jobs.len()
+    let record_stats = cs.stats is .Some(_)
 
     let batch_res = try {
         for bi in 0u64..blocks.len {
@@ -558,6 +633,18 @@ pub fn ChainState.connect_block_batch_parallel(
 
             let ops = Vec.new<UndoOp>()
             let total_fees = 0i64
+            let blk_tx_fees = if record_stats && block.txs.len() > 1u64 {
+                Vec.with_capacity<u64>(block.txs.len() - 1u64)
+            } else {
+                Vec.new<u64>()
+            }
+            let blk_tx_vsizes = if record_stats && block.txs.len() > 1u64 {
+                Vec.with_capacity<u64>(block.txs.len() - 1u64)
+            } else {
+                Vec.new<u64>()
+            }
+            let blk_weight = 320u64 + prechecks[0u64].base_len * 3u64 + prechecks[0u64].total_len
+    let blk_size = 80u64 + prechecks[0u64].total_len
             let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
             if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
                 fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
@@ -637,6 +724,13 @@ pub fn ChainState.connect_block_batch_parallel(
                 total_fees = total_fees + fee
                 if total_fees > btc.bloodtest.MAX_MONEY {
                     fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.TotalOutputsOverflow)
+                }
+                if record_stats {
+                    let tw = prechecks[tx_idx].base_len * 3u64 + prechecks[tx_idx].total_len
+                    blk_weight = blk_weight + tw
+                    blk_size = blk_size + prechecks[tx_idx].total_len
+                    blk_tx_fees.push(if fee > 0i64 { fee.to_u64() } else { 0u64 })
+                    blk_tx_vsizes.push((tw + 3u64) / 4u64)
                 }
 
                 match try btc.bloodtest.check_sequence_locks(
@@ -739,6 +833,16 @@ pub fn ChainState.connect_block_batch_parallel(
                     }
                 }
             }
+            if record_stats {
+                cs.pending_stats.push(PendingBlockStats {
+                    height,
+                    size: blk_size.to_u32(),
+                    weight: blk_weight.to_u32(),
+                    tx_count: block.txs.len().to_u32(),
+                    tx_fees: move blk_tx_fees,
+                    tx_vsizes: move blk_tx_vsizes,
+                })
+            }
         }
     }
 
@@ -754,6 +858,9 @@ pub fn ChainState.connect_block_batch_parallel(
         }
         while cs.undo_log.len() > saved_undo_len {
             let _ = try cs.undo_log.pop()
+        }
+        while cs.pending_stats.len() > saved_stats_len {
+            let _ = try cs.pending_stats.pop()
         }
         while out_jobs.len() > saved_jobs_len {
             let _ = try out_jobs.pop()
@@ -879,8 +986,21 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
     }
 
     let record_undo = cs.max_undo > 0u64
+    let record_stats = cs.stats is .Some(_)
     let ops = Vec.new<UndoOp>()
     let total_fees = 0i64
+    let blk_tx_fees = if record_stats && block.txs.len() > 1u64 {
+        Vec.with_capacity<u64>(block.txs.len() - 1u64)
+    } else {
+        Vec.new<u64>()
+    }
+    let blk_tx_vsizes = if record_stats && block.txs.len() > 1u64 {
+        Vec.with_capacity<u64>(block.txs.len() - 1u64)
+    } else {
+        Vec.new<u64>()
+    }
+    let blk_weight = 320u64 + prechecks[0u64].base_len * 3u64 + prechecks[0u64].total_len
+    let blk_size = 80u64 + prechecks[0u64].total_len
     let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
     if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
         fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
@@ -936,6 +1056,13 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
             total_fees = total_fees + fee
             if total_fees > btc.bloodtest.MAX_MONEY {
                 fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.TotalOutputsOverflow)
+            }
+            if record_stats {
+                let tw = prechecks[tx_idx].base_len * 3u64 + prechecks[tx_idx].total_len
+                blk_weight = blk_weight + tw
+                blk_size = blk_size + prechecks[tx_idx].total_len
+                blk_tx_fees.push(if fee > 0i64 { fee.to_u64() } else { 0u64 })
+                blk_tx_vsizes.push((tw + 3u64) / 4u64)
             }
 
             match try btc.bloodtest.check_sequence_locks(
@@ -1060,6 +1187,16 @@ pub fn ChainState.connect_block_prechecked_with_prefetch(
             }
         }
     }
+    if record_stats {
+        cs.pending_stats.push(PendingBlockStats {
+            height,
+            size: blk_size.to_u32(),
+            weight: blk_weight.to_u32(),
+            tx_count: block.txs.len().to_u32(),
+            tx_fees: move blk_tx_fees,
+            tx_vsizes: move blk_tx_vsizes,
+        })
+    }
 }
 
 /// Validates and connects a block on top of the current tip.
@@ -1137,9 +1274,22 @@ pub fn ChainState.connect_block(
     }
 
     let record_undo = cs.max_undo > 0u64
+    let record_stats = cs.stats is .Some(_)
     let ops = Vec.new<UndoOp>()
     let script_jobs = Vec.new<TxScriptJob>()
     let total_fees = 0i64
+    let blk_tx_fees = if record_stats && block.txs.len() > 1u64 {
+        Vec.with_capacity<u64>(block.txs.len() - 1u64)
+    } else {
+        Vec.new<u64>()
+    }
+    let blk_tx_vsizes = if record_stats && block.txs.len() > 1u64 {
+        Vec.with_capacity<u64>(block.txs.len() - 1u64)
+    } else {
+        Vec.new<u64>()
+    }
+    let blk_weight = 320u64 + prechecks[0u64].base_len * 3u64 + prechecks[0u64].total_len
+    let blk_size = 80u64 + prechecks[0u64].total_len
     let total_sigops = prechecks[0u64].legacy_sigops * btc.bloodtest.WITNESS_SCALE_FACTOR
     if total_sigops > btc.bloodtest.MAX_BLOCK_SIGOPS_COST {
         fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.SigopsCostExceeded)
@@ -1220,6 +1370,13 @@ pub fn ChainState.connect_block(
             total_fees = total_fees + fee
             if total_fees > btc.bloodtest.MAX_MONEY {
                 fail ConnectError.BlockRule(btc.bloodtest.BlockRuleError.TotalOutputsOverflow)
+            }
+            if record_stats {
+                let tw = prechecks[tx_idx].base_len * 3u64 + prechecks[tx_idx].total_len
+                blk_weight = blk_weight + tw
+                blk_size = blk_size + prechecks[tx_idx].total_len
+                blk_tx_fees.push(if fee > 0i64 { fee.to_u64() } else { 0u64 })
+                blk_tx_vsizes.push((tw + 3u64) / 4u64)
             }
 
             // BIP68 relative locktimes (enforced once CSV activates for tx.version >= 2).
@@ -1388,6 +1545,17 @@ pub fn ChainState.connect_block(
         }
     }
 
+    if record_stats {
+        cs.pending_stats.push(PendingBlockStats {
+            height,
+            size: blk_size.to_u32(),
+            weight: blk_weight.to_u32(),
+            tx_count: block.txs.len().to_u32(),
+            tx_fees: move blk_tx_fees,
+            tx_vsizes: move blk_tx_vsizes,
+        })
+    }
+
     cs.events.push(ChainEvent.BlockConnected {
         hash: block_hash,
         height,
@@ -1398,6 +1566,7 @@ pub fn ChainState.connect_block(
 
     if cs.utxo.should_flush() {
         try {
+            cs.flush_pending_stats(true)?
             cs.utxo.flush(cs.tip_hash, cs.tip_height)?
         } catch {
             btc.bloodbank.StoreError.CorruptManifest => fail ConnectError.Store(btc.bloodbank.StoreError.CorruptManifest),
@@ -1453,6 +1622,17 @@ pub fn ChainState.disconnect_tip(mut cs: ChainState) -> BlockUndo fails { Connec
     } else {
         cs.tip_height = 0u32
         cs.has_genesis = false
+    }
+    if cs.stats is .Some(_) {
+        let popped_pending = if !cs.pending_stats.is_empty() && cs.pending_stats[cs.pending_stats.len() - 1u64].height == undo.height {
+            let _ = try cs.pending_stats.pop()
+            true
+        } else {
+            false
+        }
+        if !popped_pending {
+            cs.stats_truncate_target = .Some((cs.tip_height, cs.has_genesis))
+        }
     }
 
     cs.events.push(ChainEvent.BlockDisconnected { hash: undo.block_hash, height: undo.height })

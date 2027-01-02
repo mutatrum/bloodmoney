@@ -1,0 +1,108 @@
+namespace btc.veins;
+
+test "reindex_from_local_archive validates blocks from disk and populates stats/" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Stdio.Null,
+        std.tasks.Tasks.Deterministic,
+        btc.bloodtest.Sigs.Fake,
+        btc.bloodbank.LibcMadvise,
+    } {
+        let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
+        let hc = btc.bloodline.HeaderChain.new(params)
+        let arch = btc.bloodbank.BlockArchive.open("reindex_src", params.magic, 0u64)?
+
+        // Seed exact genesis block in source archive
+        let gen_hdr = hc.nodes[0u64].header
+        let gen_hash = hc.nodes[0u64].hash
+        let gen_cb_hex = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        let gen_cb_raw = std.enc.hex_decode_vec(gen_cb_hex)?
+        let gen_txs = Vec.new<btc.wire.Tx>()
+        gen_txs.push(btc.wire.Tx.decode_exact(gen_cb_raw.view_of())?)
+        let gen_blk = btc.wire.Block {
+            header: gen_hdr.clone(),
+            txs: move gen_txs,
+        }
+        let gen_raw = std.bytes.Bytes.new()
+        gen_blk.encode(mut gen_raw)
+        let _ = arch.put_raw_block(gen_hash, gen_raw.view_of())?
+
+        // Mine 2 valid regtest blocks on top of genesis and store them in source archive
+        let prev_hash = gen_hash
+        let prev_time = gen_hdr.time
+        for h in 1u32..3u32 {
+            let sig = btc.bloodtest.encode_bip34_height(h)
+            if sig.len() < 2u64 { sig.push(0x00u8) }
+            let cb = btc.wire.Tx {
+                version: 2i32,
+                inputs: [btc.wire.TxIn {
+                    prevout: btc.wire.OutPoint { txid: [0u8; 32], vout: 0xffff_ffffu32 },
+                    script_sig: move sig,
+                    sequence: 0xffff_ffffu32,
+                    witness: btc.wire.WitnessStack.new(),
+                }],
+                outputs: [btc.wire.TxOut {
+                    value: 5_000_000_000i64,
+                    script_pubkey: btc.wire.ScriptBuf.from_slice([0x51u8]),
+                }],
+                lock_time: 0u32,
+            }
+            let mr = btc.wire.compute_merkle_root([cb.txid()]).root
+            let hdr = btc.wire.Header {
+                version: 0x2000_0000i32,
+                prev_block: prev_hash,
+                merkle_root: mr,
+                time: prev_time + 10u32,
+                bits: params.pow_limit_bits,
+                nonce: 0u32,
+            }
+            // Regtest pow_limit is very easy: find a nonce matching pow_limit_bits
+            while !btc.bloodline.check_proof_of_work(hdr.block_hash(), params.pow_limit_bits, params.pow_limit) {
+                hdr.nonce = hdr.nonce + 1u32
+            }
+            let blk = btc.wire.Block { header: hdr.clone(), txs: [cb] }
+            let bhash = hdr.block_hash()
+            let _ = hc.add_header(hdr, prev_time + 600u32)?
+            let braw = std.bytes.Bytes.new()
+            blk.encode(mut braw)
+            let _ = arch.put_raw_block(bhash, braw.view_of())?
+            prev_hash = bhash
+            prev_time = hdr.time
+        }
+
+        let cs = btc.pulse.ChainState.open("reindex_utxo", 10_000u64, 16u64)?
+        defer cs.close()
+        cs.enable_stats("reindex_stats")?
+        let sh_opt: Option<btc.bloodbank.ShIndex> = .None
+        let da_opt: Option<btc.bloodbank.BlockArchive> = .None
+        let cfg = IbdConfig {
+            batch_window: 16u64,
+            max_header_rounds: 1u64,
+            max_blocks: 0u64,
+            halving_interval: 150u32,
+            verify_scripts: true,
+            progress_every: 100u64,
+            now_unix: 0u32,
+            headers_path: "",
+            max_reconnects: 0u64,
+        }
+        let res = reindex_from_local_archive(
+            "reindex_src",
+            hc,
+            mut cs,
+            cfg,
+            mut sh_opt,
+            mut da_opt,
+            .None,
+        )?
+        assert res.blocks_connected == 3u64
+        assert res.txs_connected == 3u64
+        assert res.tip_height == 2u32
+        assert cs.tip_height == 2u32
+        let .Some(st) = cs.stats else { assert false; return }
+        let .Some(r2) = st.get_block_stats(2u32) else { assert false; return }
+        assert r2.tx_count == 1u32
+        assert r2.total_fees == 0u64
+    }
+}

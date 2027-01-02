@@ -1,0 +1,272 @@
+/// Local disk block-file reindex & offline benchmark feed (`BLOODMONEY_REINDEX_FROM`, `btc.veins`).
+///
+/// Feeds raw blocks directly from an existing `bloodmoney` (`BMB1` or `Core`) or Bitcoin Core
+/// (`blkNNNNN.dat`) directory through the exact same 16-block parallel validation pipeline used
+/// by multi-peer IBD, eliminating P2P network overhead for offline reindex and repeatable
+/// CPU/NVMe benchmarking.
+namespace btc.veins;
+
+pub struct ReindexStats {
+    pub blocks_connected: u64,
+    pub txs_connected: u64,
+    pub tip_height: u32,
+    pub elapsed_ms: u64,
+}
+
+priv struct LocalRawWork {
+    raw: Vec<u8>,
+    check_witness: bool,
+}
+
+priv fn decode_local_block_one(
+    w: LocalRawWork,
+) -> btc.pulse.PrecheckedBlock fails { btc.bloodtest.BlockRuleError } {
+    let blk = match try btc.wire.Block.decode_exact(w.raw.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => fail btc.bloodtest.BlockRuleError.EmptyBlock,
+    }
+    if blk.txs.is_empty() {
+        fail btc.bloodtest.BlockRuleError.EmptyBlock
+    }
+    let prechecks = Vec.with_capacity<btc.bloodtest.TxPrecheck>(blk.txs.len())
+    for tx in blk.txs {
+        prechecks.push(btc.bloodtest.precheck_tx(tx)?)
+    }
+    btc.bloodtest.check_block_with_prechecks(blk, prechecks.view_of(), w.check_witness)?
+    btc.pulse.PrecheckedBlock { block: move blk, prechecks: move prechecks }
+}
+
+priv fn decode_local_batch(
+    batch: [LocalRawWork],
+) -> Vec<Result<btc.pulse.PrecheckedBlock, btc.bloodtest.BlockRuleError>> needs { std.tasks.Tasks } {
+    if batch.len == 1u64 {
+        let out = Vec.with_capacity<Result<btc.pulse.PrecheckedBlock, btc.bloodtest.BlockRuleError>>(1u64)
+        out.push(try decode_local_block_one(batch[0u64]))
+        return out
+    }
+    std.tasks.par_map(batch, { w => try decode_local_block_one(w) })
+}
+
+/// Reindexes / validates blocks from a local `BlockArchive` (`bloodmoney` `BMB1`/`Core` or
+/// Bitcoin Core `blkNNNNN.dat`) directory along `header_chain`'s best path into `chainstate`,
+/// optional `dest_archive_opt` (skipped if same directory as `src_dir`), and optional `shindex_opt`.
+pub fn reindex_from_local_archive(
+    src_dir: str,
+    header_chain: btc.bloodline.HeaderChain,
+    mut chainstate: btc.pulse.ChainState,
+    cfg: IbdConfig,
+    mut shindex_opt: Option<btc.bloodbank.ShIndex>,
+    mut dest_archive_opt: Option<btc.bloodbank.BlockArchive>,
+    max_height_opt: Option<u32>,
+) -> ReindexStats needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    btc.bloodtest.Sigs,
+    btc.bloodbank.LibcMadvise,
+} fails {
+    std.sys.IoError,
+    btc.bloodbank.StoreError,
+    btc.bloodbank.ArchiveError,
+    btc.pulse.ConnectError,
+} {
+    let t0 = std.sys.Clock.now()
+    let src_arch = btc.bloodbank.BlockArchive.open(src_dir, header_chain.params.magic, 0u64)?
+    if src_arch.len() == 0u64 {
+        src_arch = btc.bloodbank.BlockArchive.reindex_from_blk_files(src_dir, header_chain.params.magic, 0u64)?
+        let indexed = src_arch.len()
+        let _ = try { std.sys.Stdio.write_out("Reindex: scanned $indexed blocks from $src_dir/blk*.dat\n")?; true } catch { _ => false }
+    }
+
+    let active_path = header_chain.active_path_hashes()
+
+    let start_h = if chainstate.has_genesis { chainstate.tip_height.to_u64() + 1u64 } else { 0u64 }
+    let target_end = match max_height_opt {
+        .Some(mh) => {
+            let cap = mh.to_u64() + 1u64
+            if cap < active_path.len() { cap } else { active_path.len() }
+        },
+        .None => active_path.len(),
+    }
+
+    let av_height = if cfg.assumevalid_height > 0u32 {
+        cfg.assumevalid_height
+    } else if cfg.assumevalid_hash != "" {
+        match parse_display_hash32(cfg.assumevalid_hash) {
+            .Some(avh) => {
+                let found = 0u32
+                for hi in 0u64..active_path.len() {
+                    if active_path[hi] == avh {
+                        found = hi.to_u32()
+                        break
+                    }
+                }
+                found
+            },
+            .None => 0u32,
+        }
+    } else {
+        0u32
+    }
+    let chain_id = header_chain.params.id
+    let saved_max_undo = chainstate.max_undo
+    let copy_to_dest = match dest_archive_opt {
+        .Some(da) => da.dir != src_dir,
+        .None => false,
+    }
+    let shindex_enabled = shindex_opt is .Some(_)
+
+    let blocks_done = 0u64
+    let txs_done = 0u64
+    let next_h = start_h
+    let last_log_ns = t0
+
+    while next_h < target_end {
+        let batch_end = if next_h + 16u64 < target_end { next_h + 16u64 } else { target_end }
+        let work = Vec.with_capacity<LocalRawWork>(batch_end - next_h)
+        let raw_copies = Vec.new<Vec<u8>>()
+        let h_cur = next_h
+        while h_cur < batch_end {
+            let raw_opt: Option<Vec<u8>> = try {
+                src_arch.get_raw_block(active_path[h_cur])?
+            } catch {
+                _ => .None,
+            }
+            let .Some(raw) = move raw_opt else { break }
+            let bf = block_flags_for_height(chain_id, h_cur.to_u32())
+            if copy_to_dest {
+                raw_copies.push(raw.clone())
+            }
+            work.push(LocalRawWork { raw: move raw, check_witness: bf.script.witness })
+            h_cur = h_cur + 1u64
+        }
+        if work.is_empty() {
+            break
+        }
+        let n_blks = work.len()
+        let dec_res = decode_local_batch(work.view_of())
+        let prechecked = Vec.with_capacity<btc.pulse.PrecheckedBlock>(n_blks)
+        for dr in move dec_res {
+            match move dr {
+                .Ok(pb) => prechecked.push(move pb),
+                .Err(e) => fail btc.pulse.ConnectError.BlockRule(e),
+            }
+        }
+
+        let bf_list = Vec.with_capacity<btc.bloodtest.BlockFlags>(n_blks)
+        let vs_list = Vec.with_capacity<bool>(n_blks)
+        let mu_list = Vec.with_capacity<u64>(n_blks)
+        for bi in 0u64..n_blks {
+            let bh = next_h + bi
+            bf_list.push(block_flags_for_height(chain_id, bh.to_u32()))
+            vs_list.push(bh.to_u32() > av_height)
+            let eff_mu = if saved_max_undo > 0u64 && bh + saved_max_undo < target_end {
+                if shindex_enabled { n_blks } else { 0u64 }
+            } else {
+                saved_max_undo
+            }
+            mu_list.push(eff_mu)
+        }
+
+        let batch_jobs = Vec.new<btc.pulse.BatchScriptJob>()
+        chainstate.connect_block_batch_parallel(
+            prechecked.view_of(),
+            next_h.to_u32(),
+            cfg.halving_interval,
+            bf_list.view_of(),
+            vs_list.view_of(),
+            mu_list.view_of(),
+            mut batch_jobs,
+        )?
+        chainstate.max_undo = saved_max_undo
+
+        if !batch_jobs.is_empty() {
+            btc.pulse.verify_script_batch(prechecked.view_of(), batch_jobs.view_of())?
+        }
+
+        // Optional destination archive copy (skipped when reindexing in-place from same dir).
+        if copy_to_dest {
+            if std.mem.replace(mut dest_archive_opt, .None) is .Some(da) {
+                for bi in 0u64..n_blks {
+                    let bhash = active_path[next_h + bi]
+                    let _ = da.put_raw_block(bhash, raw_copies[bi].view_of())?
+                }
+                dest_archive_opt = .Some(da)
+            }
+        }
+
+        // Optional ShIndex update (parallel prehash + sequential commit).
+        if shindex_enabled {
+            let undo_len = chainstate.undo_log.len()
+            let prehashed = Vec.with_capacity<btc.bloodbank.PrehashedShBlock>(n_blks)
+            for bi in 0u64..n_blks {
+                let blk = prechecked[bi].block
+                let txids = Vec.with_capacity<[u8; 32]>(prechecked[bi].prechecks.len())
+                for pc in prechecked[bi].prechecks {
+                    txids.push(pc.txid)
+                }
+                let spent_spks = Vec.new<Vec<Vec<u8>>>()
+                if undo_len >= n_blks {
+                    let u_idx = undo_len - n_blks + bi
+                    let per_tx = Vec.new<Vec<u8>>()
+                    for op in chainstate.undo_log[u_idx].ops {
+                        if op is btc.pulse.UndoOp.Spent { entry, .. } {
+                            per_tx.push(entry.script_pubkey.view_of().to_vec())
+                        }
+                    }
+                    spent_spks.push(move per_tx)
+                }
+                prehashed.push(btc.bloodbank.prehash_block_for_shindex(
+                    blk,
+                    txids.view_of(),
+                    (next_h + bi).to_u32(),
+                    spent_spks.view_of(),
+                ))
+            }
+            if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                for bi in 0u64..n_blks {
+                    si.index_block_ibd_prehashed(prehashed[bi])?
+                }
+                shindex_opt = .Some(move si)
+            }
+        }
+
+        for bi in 0u64..n_blks {
+            txs_done = txs_done + prechecked[bi].block.txs.len()
+        }
+        blocks_done = blocks_done + n_blks
+        next_h = next_h + n_blks
+
+        if chainstate.utxo.should_flush() {
+            let _ = chainstate.flush_defer_compact()?
+            if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+                si.flush_hot_only()?
+                shindex_opt = .Some(move si)
+            }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        if now_ns - last_log_ns >= 5_000_000_000u64 {
+            let el_s = (now_ns - t0).to_f64() / 1_000_000_000.0
+            let tps = if el_s > 0.0 { txs_done.to_f64() / el_s } else { 0.0 }
+            let cur_h = chainstate.tip_height
+            let _ = try { std.sys.Stdio.write_out("Reindex: height=$cur_h blocks=$blocks_done txs=$txs_done avg=${tps} tx/s\n")?; true } catch { _ => false }
+            last_log_ns = now_ns
+        }
+    }
+
+    chainstate.flush()?
+    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+        si.flush()?
+        shindex_opt = .Some(move si)
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    ReindexStats {
+        blocks_connected: blocks_done,
+        txs_connected: txs_done,
+        tip_height: chainstate.tip_height,
+        elapsed_ms,
+    }
+}
