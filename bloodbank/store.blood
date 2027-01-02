@@ -842,7 +842,54 @@ priv fn write_v5_header(
 /// Writes a brand-new `WSEG0005` per-txid grouped cold segment (stores `txid`, `base_slot: u32`,
 /// and `height|coinbase` once per transaction, compresses amounts with Core `CompressAmount`,
 /// indexes hash table and Bloom filter by `txid`, and optionally appends a 64-partition `SHX`
-/// live-UTXO scripthash index when `build_shx` is true).
+/// Orders tx groups strictly descending by creation `height` (newest blocks first, byte 48 onward)
+/// via O(N) counting sort. Because `merge_cold_segments_to_disk_cancellable` also scans segments
+/// newest-to-oldest, the entire `WSEG0005` data region stays height-ordered across compactions,
+/// packing hot recent UTXOs contiguously into the same OS pages for maximum page-cache locality.
+priv fn order_groups_by_height_desc(items: [KeyedEntry], groups: [Vec<u64>]) -> Vec<u64> {
+    let n = groups.len()
+    let out = Vec.with_capacity<u64>(n)
+    if n <= 1u64 {
+        for i in 0u64..n { out.push(i) }
+        return out
+    }
+    let min_h = 0xffff_ffffu32
+    let max_h = 0u32
+    for gi in 0u64..n {
+        let h = items[groups[gi][0u64]].entry.height
+        if h < min_h { min_h = h }
+        if h > max_h { max_h = h }
+    }
+    let span = (max_h - min_h).to_u64() + 1u64
+    if span <= 1u64 || span > 2_000_000u64 {
+        for i in 0u64..n { out.push(i) }
+        return out
+    }
+    let counts = Vec.with_capacity<u64>(span)
+    for _ in 0u64..span { counts.push(0u64) }
+    for gi in 0u64..n {
+        let b = (max_h - items[groups[gi][0u64]].entry.height).to_u64()
+        counts[b] = counts[b] + 1u64
+    }
+    let acc = 0u64
+    for b in 0u64..span {
+        let c = counts[b]
+        counts[b] = acc
+        acc = acc + c
+    }
+    for _ in 0u64..n { out.push(0u64) }
+    for gi in 0u64..n {
+        let b = (max_h - items[groups[gi][0u64]].entry.height).to_u64()
+        let pos = counts[b]
+        counts[b] = pos + 1u64
+        out[pos] = gi
+    }
+    out
+}
+
+/// Writes a `WSEG0005` cold segment (per-txid grouped records in descending height order +
+/// `base_slot` + Core `CompressAmount` + compressed scripts + partitioned O(1) hash index +
+/// optional trailing 64-partition `SHX` live-UTXO scripthash index when `build_shx` is true).
 priv fn write_cold_segment(
     dir: str,
     id: u64,
@@ -868,6 +915,7 @@ priv fn write_cold_segment(
         }
     }
     let num_txs = groups.len()
+    let ordered_groups = order_groups_by_height_desc(items.view_of(), groups.view_of())
     let (num_buckets, num_parts) = choose_hash_params(num_txs)
     let (bloom, bloom_mask) = if build_bloom && num_txs > 0u64 {
         bloom_alloc(num_txs)
@@ -892,7 +940,7 @@ priv fn write_cold_segment(
             let buckets = Vec.with_capacity<u64>(num_buckets)
             for _ in 0u64..num_buckets { buckets.push(0u64) }
 
-            for gi in 0u64..num_txs {
+            for gi in ordered_groups {
                 let idxs = groups[gi]
                 let first = items[idxs[0u64]]
                 let rec_off = bin_written + bin_buf.len()
@@ -938,7 +986,7 @@ priv fn write_cold_segment(
                 part_fds.push_linear(move pfd)
                 part_bufs.push(std.bytes.Bytes.with_capacity(65_536u64))
             }
-            for gi in 0u64..num_txs {
+            for gi in ordered_groups {
                 let idxs = groups[gi]
                 let first = items[idxs[0u64]]
                 let rec_off = bin_written + bin_buf.len()
@@ -1646,6 +1694,17 @@ pub fn GenUtxoStore.prime_page_cache(store: GenUtxoStore, budget_bytes: u64) -> 
                 }
                 remaining = remaining - idx_len
                 primed = primed + idx_len
+                // Also prime the hottest (most recent) height-ordered data head with leftover budget.
+                let head_budget = if remaining > seg.buckets_offset { seg.buckets_offset } else { remaining }
+                if head_budget > 0u64 {
+                    let hoff = 0u64
+                    while hoff < head_budget {
+                        acc = acc + buf[hoff].to_u64()
+                        hoff = hoff + 4096u64
+                    }
+                    remaining = remaining - head_budget
+                    primed = primed + head_budget
+                }
             }
         }
     }

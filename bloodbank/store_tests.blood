@@ -471,3 +471,36 @@ test "WSEG0005 trailing SHX index supports O(1) live UTXO lookup, hot overlay, s
         assert sum_b3 == 80_000i64
     }
 }
+
+test "WSEG0005 orders data records descending by height across flushes and compactions" {
+    provide { std.sys.MemFs } {
+        let store = GenUtxoStore.open("utxo_height_order", 10_000u64)?
+        defer store.close()
+
+        let spk = btc.wire.ScriptBuf.from_slice(std.bytes.of_str("spk").view_of())
+        let op_old = make_outpoint(10u32, 0u32)
+        let op_mid = make_outpoint(20u32, 0u32)
+        let op_new = make_outpoint(30u32, 0u32)
+        store.put(op_old, UtxoEntry { value: 100i64, height: 100u32, is_coinbase: false, script_pubkey: spk.clone() })
+        store.put(op_new, UtxoEntry { value: 300i64, height: 300u32, is_coinbase: false, script_pubkey: spk.clone() })
+        store.put(op_mid, UtxoEntry { value: 200i64, height: 200u32, is_coinbase: false, script_pubkey: spk.clone() })
+        store.flush([1u8; 32], 300u32)?
+
+        // Newest height (300) must get slot 0, middle (200) slot 1, oldest (100) slot 2.
+        let .Some(h_new) = store.get_cold_only_loc(OutPointKey.from_outpoint(op_new))? else { assert false; return }
+        let .Some(h_mid) = store.get_cold_only_loc(OutPointKey.from_outpoint(op_mid))? else { assert false; return }
+        let .Some(h_old) = store.get_cold_only_loc(OutPointKey.from_outpoint(op_old))? else { assert false; return }
+        assert h_new.slot < h_mid.slot && h_mid.slot < h_old.slot
+
+        // Add an even newer segment (height 500) and compact -> height 500 must land at slot 0!
+        let op_newest = make_outpoint(40u32, 0u32)
+        store.put(op_newest, UtxoEntry { value: 500i64, height: 500u32, is_coinbase: false, script_pubkey: spk })
+        store.flush([2u8; 32], 500u32)?
+        store.compact_all()?
+
+        let .Some(c_newest) = store.get_cold_only_loc(OutPointKey.from_outpoint(op_newest))? else { assert false; return }
+        let .Some(c_new) = store.get_cold_only_loc(OutPointKey.from_outpoint(op_new))? else { assert false; return }
+        let .Some(c_old) = store.get_cold_only_loc(OutPointKey.from_outpoint(op_old))? else { assert false; return }
+        assert c_newest.slot < c_new.slot && c_new.slot < c_old.slot
+    }
+}
