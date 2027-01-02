@@ -270,29 +270,12 @@ priv fn recompute_entry_stats(mut mp: Mempool, key: uint.U256) {
             desc_vsize = desc_vsize + de.vsize
         }
     }
-    if mp.entries.remove(key) is .Some(e) {
-        let updated = MempoolEntry {
-            tx: move e.tx,
-            txid: e.txid,
-            wtxid: e.wtxid,
-            fee: e.fee,
-            vsize: e.vsize,
-            weight: e.weight,
-            sigop_cost: e.sigop_cost,
-            added_height: e.added_height,
-            added_time: e.added_time,
-            bip125_replaceable: e.bip125_replaceable,
-            parents: move e.parents,
-            children: move e.children,
-            ancestor_fee: anc_fee,
-            ancestor_vsize: anc_vsize,
-            descendant_fee: desc_fee,
-            descendant_vsize: desc_vsize,
-            approx_bytes: e.approx_bytes,
-            touched_scripthashes: move e.touched_scripthashes,
-        }
-        let _ = mp.entries.insert(key, move updated)
-    }
+    let _ = mp.entries.modify(key, { mut e =>
+        e.ancestor_fee = anc_fee
+        e.ancestor_vsize = anc_vsize
+        e.descendant_fee = desc_fee
+        e.descendant_vsize = desc_vsize
+    })
 }
 
 priv fn remove_u256_from_vec(mut v: Vec<uint.U256>, target: uint.U256) {
@@ -333,11 +316,12 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
     let .Some(e) = mp.entries.remove(key) else { return affected }
     let _ = mp.wtxid_index.remove(uint.U256.from_le_bytes(e.wtxid))
     for shk in e.touched_scripthashes {
-        if mp.scripthash_index.remove(shk) is .Some(tks) {
+        let now_empty = false
+        if mp.scripthash_index.modify(shk, { mut tks =>
             remove_u256_from_vec(mut tks, key)
-            if !tks.is_empty() {
-                let _ = mp.scripthash_index.insert(shk, move tks)
-            }
+            now_empty = tks.is_empty()
+        }) && now_empty {
+            let _ = mp.scripthash_index.remove(shk)
         }
     }
     mp.total_bytes = mp.total_bytes.saturating_sub(e.approx_bytes)
@@ -353,60 +337,14 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
 
     for p in e.parents {
         let pk = uint.U256.from_le_bytes(p)
-        if mp.entries.remove(pk) is .Some(pe) {
-            let mut_children = move pe.children
-            remove_txid_from_vec(mut mut_children, e.txid)
-            let updated = MempoolEntry {
-                tx: move pe.tx,
-                txid: pe.txid,
-                wtxid: pe.wtxid,
-                fee: pe.fee,
-                vsize: pe.vsize,
-                weight: pe.weight,
-                sigop_cost: pe.sigop_cost,
-                added_height: pe.added_height,
-                added_time: pe.added_time,
-                bip125_replaceable: pe.bip125_replaceable,
-                parents: move pe.parents,
-                children: move mut_children,
-                ancestor_fee: pe.ancestor_fee,
-                ancestor_vsize: pe.ancestor_vsize,
-                descendant_fee: pe.descendant_fee,
-                descendant_vsize: pe.descendant_vsize,
-                approx_bytes: pe.approx_bytes,
-                touched_scripthashes: move pe.touched_scripthashes,
-            }
-            let _ = mp.entries.insert(pk, move updated)
+        if mp.entries.modify(pk, { mut pe => remove_txid_from_vec(mut pe.children, e.txid) }) {
             affected.push(pk)
         }
     }
 
     for c in e.children {
         let ck = uint.U256.from_le_bytes(c)
-        if mp.entries.remove(ck) is .Some(ce) {
-            let mut_parents = move ce.parents
-            remove_txid_from_vec(mut mut_parents, e.txid)
-            let updated = MempoolEntry {
-                tx: move ce.tx,
-                txid: ce.txid,
-                wtxid: ce.wtxid,
-                fee: ce.fee,
-                vsize: ce.vsize,
-                weight: ce.weight,
-                sigop_cost: ce.sigop_cost,
-                added_height: ce.added_height,
-                added_time: ce.added_time,
-                bip125_replaceable: ce.bip125_replaceable,
-                parents: move mut_parents,
-                children: move ce.children,
-                ancestor_fee: ce.ancestor_fee,
-                ancestor_vsize: ce.ancestor_vsize,
-                descendant_fee: ce.descendant_fee,
-                descendant_vsize: ce.descendant_vsize,
-                approx_bytes: ce.approx_bytes,
-                touched_scripthashes: move ce.touched_scripthashes,
-            }
-            let _ = mp.entries.insert(ck, move updated)
+        if mp.entries.modify(ck, { mut ce => remove_txid_from_vec(mut ce.parents, e.txid) }) {
             affected.push(ck)
         }
     }
@@ -829,17 +767,7 @@ priv fn accept_tx_inner(
     let _ = mp.entries.insert(key, move entry)
     let _ = mp.wtxid_index.insert(uint.U256.from_le_bytes(entry_wtxid), key)
     for shk in touched_sh {
-        match mp.scripthash_index.remove(shk) {
-            .Some(v) => {
-                v.push(key)
-                let _ = mp.scripthash_index.insert(shk, move v)
-            },
-            .None => {
-                let v = Vec.with_capacity<uint.U256>(1u64)
-                v.push(key)
-                let _ = mp.scripthash_index.insert(shk, move v)
-            },
-        }
+        mp.scripthash_index.push_entry(shk, key)
     }
     mp.total_bytes = mp.total_bytes + approx_b
     for inp in tx.inputs {
@@ -847,31 +775,7 @@ priv fn accept_tx_inner(
     }
     for p in parents {
         let pk = uint.U256.from_le_bytes(p)
-        if mp.entries.remove(pk) is .Some(pe) {
-            let mut_children = move pe.children
-            mut_children.push(txid)
-            let updated = MempoolEntry {
-                tx: move pe.tx,
-                txid: pe.txid,
-                wtxid: pe.wtxid,
-                fee: pe.fee,
-                vsize: pe.vsize,
-                weight: pe.weight,
-                sigop_cost: pe.sigop_cost,
-                added_height: pe.added_height,
-                added_time: pe.added_time,
-                bip125_replaceable: pe.bip125_replaceable,
-                parents: move pe.parents,
-                children: move mut_children,
-                ancestor_fee: pe.ancestor_fee,
-                ancestor_vsize: pe.ancestor_vsize,
-                descendant_fee: pe.descendant_fee,
-                descendant_vsize: pe.descendant_vsize,
-                approx_bytes: pe.approx_bytes,
-                touched_scripthashes: move pe.touched_scripthashes,
-            }
-            let _ = mp.entries.insert(pk, move updated)
-        }
+        let _ = mp.entries.modify(pk, { mut pe => pe.children.push(txid) })
     }
 
     // Recompute ancestor/descendant stats for the new tx and all its ancestors.

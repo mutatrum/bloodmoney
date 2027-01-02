@@ -1407,17 +1407,7 @@ pub fn run_sh_compaction_job_cancellable(
                         let p8 = read_u64_at(b, base)
                         let tn = read_u32_at(b, base + 8u64)
                         if is_orphaned(job.orphaned_ranges.view_of(), tn) { continue }
-                        match part_tx.remove(p8) {
-                            .Some(v) => {
-                                v.push(tn)
-                                let _ = part_tx.insert(p8, move v)
-                            },
-                            .None => {
-                                let v = Vec.with_capacity<u32>(1u64)
-                                v.push(tn)
-                                let _ = part_tx.insert(p8, move v)
-                            },
-                        }
+                        part_tx.push_entry(p8, tn)
                     }
                 } else {
                     let pbytes = pslots * TX_SLOT_LEN
@@ -1432,17 +1422,7 @@ pub fn run_sh_compaction_job_cancellable(
                         let tn = tnp1 - 1u32
                         if is_orphaned(job.orphaned_ranges.view_of(), tn) { continue }
                         let p8 = read_u64_at(b, base)
-                        match part_tx.remove(p8) {
-                            .Some(v) => {
-                                v.push(tn)
-                                let _ = part_tx.insert(p8, move v)
-                            },
-                            .None => {
-                                let v = Vec.with_capacity<u32>(1u64)
-                                v.push(tn)
-                                let _ = part_tx.insert(p8, move v)
-                            },
-                        }
+                        part_tx.push_entry(p8, tn)
                     }
                 }
             }
@@ -1532,18 +1512,18 @@ pub fn run_sh_compaction_job_cancellable(
                             },
                         }
                         for tn in dec {
-                            match part_sh.remove(k12) {
-                                .Some(v) => {
-                                    let dup = !v.is_empty() && v[v.len() - 1u64] == tn
-                                    if !dup { v.push(tn) }
-                                    let _ = part_sh.insert(k12, move v)
-                                },
-                                .None => {
+                            let _ = part_sh.update_or_insert(
+                                k12,
+                                { =>
                                     let v = Vec.with_capacity<u32>(2u64)
                                     v.push(tn)
-                                    let _ = part_sh.insert(k12, move v)
+                                    v
                                 },
-                            }
+                                { mut v =>
+                                    let dup = !v.is_empty() && v[v.len() - 1u64] == tn
+                                    if !dup { v.push(tn) }
+                                },
+                            )
                         }
                     }
                 } else {
@@ -1583,18 +1563,18 @@ pub fn run_sh_compaction_job_cancellable(
                         dec.clear()
                         decode_delta_postings(pslab_view[rel..(rel + blen_u64)], job.orphaned_ranges.view_of(), mut dec)
                         for tn in dec {
-                            match part_sh.remove(k12) {
-                                .Some(v) => {
-                                    let dup = !v.is_empty() && v[v.len() - 1u64] == tn
-                                    if !dup { v.push(tn) }
-                                    let _ = part_sh.insert(k12, move v)
-                                },
-                                .None => {
+                            let _ = part_sh.update_or_insert(
+                                k12,
+                                { =>
                                     let v = Vec.with_capacity<u32>(2u64)
                                     v.push(tn)
-                                    let _ = part_sh.insert(k12, move v)
+                                    v
                                 },
-                            }
+                                { mut v =>
+                                    let dup = !v.is_empty() && v[v.len() - 1u64] == tn
+                                    if !dup { v.push(tn) }
+                                },
+                            )
                         }
                     }
                 }
@@ -1693,17 +1673,7 @@ pub fn ShIndex.index_block(
         idx.hot_tx_count = idx.hot_tx_count + 1u64
 
         let tx_p8 = hash_prefix8(txid)
-        match idx.hot_tx_by_p8.remove(tx_p8) {
-            .Some(v) => {
-                v.push(tx_num)
-                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
-            },
-            .None => {
-                let v = Vec.with_capacity<u32>(1u64)
-                v.push(tx_num)
-                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
-            },
-        }
+        idx.hot_tx_by_p8.push_entry(tx_p8, tx_num)
 
         let tx_sh_seen = Map.new<uint.U256, bool>()
         for outp in tx.outputs {
@@ -1715,17 +1685,7 @@ pub fn ShIndex.index_block(
             let k12 = sh_key12(sh)
             if tx_sh_seen.get_view(k12) is .None {
                 let _ = tx_sh_seen.insert(k12, true)
-                match idx.hot_sh_to_txs.remove(k12) {
-                    .Some(v) => {
-                        v.push(tx_num)
-                        let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                    },
-                    .None => {
-                        let v = Vec.with_capacity<u32>(2u64)
-                        v.push(tx_num)
-                        let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                    },
-                }
+                idx.hot_sh_to_txs.push_entry(k12, tx_num)
                 if touched_seen.get_view(k12) is .None {
                     let _ = touched_seen.insert(k12, true)
                     touched.push(sh)
@@ -1739,17 +1699,7 @@ pub fn ShIndex.index_block(
                 let k12 = sh_key12(sh)
                 if tx_sh_seen.get_view(k12) is .None {
                     let _ = tx_sh_seen.insert(k12, true)
-                    match idx.hot_sh_to_txs.remove(k12) {
-                        .Some(v) => {
-                            v.push(tx_num)
-                            let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                        },
-                        .None => {
-                            let v = Vec.with_capacity<u32>(2u64)
-                            v.push(tx_num)
-                            let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                        },
-                    }
+                    idx.hot_sh_to_txs.push_entry(k12, tx_num)
                     if touched_seen.get_view(k12) is .None {
                         let _ = touched_seen.insert(k12, true)
                         touched.push(sh)
@@ -1917,31 +1867,11 @@ pub fn ShIndex.index_block_ibd_prehashed(
         let tx_num = idx.next_tx_num
         idx.next_tx_num = idx.next_tx_num + 1u32
         idx.hot_tx_count = idx.hot_tx_count + 1u64
-        match idx.hot_tx_by_p8.remove(tx_p8) {
-            .Some(v) => {
-                v.push(tx_num)
-                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
-            },
-            .None => {
-                let v = Vec.with_capacity<u32>(1u64)
-                v.push(tx_num)
-                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
-            },
-        }
+        idx.hot_tx_by_p8.push_entry(tx_p8, tx_num)
     }
     for (ti_u32, k12) in ph.sh_pairs {
         let tx_num = first_tx_num + ti_u32
-        match idx.hot_sh_to_txs.remove(k12) {
-            .Some(v) => {
-                v.push(tx_num)
-                let _ = idx.hot_sh_to_txs.insert(k12, move v)
-            },
-            .None => {
-                let v = Vec.with_capacity<u32>(2u64)
-                v.push(tx_num)
-                let _ = idx.hot_sh_to_txs.insert(k12, move v)
-            },
-        }
+        idx.hot_sh_to_txs.push_entry(k12, tx_num)
     }
 
     let span = BlockSpan { height: ph.height, first_tx_num, tx_count }
@@ -2000,17 +1930,7 @@ pub fn ShIndex.index_block_ibd(
         idx.hot_tx_count = idx.hot_tx_count + 1u64
 
         let tx_p8 = hash_prefix8(txid)
-        match idx.hot_tx_by_p8.remove(tx_p8) {
-            .Some(v) => {
-                v.push(tx_num)
-                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
-            },
-            .None => {
-                let v = Vec.with_capacity<u32>(1u64)
-                v.push(tx_num)
-                let _ = idx.hot_tx_by_p8.insert(tx_p8, move v)
-            },
-        }
+        idx.hot_tx_by_p8.push_entry(tx_p8, tx_num)
 
         let tx_sh_seen = Map.new<uint.U256, bool>()
         for outp in tx.outputs {
@@ -2022,17 +1942,7 @@ pub fn ShIndex.index_block_ibd(
             let k12 = sh_key12(sh)
             if tx_sh_seen.get_view(k12) is .None {
                 let _ = tx_sh_seen.insert(k12, true)
-                match idx.hot_sh_to_txs.remove(k12) {
-                    .Some(v) => {
-                        v.push(tx_num)
-                        let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                    },
-                    .None => {
-                        let v = Vec.with_capacity<u32>(2u64)
-                        v.push(tx_num)
-                        let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                    },
-                }
+                idx.hot_sh_to_txs.push_entry(k12, tx_num)
             }
         }
         if ti < spent_scripts_per_tx.len {
@@ -2042,17 +1952,7 @@ pub fn ShIndex.index_block_ibd(
                 let k12 = sh_key12(sh)
                 if tx_sh_seen.get_view(k12) is .None {
                     let _ = tx_sh_seen.insert(k12, true)
-                    match idx.hot_sh_to_txs.remove(k12) {
-                        .Some(v) => {
-                            v.push(tx_num)
-                            let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                        },
-                        .None => {
-                            let v = Vec.with_capacity<u32>(2u64)
-                            v.push(tx_num)
-                            let _ = idx.hot_sh_to_txs.insert(k12, move v)
-                        },
-                    }
+                    idx.hot_sh_to_txs.push_entry(k12, tx_num)
                 }
             }
         }
