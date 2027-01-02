@@ -457,3 +457,82 @@ test "Cluster Mempool merges CPFP chunks, orders O(K) stream, and checks feerate
         let _ = id_c
     }
 }
+
+test "prop: Cluster Mempool random DAG preserves topological order and monotone chunk feerates" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let flags = btc.bloodtest.ScriptFlags.genesis()
+    provide {
+        std.sys.MemFs,
+        btc.bloodtest.Sigs.Fake,
+    } {
+        let cs = btc.pulse.ChainState.open("mp_prop_cluster", 100u64, 288u64)?
+        defer cs.close()
+        cs.tip_height = 100u32
+
+        let mp = Mempool.new(10_000_000u64, 1_000u64)
+        let n_txs = 2u64 + t.pick(10u64)
+        let admitted_ids = Vec.new<[u8; 32]>()
+        let admitted_vals = Vec.new<i64>()
+        let parent_of = Map.new<uint.U256, uint.U256>()
+
+        for i in 0u64..n_txs {
+            let fee = (200u64 + t.pick(50_000u64)).to_i64()
+            let use_parent = !admitted_ids.is_empty() && t.pick(2u64) == 0u64
+            if use_parent {
+                let pi = t.pick(admitted_ids.len())
+                let p_tid = admitted_ids[pi]
+                let p_val = admitted_vals[pi]
+                if p_val > fee + 1_000i64 {
+                    let tx = make_test_tx(p_tid, 0u32, p_val - fee, 0xffff_ffffu32)
+                    if (try mp.accept_tx(tx, cs, flags, 10u64 + i)) is .Ok(tid) {
+                        let _ = parent_of.insert(uint.U256.from_le_bytes(tid), uint.U256.from_le_bytes(p_tid))
+                        admitted_ids.push(tid)
+                        admitted_vals.push(p_val - fee)
+                    }
+                    continue
+                }
+            }
+            let op = seed_utxo(mut cs, (0x10u64 + i).to_u8(), 500_000i64)
+            let tx = make_test_tx(op.txid, 0u32, 500_000i64 - fee, 0xffff_ffffu32)
+            if (try mp.accept_tx(tx, cs, flags, 10u64 + i)) is .Ok(tid) {
+                admitted_ids.push(tid)
+                admitted_vals.push(500_000i64 - fee)
+            }
+        }
+
+        // Verify:
+        // 1. Chunks stream in non-increasing feerate order.
+        // 2. Every parent appears before its child.
+        // 3. Total fee, vsize, and tx count across all chunks match mempool totals.
+        let seen_txs = Map.new<uint.U256, bool>()
+        let sum_fee = 0i64
+        let sum_vsize = 0u64
+        let sum_cnt = 0u64
+        let has_prev = false
+        let prev_fee = 0i64
+        let prev_vsize = 1u64
+
+        mp.stream_top_chunks(0u64, { c =>
+            if has_prev {
+                assert !feerate_lt(prev_fee, prev_vsize, c.fee, c.vsize)
+            }
+            has_prev = true
+            prev_fee = c.fee
+            prev_vsize = c.vsize
+            sum_fee = sum_fee + c.fee
+            sum_vsize = sum_vsize + c.vsize
+            for tk in c.tx_keys {
+                if parent_of.get_view(tk) is .Some(pk) {
+                    assert seen_txs.get_view(pk) is .Some(_)
+                }
+                assert seen_txs.get_view(tk) is .None
+                let _ = seen_txs.insert(tk, true)
+                sum_cnt = sum_cnt + 1u64
+            }
+            true
+        })
+        assert sum_cnt == mp.len()
+        assert sum_fee == mp.total_fee
+        assert sum_vsize == mp.total_vsize
+    }
+}

@@ -516,6 +516,21 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
     }
 }
 
+test "prop: script_to_asm never traps on arbitrary script bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(96u64)
+    let raw = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        raw.push(t.pick(256u64).to_u8())
+    }
+    let asm = script_to_asm(raw.view_of())
+    if n == 0u64 {
+        assert asm == ""
+    } else {
+        assert asm.len > 0u64
+    }
+}
+
 priv fn mine_ibd_block_to_spk(prev_hash: [u8; 32], height: u32, time: u32, spk: [u8]) -> btc.wire.Block {
     let params = btc.bloodline.ChainParams.for_chain(btc.bloodline.ChainId.Regtest)
     let sig = btc.bloodtest.encode_bip34_height(height)

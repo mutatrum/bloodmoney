@@ -517,3 +517,152 @@ test "WSEG0005 orders data records descending by height across flushes and compa
         assert c_newest.slot < c_new.slot && c_new.slot < c_old.slot
     }
 }
+
+layer UtxoFlushCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let store = try {
+            GenUtxoStore.open("utxo_crash", 10_000u64)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "utxo_crash" },
+        }
+        defer store.close()
+        for i in 1u32..6u32 {
+            store.put(make_outpoint(i, 0u32), make_entry((i * 1000u32).to_i64(), 10u32))
+        }
+        try {
+            store.flush([10u8; 32], 10u32)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "utxo_crash" },
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let store = try {
+            GenUtxoStore.open("utxo_crash", 10_000u64)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "utxo_crash" },
+        }
+        defer store.close()
+        try {
+            let _ = store.spend(make_outpoint(1u32, 0u32))?
+            let _ = store.spend(make_outpoint(2u32, 0u32))?
+        } catch {
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "utxo_crash" },
+        }
+        store.put(make_outpoint(6u32, 0u32), make_entry(6000i64, 20u32))
+        store.put(make_outpoint(7u32, 0u32), make_entry(7000i64, 20u32))
+        try {
+            store.flush([20u8; 32], 20u32)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "utxo_crash" },
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let store_opt: Option<GenUtxoStore> = try {
+            .Some(GenUtxoStore.open("utxo_crash", 10_000u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(store) = move store_opt else { return false }
+        defer store.close()
+        if store.tip_height == 10u32 {
+            // Pre-flush state: op1..op5 must all exist, op6..op7 must not.
+            for i in 1u32..6u32 {
+                let ok = match try store.get(make_outpoint(i, 0u32)) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+                if !ok { return false }
+            }
+            let absent6 = match try store.get(make_outpoint(6u32, 0u32)) {
+                .Ok(.None) => true,
+                _ => false,
+            }
+            return absent6
+        }
+        if store.tip_height == 20u32 {
+            // Post-flush state: op1..op2 spent, op3..op7 live.
+            for i in 1u32..3u32 {
+                let spent = match try store.get(make_outpoint(i, 0u32)) {
+                    .Ok(.None) => true,
+                    _ => false,
+                }
+                if !spent { return false }
+            }
+            for i in 3u32..8u32 {
+                let live = match try store.get(make_outpoint(i, 0u32)) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+                if !live { return false }
+            }
+            return true
+        }
+        false
+    }
+}
+
+test "GenUtxoStore survives simulated power loss at every Fs edge during flush" {
+    provide { std.sim.SimDisk, std.sys.SimFs, UtxoFlushCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}
+
+test "prop: WSEG0005 CompressAmount and compressed scripts round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Test boundary + random amounts up to 21M BTC (2,100,000,000,000,000 sats)
+    let raw_amt = t.pick(2_100_000_000_000_001u64)
+    let comp = compress_amount(raw_amt)
+    assert decompress_amount(comp) == raw_amt
+
+    // Test all 5 standard compressed script templates + raw arbitrary scripts
+    let kind = t.pick(6u64)
+    let spk_vec = Vec.new<u8>()
+    if kind == 0u64 {
+        // P2PKH: OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG
+        spk_vec.push(0x76u8)
+        spk_vec.push(0xa9u8)
+        spk_vec.push(0x14u8)
+        for _ in 0u64..20u64 { spk_vec.push(t.pick(256u64).to_u8()) }
+        spk_vec.push(0x88u8)
+        spk_vec.push(0xacu8)
+    } else if kind == 1u64 {
+        // P2SH: OP_HASH160 <20> OP_EQUAL
+        spk_vec.push(0xa9u8)
+        spk_vec.push(0x14u8)
+        for _ in 0u64..20u64 { spk_vec.push(t.pick(256u64).to_u8()) }
+        spk_vec.push(0x87u8)
+    } else if kind == 2u64 {
+        // P2WPKH: OP_0 <20>
+        spk_vec.push(0x00u8)
+        spk_vec.push(0x14u8)
+        for _ in 0u64..20u64 { spk_vec.push(t.pick(256u64).to_u8()) }
+    } else if kind == 3u64 {
+        // P2WSH: OP_0 <32>
+        spk_vec.push(0x00u8)
+        spk_vec.push(0x20u8)
+        for _ in 0u64..32u64 { spk_vec.push(t.pick(256u64).to_u8()) }
+    } else if kind == 4u64 {
+        // P2TR: OP_1 <32>
+        spk_vec.push(0x51u8)
+        spk_vec.push(0x20u8)
+        for _ in 0u64..32u64 { spk_vec.push(t.pick(256u64).to_u8()) }
+    } else {
+        let len = t.pick(80u64)
+        for _ in 0u64..len { spk_vec.push(t.pick(256u64).to_u8()) }
+    }
+    let orig = btc.wire.ScriptBuf.from_vec(spk_vec)
+    let buf = std.bytes.Bytes.new()
+    write_compressed_script(mut buf, orig)
+    let cur = btc.wire.Cursor.new()
+    let dec = read_compressed_script(buf.view_of(), mut cur)?
+    assert dec.view_of() == orig.view_of()
+}

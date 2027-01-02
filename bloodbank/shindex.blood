@@ -241,7 +241,7 @@ priv fn write_sh_meta(idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError
         out.push_u32_le(lo)
         out.push_u32_le(hi)
     }
-    std.sys.Fs.write_atomic(sh_meta_path(idx.dir), out.view_of())?
+    std.sys.Fs.write_durable(sh_meta_path(idx.dir), out.view_of(), std.os.SyncMode.Stable)?
 }
 
 /// Opens an existing `ShIndex` from `dir`, or creates an empty index if `SH_META` does not exist.
@@ -716,8 +716,10 @@ priv fn write_sh_cold_segment_from_hot(
         }
         let hdr = build_seg_header(min_tx_num, max_tx_num_excl, tx_dir.view_of(), sh_dir.view_of())
         let _ = std.sys.Fs.write_at(fd, 0u64, hdr.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     }
     std.sys.Fs.rename(tmp_p, final_p)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     ShColdSeg { id: seg_id, min_tx_num, max_tx_num_excl }
 }
 
@@ -924,6 +926,13 @@ pub fn ShIndex.flush_hot_only(mut idx: ShIndex) needs { std.sys.Fs } fails { std
         }
         idx.hot_min_tx_num = idx.next_tx_num
         idx.hot_tx_count = 0u64
+        // Ensure appended `block_spans.bin` records are durable before committing `SH_META`.
+        {
+            let bfd = std.sys.Fs.open(block_spans_path(idx.dir), std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move bfd)
+            std.sys.Fs.sync(bfd, std.os.SyncMode.Stable)?
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(idx.dir))?
         write_sh_meta(idx)?
     }
 }
@@ -1586,6 +1595,7 @@ pub fn run_sh_compaction_job_cancellable(
         if !cancelled {
             let hdr = build_seg_header(min_tn, max_tn, tx_dir.view_of(), sh_dir.view_of())
             let _ = std.sys.Fs.write_at(out_fd, 0u64, hdr.view_of())?
+            std.sys.Fs.sync(out_fd, std.os.SyncMode.Stable)?
         }
     }
     if cancelled {
@@ -1596,6 +1606,7 @@ pub fn run_sh_compaction_job_cancellable(
         }
     }
     std.sys.Fs.rename(tmp_p, final_p)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(job.dir))?
 
     let old_ids = Vec.with_capacity<u32>(n)
     for seg in job.merge_segs {

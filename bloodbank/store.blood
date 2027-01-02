@@ -1052,11 +1052,13 @@ priv fn write_cold_segment(
             let shx_off = shx.finish_and_append(bin_fd, buckets_offset + num_buckets * 8u64)?
             write_v5_header(bin_fd, count, num_buckets, num_parts, buckets_offset, shx_off)?
         }
+        std.sys.Fs.sync(bin_fd, std.os.SyncMode.Stable)?
     }
 
     std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, id))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(count))
-    std.sys.Fs.write_atomic(seg_bits_path(dir, id), zeros.view_of())?
+    std.sys.Fs.write_durable(seg_bits_path(dir, id), zeros.view_of(), std.os.SyncMode.Stable)?
     ColdSegment.open_internal(dir, id, false, move bloom, bloom_mask)?
 }
 
@@ -1399,13 +1401,16 @@ pub fn GenUtxoStore.bloom_bytes(store: GenUtxoStore) -> u64 {
     total
 }
 
-priv fn write_manifest(
-    dir: str,
+priv const FLUSH_WAL_MAGIC: [u8; 8] = [0x55u8, 0x54u8, 0x58u8, 0x4fu8, 0x57u8, 0x41u8, 0x4cu8, 0x31u8] // "UTXOWAL1"
+
+priv fn flush_wal_path(dir: str) -> str { "$dir/FLUSH.wal" }
+
+priv fn encode_manifest_bytes(
     tip_hash: [u8; 32],
     tip_height: u32,
     next_seg_id: u64,
     segments: [ColdSegment],
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(60u64 + segments.len * 8u64)
     let mag: [u8] = MANIFEST_MAGIC
     out.push_bytes(mag)
@@ -1416,7 +1421,63 @@ priv fn write_manifest(
     for seg in segments {
         out.push_u64_le(seg.id)
     }
-    std.sys.Fs.write_atomic(manifest_path(dir), out.view_of())?
+    out.into_vec()
+}
+
+priv fn write_manifest(
+    dir: str,
+    tip_hash: [u8; 32],
+    tip_height: u32,
+    next_seg_id: u64,
+    segments: [ColdSegment],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = encode_manifest_bytes(tip_hash, tip_height, next_seg_id, segments)
+    std.sys.Fs.write_durable(manifest_path(dir), raw.view_of(), std.os.SyncMode.Stable)?
+}
+
+/// Replays an interrupted `FLUSH.wal` commit (if present after a power loss mid-flush)
+/// so dirty `.bits` and `MANIFEST` are applied atomically before opening segments.
+priv fn replay_flush_wal_if_present(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wpath = flush_wal_path(dir)
+    let raw = std.bytes.Bytes.new()
+    match try std.sys.Fs.read_into(wpath, mut raw) {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound { return }
+            fail e
+        },
+    }
+    let b = raw.view_of()
+    let valid = b.len >= 16u64
+    if valid {
+        for i in 0u64..8u64 {
+            if b[i] != FLUSH_WAL_MAGIC[i] { valid = false; break }
+        }
+    }
+    if valid {
+        let mlen = read_u32_at(b, 8u64).to_u64()
+        let off = 12u64
+        if off + mlen + 4u64 <= b.len {
+            let manifest_slice = b[off..(off + mlen)]
+            off = off + mlen
+            let ndirty = read_u32_at(b, off).to_u64()
+            off = off + 4u64
+            let d_ok = true
+            for _ in 0u64..ndirty {
+                if off + 12u64 > b.len { d_ok = false; break }
+                let sid = read_u64_at(b, off)
+                let blen = read_u32_at(b, off + 8u64).to_u64()
+                off = off + 12u64
+                if off + blen > b.len { d_ok = false; break }
+                std.sys.Fs.write_durable(seg_bits_path(dir, sid), b[off..(off + blen)], std.os.SyncMode.Stable)?
+                off = off + blen
+            }
+            if d_ok {
+                std.sys.Fs.write_durable(manifest_path(dir), manifest_slice, std.os.SyncMode.Stable)?
+            }
+        }
+    }
+    let _ = try { std.sys.Fs.remove(wpath)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Opens an existing generational UTXO store from `dir`, or creates a fresh empty store if no `MANIFEST` exists.
@@ -1425,6 +1486,7 @@ pub fn GenUtxoStore.open(
     hot_limit: u64,
 ) -> GenUtxoStore needs { std.sys.Fs } fails { std.sys.IoError, StoreError } {
     create_dir_if_missing(dir)
+    replay_flush_wal_if_present(dir)?
     if (try std.sys.Fs.list(dir)) is .Ok(entries) {
         for e in entries {
             if e.name.ends_with(".tmp") {
@@ -2219,6 +2281,7 @@ priv fn merge_cold_segments_to_disk_cancellable(
         if !cancelled {
             let shx_off = shx.finish_and_append(bin_fd, buckets_offset + eff_buckets * 8u64)?
             write_v5_header(bin_fd, written_count, eff_buckets, num_parts, buckets_offset, shx_off)?
+            std.sys.Fs.sync(bin_fd, std.os.SyncMode.Stable)?
         }
         }
     }
@@ -2234,8 +2297,9 @@ priv fn merge_cold_segments_to_disk_cancellable(
     }
 
     std.sys.Fs.rename(bin_tmp, seg_bin_path(dir, new_id))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
     let zeros = std.bytes.Bytes.zeroed(bitset_len(written_count))
-    std.sys.Fs.write_atomic(seg_bits_path(dir, new_id), zeros.view_of())?
+    std.sys.Fs.write_durable(seg_bits_path(dir, new_id), zeros.view_of(), std.os.SyncMode.Stable)?
     (true, false)
 }
 
@@ -2446,7 +2510,7 @@ pub fn GenUtxoStore.apply_compaction(
         }
         if dirty {
             let bits_path = seg_bits_path(store.dir, seg.id)
-            let w_res = try std.sys.Fs.write_atomic(bits_path, seg.spent_bits.view_of())
+            let w_res = try std.sys.Fs.write_durable(bits_path, seg.spent_bits.view_of(), std.os.SyncMode.Stable)
             if w_res is .Err(e) {
                 seg.close_quiet()
                 fail e
@@ -2614,19 +2678,10 @@ pub fn GenUtxoStore.flush_defer_compact(
         store.hot = ShardedHotMap.with_capacity(next_hot_cap)
     }
 
-    for i in 0u64..prev_seg_count {
-        if dirty_seg[i] {
-            std.sys.Fs.write_atomic(
-                seg_bits_path(store.dir, store.segments[i].id),
-                store.segments[i].spent_bits.view_of(),
-            )?
-        }
-    }
-
     store.tip_hash = tip_hash
     store.tip_height = tip_height
 
-    if !has_bg && store_needs_compaction(store.segments.view_of()) {
+    let compact_job: Option<CompactionJob> = if !has_bg && store_needs_compaction(store.segments.view_of()) {
         let start_seg = choose_compaction_start(store.segments.view_of())
         let source_ids = Vec.with_capacity<u64>(store.segments.len() - start_seg)
         for s in start_seg..store.segments.len() {
@@ -2636,18 +2691,55 @@ pub fn GenUtxoStore.flush_defer_compact(
         store.next_seg_id = store.next_seg_id + 1u64
         store.compacting_ids = source_ids.clone()
         store.compaction_delta_log.clear()
-        // Commit MANIFEST with the newly flushed segment + reserved next_seg_id BEFORE background merge opens files.
-        write_manifest(store.dir, store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())?
-        return .Some(CompactionJob {
+        .Some(CompactionJob {
             dir: store.dir.clone(),
             new_id,
             source_ids,
             build_shx: store.build_shx,
         })
+    } else {
+        .None
     }
 
-    write_manifest(store.dir, store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())?
-    .None
+    // Power-loss atomic commit: if any existing segment's `.bits` was mutated, stage the new
+    // `MANIFEST` + dirty `.bits` into `FLUSH.wal` first via `write_atomic`, then apply `.bits`
+    // and `MANIFEST`, then remove `FLUSH.wal`. Crash before `FLUSH.wal` => clean pre-flush state;
+    // crash after `FLUSH.wal` => `open()` replays to clean post-flush state!
+    let dirty_count = 0u32
+    for i in 0u64..prev_seg_count {
+        if dirty_seg[i] { dirty_count = dirty_count + 1u32 }
+    }
+    if dirty_count > 0u32 {
+        let manifest_raw = encode_manifest_bytes(store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())
+        let wal = std.bytes.Bytes.with_capacity(64u64 + manifest_raw.len())
+        let wmag: [u8] = FLUSH_WAL_MAGIC
+        wal.push_bytes(wmag)
+        wal.push_u32_le(manifest_raw.len().to_u32())
+        wal.push_bytes(manifest_raw.view_of())
+        wal.push_u32_le(dirty_count)
+        for i in 0u64..prev_seg_count {
+            if dirty_seg[i] {
+                wal.push_u64_le(store.segments[i].id)
+                wal.push_u32_le(store.segments[i].spent_bits.len().to_u32())
+                wal.push_bytes(store.segments[i].spent_bits.view_of())
+            }
+        }
+        std.sys.Fs.write_durable(flush_wal_path(store.dir), wal.view_of(), std.os.SyncMode.Stable)?
+        for i in 0u64..prev_seg_count {
+            if dirty_seg[i] {
+                std.sys.Fs.write_durable(
+                    seg_bits_path(store.dir, store.segments[i].id),
+                    store.segments[i].spent_bits.view_of(),
+                    std.os.SyncMode.Stable,
+                )?
+            }
+        }
+        std.sys.Fs.write_durable(manifest_path(store.dir), manifest_raw.view_of(), std.os.SyncMode.Stable)?
+        let _ = try { std.sys.Fs.remove(flush_wal_path(store.dir))?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        write_manifest(store.dir, store.tip_hash, store.tip_height, store.next_seg_id, store.segments.view_of())?
+    }
+    compact_job
 }
 
 /// Flushes the hot tier into a new immutable cold segment, updates cold spent bitsets,

@@ -118,3 +118,60 @@ test "SHSEG004 dense sorted inline 1-2 tx and external 3+ tx postings round-trip
         assert idx.get_scripthash_tx_count(sh_5) == 1u64
     }
 }
+
+layer ShIndexFlushCrashTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let idx = try {
+            ShIndex.open_with_hot_limit("sh_crash", 10_000u64)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "sh_crash" },
+        }
+        let spk1 = btc.wire.ScriptBuf.from_slice([0x51u8, 0x01u8])
+        let (b1, t1) = make_sh_test_block(0u32, [spk1])
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+        idx.index_block_ibd(b1, t1.view_of(), 0u32, empty_spent.view_of())?
+        idx.flush_hot_only()?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let idx = try {
+            ShIndex.open_with_hot_limit("sh_crash", 10_000u64)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "sh_crash" },
+        }
+        let spk2 = btc.wire.ScriptBuf.from_slice([0x51u8, 0x02u8])
+        let (b2, t2) = make_sh_test_block(1u32, [spk2])
+        let empty_spent = Vec.new<Vec<Vec<u8>>>()
+        idx.index_block_ibd(b2, t2.view_of(), 1u32, empty_spent.view_of())?
+        idx.flush_hot_only()?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let idx_opt: Option<ShIndex> = try {
+            .Some(ShIndex.open_with_hot_limit("sh_crash", 10_000u64)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(idx) = idx_opt else { return false }
+        let sh1 = electrum_scripthash([0x51u8, 0x01u8])
+        let sh2 = electrum_scripthash([0x51u8, 0x02u8])
+        if idx.tip_height == 0u32 {
+            return idx.get_scripthash_tx_count(sh1) == 1u64 && idx.get_scripthash_tx_count(sh2) == 0u64
+        }
+        if idx.tip_height == 1u32 {
+            return idx.get_scripthash_tx_count(sh1) == 1u64 && idx.get_scripthash_tx_count(sh2) == 1u64
+        }
+        false
+    }
+}
+
+test "ShIndex survives simulated power loss at every Fs edge during SHSEG004 flush" {
+    provide { std.sim.SimDisk, std.sys.SimFs, ShIndexFlushCrashTarget } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0u64
+        assert sweep.passed()
+    }
+}
