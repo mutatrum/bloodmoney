@@ -973,6 +973,58 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             std.sys.Stdio.write_out("Reindex complete: blocks=${rstats.blocks_connected} txs=${rstats.txs_connected} tip=${rstats.tip_height} elapsed=${rstats.elapsed_ms}ms\n")?
                             return 0u8
                         }
+                        // Auto-replay local `$datadir/blocks` when UTXO/indices are missing or behind
+                        // an existing local block archive, then fall through to P2P for any tail blocks.
+                        let local_blocks_dir = "$datadir/blocks"
+                        let local_idx_exists = try { std.sys.Fs.exists("$local_blocks_dir/block_index.bin")? } catch { std.sys.IoError { .. } => false }
+                        let local_blk0_exists = try { std.sys.Fs.exists("$local_blocks_dir/blk00000.dat")? } catch { std.sys.IoError { .. } => false }
+                        if (local_idx_exists || local_blk0_exists)
+                            && header_chain.tip_height() > 0u32
+                            && (!cs.has_genesis || cs.tip_height < header_chain.tip_height())
+                        {
+                            let next_h = if cs.has_genesis { cs.tip_height.to_u64() + 1u64 } else { 0u64 }
+                            let ap = header_chain.active_path_hashes()
+                            let should_replay = if next_h < ap.len() {
+                                if local_idx_exists {
+                                    let probe_arch: Option<btc.bloodbank.BlockArchive> = try {
+                                        .Some(btc.bloodbank.BlockArchive.open(local_blocks_dir, params.magic, 0u64)?)
+                                    } catch {
+                                        _ => .None,
+                                    }
+                                    match probe_arch {
+                                        .Some(pa) => pa.contains(ap[next_h]),
+                                        .None => false,
+                                    }
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
+                            }
+                            if should_replay {
+                                std.sys.Stdio.write_out("Detected local blocks in $local_blocks_dir ahead of UTXO tip (${cs.tip_height}); replaying local archive before P2P sync...\n")?
+                                let r_sh: Option<btc.bloodbank.ShIndex> = if enable_shindex {
+                                    try {
+                                        .Some(btc.bloodbank.ShIndex.open_with_hot_limit(shindex_dir, shindex_hot_limit)?)
+                                    } catch {
+                                        _ => .None,
+                                    }
+                                } else {
+                                    .None
+                                }
+                                let no_dest: Option<btc.bloodbank.BlockArchive> = .None
+                                let rstats = btc.veins.reindex_from_local_archive(
+                                    local_blocks_dir,
+                                    header_chain,
+                                    mut cs,
+                                    cfg,
+                                    mut r_sh,
+                                    mut no_dest,
+                                    .None,
+                                )?
+                                std.sys.Stdio.write_out("Local replay complete: blocks=${rstats.blocks_connected} txs=${rstats.txs_connected} tip=${rstats.tip_height} elapsed=${rstats.elapsed_ms}ms\n")?
+                            }
+                        }
                         let stats = if addrs.len() > 1u64 {
                             btc.veins.ibd_sync_multi_addrs(addrs.view_of(), max_peers, mut header_chain, mut cs, cfg)?
                         } else {
