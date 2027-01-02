@@ -257,8 +257,8 @@ pub fn esplora_vout_json(outp: btc.wire.TxOut, chain_id: btc.bloodline.ChainId) 
     "{\"scriptpubkey\":\"$spk_hex\",\"scriptpubkey_asm\":\"\",\"scriptpubkey_type\":\"$spk_type\"$addr_field,\"value\":${outp.value}}"
 }
 
-/// Formats a decoded `wire.Tx` into Esplora `/api/tx/:txid` JSON.
-pub fn esplora_tx_json(
+/// Formats a decoded `wire.Tx` into Esplora `/api/tx/:txid` JSON with resolved `vin.prevout` objects.
+pub fn esplora_tx_json_with_prevouts(
     tx: btc.wire.Tx,
     txid_hex: str,
     chain_id: btc.bloodline.ChainId,
@@ -267,6 +267,7 @@ pub fn esplora_tx_json(
     block_hash_hex: str,
     block_time: u32,
     fee: i64,
+    prevouts: [Option<btc.wire.TxOut>],
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     let size_b = std.bytes.Bytes.new()
@@ -283,7 +284,15 @@ pub fn esplora_tx_json(
         let prev_txid_hex = hash32_display_hex(inp.prevout.txid)
         let ss_hex = std.enc.hex_str(inp.script_sig.view_of())
         let cb_str = if is_cb { "true" } else { "false" }
-        let vin_a = "{\"txid\":\"$prev_txid_hex\",\"vout\":${inp.prevout.vout},\"prevout\":null,\"scriptsig\":\"$ss_hex\",\"scriptsig_asm\":\"\""
+        let prevout_j = if !is_cb && i < prevouts.len {
+            match prevouts[i] {
+                .Some(po) => esplora_vout_json(po, chain_id),
+                .None => "null",
+            }
+        } else {
+            "null"
+        }
+        let vin_a = "{\"txid\":\"$prev_txid_hex\",\"vout\":${inp.prevout.vout},\"prevout\":$prevout_j,\"scriptsig\":\"$ss_hex\",\"scriptsig_asm\":\"\""
         out.push_bytes(std.bytes.of_str(vin_a).view_of())
         if !inp.witness.is_empty() {
             out.push_bytes(std.bytes.of_str(",\"witness\":[").view_of())
@@ -313,6 +322,21 @@ pub fn esplora_tx_json(
         .Ok(s) => s,
         .Err(_) => "{}",
     }
+}
+
+/// Formats a decoded `wire.Tx` into Esplora `/api/tx/:txid` JSON (with `prevout: null`).
+pub fn esplora_tx_json(
+    tx: btc.wire.Tx,
+    txid_hex: str,
+    chain_id: btc.bloodline.ChainId,
+    confirmed: bool,
+    block_height: u32,
+    block_hash_hex: str,
+    block_time: u32,
+    fee: i64,
+) -> str {
+    let empty = Vec.new<Option<btc.wire.TxOut>>()
+    esplora_tx_json_with_prevouts(tx, txid_hex, chain_id, confirmed, block_height, block_hash_hex, block_time, fee, empty.view_of())
 }
 
 /// Formats `GET /api/mempool` JSON: `{ count, vsize, total_fee, fee_histogram }`.

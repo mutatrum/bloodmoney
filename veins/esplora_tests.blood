@@ -24,7 +24,7 @@ priv fn http_exchange(
         while server.pending_disk_jobs.len() > 0u64 {
             if (try server.pending_disk_jobs.remove(0u64)) is .Ok(job) {
                 let res = run_esplora_disk_job(job)
-                server.apply_disk_result(res, chainstate, mempool)
+                server.apply_disk_result(res, header_chain, chainstate, mempool, archive_opt, sh_opt)
             }
         }
         server.poll_once(header_chain, chainstate, mut mempool, archive_opt, sh_opt, now_unix, now_ns)

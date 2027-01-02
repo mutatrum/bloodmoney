@@ -32,6 +32,18 @@ pub enum EsploraDiskKind {
     AddrUtxo,
     MiningRewardStats,
     MiningPools,
+    ResolvePrevouts,
+}
+
+/// Decoded transaction awaiting off-loop `vin.prevout` + real `fee` resolution.
+pub struct PendingTxMeta {
+    pub tx: btc.wire.Tx,
+    pub txid: [u8; 32],
+    pub confirmed: bool,
+    pub block_height: u32,
+    pub block_hash_hex: str,
+    pub block_time: u32,
+    pub fallback_fee: i64,
 }
 
 /// Disk-bound Esplora HTTP query offloaded to a background worker thread so archive/disk reads
@@ -56,6 +68,10 @@ pub struct EsploraDiskJob {
     pub addr_blocks: Vec<([u8; 32], u32, u32, Vec<u32>)>, // (block_hash, height, block_time, sorted tx_pos)
     pub mempool_txs: Vec<(btc.wire.Tx, [u8; 32], i64)>,
     pub archive: btc.bloodbank.BlockArchive,
+    pub pending_txs: Vec<PendingTxMeta> = Vec.new<PendingTxMeta>(),
+    pub pending_is_array: bool = false,
+    pub prevout_blocks: Vec<([u8; 32], Vec<u32>)> = Vec.new<([u8; 32], Vec<u32>)>(),
+    pub pre_resolved_prevouts: Vec<([u8; 32], u32, btc.wire.TxOut)> = Vec.new<([u8; 32], u32, btc.wire.TxOut)>(),
 }
 
 pub struct EsploraDiskResult {
@@ -72,6 +88,105 @@ pub struct EsploraDiskResult {
     pub mempool_spent_sum: i64,
     pub mempool_tx_cnt: u64,
     pub mining_json_body: str = "",
+    pub pending_txs: Vec<PendingTxMeta> = Vec.new<PendingTxMeta>(),
+    pub pending_is_array: bool = false,
+    pub pending_chain_id: btc.bloodline.ChainId = btc.bloodline.ChainId.Mainnet,
+}
+
+priv fn format_pending_txs_with_map(
+    pending_txs: [PendingTxMeta],
+    is_array: bool,
+    chain_id: btc.bloodline.ChainId,
+    prev_map: Map<btc.bloodbank.OutPointKey, btc.wire.TxOut>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(pending_txs.len * 512u64 + 8u64)
+    if is_array { out.push_byte(0x5bu8) }
+    for i in 0u64..pending_txs.len {
+        if is_array && i > 0u64 { out.push_byte(0x2cu8) }
+        let ptm = pending_txs[i]
+        let is_cb = ptm.tx.is_coinbase()
+        let prevouts = Vec.with_capacity<Option<btc.wire.TxOut>>(if is_cb { 0u64 } else { ptm.tx.inputs.len() })
+        let in_sum = 0i64
+        let all_resolved = !is_cb && !ptm.tx.inputs.is_empty()
+        if !is_cb {
+            for inp in ptm.tx.inputs {
+                let k = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
+                match prev_map.get_view(k) {
+                    .Some(po) => {
+                        in_sum = in_sum + po.value
+                        prevouts.push(.Some(po.to_owned()))
+                    },
+                    .None => {
+                        all_resolved = false
+                        prevouts.push(.None)
+                    },
+                }
+            }
+        }
+        let out_sum = 0i64
+        for o in ptm.tx.outputs { out_sum = out_sum + o.value }
+        let fee = if is_cb {
+            0i64
+        } else if all_resolved && in_sum >= out_sum {
+            in_sum - out_sum
+        } else {
+            ptm.fallback_fee
+        }
+        let tj = esplora_tx_json_with_prevouts(
+            ptm.tx,
+            hash32_display_hex(ptm.txid),
+            chain_id,
+            ptm.confirmed,
+            ptm.block_height,
+            ptm.block_hash_hex,
+            ptm.block_time,
+            fee,
+            prevouts.view_of(),
+        )
+        out.push_bytes(std.bytes.of_str(tj).view_of())
+    }
+    if is_array { out.push_byte(0x5du8) }
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => if is_array { "[]" } else { "{}" },
+    }
+}
+
+priv fn make_pending_txs_result(
+    cid: u64,
+    kind: EsploraDiskKind,
+    chain_id: btc.bloodline.ChainId,
+    is_array: bool,
+    move pending_txs: Vec<PendingTxMeta>,
+) -> EsploraDiskResult {
+    let needs_prevouts = false
+    for ptm in pending_txs {
+        if !ptm.tx.is_coinbase() && !ptm.tx.inputs.is_empty() {
+            needs_prevouts = true
+            break
+        }
+    }
+    if !needs_prevouts {
+        let empty_map = Map.new<btc.bloodbank.OutPointKey, btc.wire.TxOut>()
+        let body = format_pending_txs_with_map(pending_txs.view_of(), is_array, chain_id, empty_map)
+        return make_disk_resp(cid, kind, http_build_response("200 OK", "application/json", body))
+    }
+    EsploraDiskResult {
+        client_id: cid,
+        kind,
+        response_bytes: Vec.new<u8>(),
+        cand_outpoints: Vec.new<([u8; 32], u32, u32, [u8; 32], u32, i64)>(),
+        addr_str: "",
+        addr_tx_count: 0u64,
+        mempool_funded_cnt: 0u64,
+        mempool_funded_sum: 0i64,
+        mempool_spent_cnt: 0u64,
+        mempool_spent_sum: 0i64,
+        mempool_tx_cnt: 0u64,
+        pending_txs: move pending_txs,
+        pending_is_array: is_array,
+        pending_chain_id: chain_id,
+    }
 }
 
 priv fn archive_get_quiet(arch: btc.bloodbank.BlockArchive, bh: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -315,23 +430,24 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
             }
             let bhash_hex = hash32_display_hex(job.block_hash)
             let btime = match job.block_node { .Some(n) => n.header.time, .None => 0u32 }
-            let out = std.bytes.Bytes.with_capacity(4096u64)
-            out.push_byte(0x5bu8)
-            let wrote = 0u64
+            let pending = Vec.with_capacity<PendingTxMeta>(slices.len())
             for (_, s0, s1) in slices {
                 let sl = raw.view_of()[s0..s1]
                 let cur = btc.wire.Cursor.new()
                 if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
                     let tid = tx.txid()
-                    if wrote > 0u64 { out.push_byte(0x2cu8) }
-                    let tj = esplora_tx_json(tx, hash32_display_hex(tid), job.chain_id, true, job.block_height, bhash_hex, btime, 0i64)
-                    out.push_bytes(std.bytes.of_str(tj).view_of())
-                    wrote = wrote + 1u64
+                    pending.push(PendingTxMeta {
+                        tx: move tx,
+                        txid: tid,
+                        confirmed: true,
+                        block_height: job.block_height,
+                        block_hash_hex: bhash_hex.clone(),
+                        block_time: btime,
+                        fallback_fee: 0i64,
+                    })
                 }
             }
-            out.push_byte(0x5du8)
-            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
-            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+            make_pending_txs_result(job.client_id, job.kind, job.chain_id, true, move pending)
         },
         EsploraDiskKind.TxJson => {
             for (bh, h, btime, tpos) in job.tx_candidates {
@@ -346,17 +462,17 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
                             if got_tid == job.txid {
                                 let cur = btc.wire.Cursor.new()
                                 if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
-                                    let body = esplora_tx_json(
-                                        tx,
-                                        hash32_display_hex(job.txid),
-                                        job.chain_id,
-                                        true,
-                                        h,
-                                        hash32_display_hex(bh),
-                                        btime,
-                                        0i64,
-                                    )
-                                    return make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+                                    let pending = Vec.with_capacity<PendingTxMeta>(1u64)
+                                    pending.push(PendingTxMeta {
+                                        tx: move tx,
+                                        txid: job.txid,
+                                        confirmed: true,
+                                        block_height: h,
+                                        block_hash_hex: hash32_display_hex(bh),
+                                        block_time: btime,
+                                        fallback_fee: 0i64,
+                                    })
+                                    return make_pending_txs_result(job.client_id, job.kind, job.chain_id, false, move pending)
                                 }
                             }
                         }
@@ -364,6 +480,40 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
                 }
             }
             make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Transaction not found"))
+        },
+        EsploraDiskKind.ResolvePrevouts => {
+            let prev_map = Map.new<btc.bloodbank.OutPointKey, btc.wire.TxOut>()
+            for (tid, vout, po) in job.pre_resolved_prevouts {
+                let k = btc.bloodbank.OutPointKey.from_outpoint(btc.wire.OutPoint { txid: tid, vout })
+                let _ = prev_map.insert(k, po.clone())
+            }
+            // Index outputs of transactions already present in `job.pending_txs` (handles same-block parent->child).
+            for ptm in job.pending_txs {
+                for vi in 0u64..ptm.tx.outputs.len() {
+                    let k = btc.bloodbank.OutPointKey.from_outpoint(btc.wire.OutPoint { txid: ptm.txid, vout: vi.to_u32() })
+                    let _ = prev_map.insert(k, ptm.tx.outputs[vi].clone())
+                }
+            }
+            // Read each unique referenced historical block ONCE and extract the needed parent txs.
+            for (bh, pos_list) in job.prevout_blocks {
+                let raw_opt = archive_get_quiet(job.archive, bh)
+                let .Some(raw) = raw_opt else { continue }
+                if (try btc.wire.extract_tx_slices(raw.view_of(), pos_list.view_of())) is .Ok(slices) {
+                    for (_, s0, s1) in slices {
+                        let sl = raw.view_of()[s0..s1]
+                        let cur = btc.wire.Cursor.new()
+                        if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(ptx) {
+                            let ptid = ptx.txid()
+                            for vi in 0u64..ptx.outputs.len() {
+                                let k = btc.bloodbank.OutPointKey.from_outpoint(btc.wire.OutPoint { txid: ptid, vout: vi.to_u32() })
+                                let _ = prev_map.insert(k, ptx.outputs[vi].clone())
+                            }
+                        }
+                    }
+                }
+            }
+            let body = format_pending_txs_with_map(job.pending_txs.view_of(), job.pending_is_array, job.chain_id, prev_map)
+            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
         },
         EsploraDiskKind.TxHex => {
             for (bh, _, _, tpos) in job.tx_candidates {
@@ -464,45 +614,51 @@ pub fn run_esplora_disk_job(job: EsploraDiskJob) -> EsploraDiskResult needs { st
             make_disk_resp(job.client_id, job.kind, http_build_response("404 Not Found", "text/plain", "Transaction not found"))
         },
         EsploraDiskKind.AddrTxsPage => {
-            let out = std.bytes.Bytes.with_capacity(4096u64)
-            out.push_byte(0x5bu8)
-            let wrote = 0u64
+            let pending = Vec.with_capacity<PendingTxMeta>(ESPLORA_PAGE_SIZE)
             // First emit unconfirmed mempool txs (only on page 0 when `start_index == 0`)
             if job.start_index == 0u64 {
                 for (mtx, mtid, mfee) in job.mempool_txs {
-                    if wrote >= ESPLORA_PAGE_SIZE { break }
-                    if wrote > 0u64 { out.push_byte(0x2cu8) }
-                    let tj = esplora_tx_json(mtx, hash32_display_hex(mtid), job.chain_id, false, 0u32, "", 0u32, mfee)
-                    out.push_bytes(std.bytes.of_str(tj).view_of())
-                    wrote = wrote + 1u64
+                    if pending.len() >= ESPLORA_PAGE_SIZE { break }
+                    pending.push(PendingTxMeta {
+                        tx: mtx.clone(),
+                        txid: mtid,
+                        confirmed: false,
+                        block_height: 0u32,
+                        block_hash_hex: "",
+                        block_time: 0u32,
+                        fallback_fee: mfee,
+                    })
                 }
             }
             // Then emit paginated confirmed txs (already sliced to <= 25 txs descending!)
             for (bh, h, btime, pos_list) in job.addr_blocks {
-                if wrote >= ESPLORA_PAGE_SIZE { break }
+                if pending.len() >= ESPLORA_PAGE_SIZE { break }
                 let raw_opt = archive_get_quiet(job.archive, bh)
                 let .Some(raw) = raw_opt else { continue }
                 if (try btc.wire.extract_tx_slices(raw.view_of(), pos_list.view_of())) is .Ok(slices) {
                     let bhash_hex = hash32_display_hex(bh)
                     let si = slices.len()
-                    while si > 0u64 && wrote < ESPLORA_PAGE_SIZE {
+                    while si > 0u64 && pending.len() < ESPLORA_PAGE_SIZE {
                         si = si - 1u64
                         let (_, s0, s1) = slices[si]
                         let sl = raw.view_of()[s0..s1]
                         let cur = btc.wire.Cursor.new()
                         if (try btc.wire.Tx.decode(sl, mut cur)) is .Ok(tx) {
                             let tid = tx.txid()
-                            if wrote > 0u64 { out.push_byte(0x2cu8) }
-                            let tj = esplora_tx_json(tx, hash32_display_hex(tid), job.chain_id, true, h, bhash_hex, btime, 0i64)
-                            out.push_bytes(std.bytes.of_str(tj).view_of())
-                            wrote = wrote + 1u64
+                            pending.push(PendingTxMeta {
+                                tx: move tx,
+                                txid: tid,
+                                confirmed: true,
+                                block_height: h,
+                                block_hash_hex: bhash_hex.clone(),
+                                block_time: btime,
+                                fallback_fee: 0i64,
+                            })
                         }
                     }
                 }
             }
-            out.push_byte(0x5du8)
-            let body = match try std.text.from_utf8(out.into_vec()) { .Ok(s) => s, .Err(_) => "[]" }
-            make_disk_resp(job.client_id, job.kind, http_build_response("200 OK", "application/json", body))
+            make_pending_txs_result(job.client_id, job.kind, job.chain_id, true, move pending)
         },
         EsploraDiskKind.AddrUtxo => {
             let cands = collect_addr_outputs(job)
@@ -793,12 +949,16 @@ pub fn strip_esplora_prefix(path: str) -> (bool, str) {
 }
 
 /// Applies a completed off-loop `EsploraDiskResult` on the main thread (resolving O(1) UTXO
-/// spend checks against `chainstate.utxo` and `mempool.spent_outpoints`).
+/// spend checks against `chainstate.utxo` / `mempool.spent_outpoints` and Phase-2 `vin.prevout`
+/// lookups via `ShIndex` + `BlockArchive`).
 pub fn EsploraServer.apply_disk_result(
     mut s: EsploraServer,
     res: EsploraDiskResult,
+    header_chain: btc.bloodline.HeaderChain,
     chainstate: btc.pulse.ChainState,
     mempool: btc.newblood.Mempool,
+    archive_opt: Option<btc.bloodbank.BlockArchive>,
+    shindex_opt: Option<btc.bloodbank.ShIndex>,
 ) needs { std.sys.Fs } {
     if !res.response_bytes.is_empty() {
         if (res.kind is EsploraDiskKind.MiningRewardStats || res.kind is EsploraDiskKind.MiningPools)
@@ -809,6 +969,108 @@ pub fn EsploraServer.apply_disk_result(
             let _ = s.cached_mining_json.insert(res.addr_str.clone(), res.mining_json_body.clone())
         }
         queue_client_bytes(mut s, res.client_id, res.response_bytes.view_of())
+        return
+    }
+    if !res.pending_txs.is_empty() {
+        let pre_resolved = Vec.new<([u8; 32], u32, btc.wire.TxOut)>()
+        let block_pos_map = Map.new<uint.U256, Vec<u32>>()
+        let seen_prev_tx = Map.new<uint.U256, bool>()
+        let in_page_tx = Map.new<uint.U256, bool>()
+        for ptm in res.pending_txs {
+            let _ = in_page_tx.insert(uint.U256.from_le_bytes(ptm.txid), true)
+        }
+        let tip_h = header_chain.tip_height()
+        for ptm in res.pending_txs {
+            if ptm.tx.is_coinbase() { continue }
+            for inp in ptm.tx.inputs {
+                let ptid = inp.prevout.txid
+                let pkey = uint.U256.from_le_bytes(ptid)
+                if in_page_tx.get_view(pkey) is .Some(_) { continue }
+                if seen_prev_tx.get_view(pkey) is .Some(_) { continue }
+                let _ = seen_prev_tx.insert(pkey, true)
+                if mempool.entries.get_view(pkey) is .Some(me) {
+                    for vi in 0u64..me.tx.outputs.len() {
+                        pre_resolved.push((ptid, vi.to_u32(), me.tx.outputs[vi].clone()))
+                    }
+                    continue
+                }
+                if shindex_opt is .Some(si) {
+                    let cands = si.find_tx_candidates(ptid)
+                    for tp in cands {
+                        if tp.height <= tip_h {
+                            let idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - tp.height)
+                            let bh = header_chain.nodes[idx].hash
+                            let bkey = uint.U256.from_le_bytes(bh)
+                            let pos_u32 = tp.tx_pos.to_u32()
+                            let b_idx = block_pos_map.ensure(bkey, Vec.new<u32>())
+                            block_pos_map.with_value_mut(b_idx, { mut v =>
+                                let dup = false
+                                for x in v { if x == pos_u32 { dup = true; break } }
+                                if !dup { v.push(pos_u32) }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if !block_pos_map.is_empty() && (archive_opt is .Some(arch)) {
+            let pblocks = Vec.with_capacity<([u8; 32], Vec<u32>)>(block_pos_map.len())
+            for (bkey, pos_list) in move block_pos_map.into_entries() {
+                // Sort ascending as required by `extract_tx_slices`.
+                let i = 1u64
+                while i < pos_list.len() {
+                    let cur = pos_list[i]
+                    let j = i
+                    while j > 0u64 && pos_list[j - 1u64] > cur {
+                        pos_list[j] = pos_list[j - 1u64]
+                        j = j - 1u64
+                    }
+                    pos_list[j] = cur
+                    i = i + 1u64
+                }
+                pblocks.push((bkey.to_le_bytes(), move pos_list))
+            }
+            s.pending_disk_jobs.push(EsploraDiskJob {
+                client_id: res.client_id,
+                kind: EsploraDiskKind.ResolvePrevouts,
+                chain_id: res.pending_chain_id,
+                include_extras: false,
+                start_index: 0u64,
+                block_hash: [0u8; 32],
+                block_height: 0u32,
+                block_node: .None,
+                mediantime: 0u32,
+                recent_nodes: Vec.new<(btc.bloodline.HeaderNode, u32)>(),
+                txid: [0u8; 32],
+                tx_candidates: Vec.new<([u8; 32], u32, u32, u16)>(),
+                addr_str: "",
+                addr_spk: Vec.new<u8>(),
+                addr_sh: [0u8; 32],
+                addr_tx_count: 0u64,
+                addr_blocks: Vec.new<([u8; 32], u32, u32, Vec<u32>)>(),
+                mempool_txs: Vec.new<(btc.wire.Tx, [u8; 32], i64)>(),
+                archive: arch.clone(),
+                pending_txs: res.pending_txs.clone(),
+                pending_is_array: res.pending_is_array,
+                prevout_blocks: move pblocks,
+                pre_resolved_prevouts: move pre_resolved,
+            })
+            return
+        }
+        // Fallback when no archive/shindex or all prevouts were already resolved in RAM:
+        let prev_map = Map.new<btc.bloodbank.OutPointKey, btc.wire.TxOut>()
+        for (tid, vout, po) in pre_resolved {
+            let k = btc.bloodbank.OutPointKey.from_outpoint(btc.wire.OutPoint { txid: tid, vout })
+            let _ = prev_map.insert(k, po.clone())
+        }
+        for ptm in res.pending_txs {
+            for vi in 0u64..ptm.tx.outputs.len() {
+                let k = btc.bloodbank.OutPointKey.from_outpoint(btc.wire.OutPoint { txid: ptm.txid, vout: vi.to_u32() })
+                let _ = prev_map.insert(k, ptm.tx.outputs[vi].clone())
+            }
+        }
+        let body = format_pending_txs_with_map(res.pending_txs.view_of(), res.pending_is_array, res.pending_chain_id, prev_map)
+        queue_client_bytes(mut s, res.client_id, http_build_response("200 OK", "application/json", body).view_of())
         return
     }
     match res.kind {
@@ -913,6 +1175,7 @@ pub fn EsploraServer.refresh_caches(
         let out = std.bytes.Bytes.with_capacity(6144u64)
         out.push_byte(0x5bu8)
         let count = if tip_h.to_u64() + 1u64 < 15u64 { tip_h.to_u64() + 1u64 } else { 15u64 }
+        let tip_archive_missed = false
         for i in 0u64..count {
             if i > 0u64 { out.push_byte(0x2cu8) }
             let back = (count - 1u64) - i
@@ -926,6 +1189,7 @@ pub fn EsploraServer.refresh_caches(
                         esplora_block_json_with_pool(node, mtp, tx_cnt, sz, wt, true, fees, reward, pool_n, pool_s)
                     },
                     .None => {
+                        if back == 0u64 { tip_archive_missed = true }
                         let sub = btc.bloodtest.block_subsidy(node.height, 210_000u32)
                         esplora_block_json(node, mtp, 0u64, 80u64, 320u64, true, 0i64, sub)
                     },
@@ -941,7 +1205,9 @@ pub fn EsploraServer.refresh_caches(
         }
         out.push_byte(0x5du8)
         s.cached_recent_blocks = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
-        s.last_blocks_tip_h = tip_h
+        if !tip_archive_missed {
+            s.last_blocks_tip_h = tip_h
+        }
     }
     s.last_cache_ns = now_ns
     s.last_mp_count = mempool.entries.len()
@@ -1056,6 +1322,10 @@ pub fn EsploraServer.push_ws_update(
             }
         }
         return
+    }
+    if is_new_block {
+        // Force-invalidate so TipChanged always rebuilds from the newly archived block.
+        s.last_blocks_tip_h = 0xffff_ffffu32
     }
     s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
     if !has_ws { return }
