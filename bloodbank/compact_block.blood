@@ -716,7 +716,13 @@ pub fn decode_compact_block_to_wire(payload: [u8]) -> Vec<u8> fails { ArchiveErr
             .Ok(x) => x,
             .Err(_) => fail ArchiveError.CorruptBlockFile,
         }
-        out_values.push(decompress_amount(cv))
+        let .Some(val) = decompress_amount_checked(cv) else {
+            fail ArchiveError.CorruptBlockFile
+        }
+        if val > btc.bloodtest.MAX_MONEY.to_u64() {
+            fail ArchiveError.CorruptBlockFile
+        }
+        out_values.push(val)
     }
 
     // 8. Output spk types + deduped 20B / 32B hashes + other spks
