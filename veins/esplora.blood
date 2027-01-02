@@ -542,13 +542,20 @@ priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-@derive(Copy, std.Eq)
+@derive(std.Eq)
 pub struct MempoolStatPoint {
     pub added: u64,
     pub vbytes_per_second: u64,
     pub count: u64,
     pub vsize: u64,
     pub total_fee: i64,
+    pub vsizes_json: str,
+}
+
+priv struct PoolAgg {
+    name: str,
+    count: u64,
+    empty: u64,
 }
 
 pub linear struct EsploraServer {
@@ -566,6 +573,8 @@ pub linear struct EsploraServer {
     pub last_stat_ns: u64,
     pub last_stat_vsize: u64,
     pub current_vbps: u64,
+    pub cached_mining_tip_h: u32,
+    pub cached_mining_json: Map<str, str>,
     pub pending_disk_jobs: Vec<EsploraDiskJob>,
     pub broadcast_txs: Vec<(btc.wire.Tx, [u8; 32])>,
 }
@@ -589,6 +598,8 @@ pub fn EsploraServer.bind(addr: std.sys.SocketAddr) -> EsploraServer needs { std
         last_stat_ns: 0u64,
         last_stat_vsize: 0u64,
         current_vbps: 0u64,
+        cached_mining_tip_h: 0xffff_ffffu32,
+        cached_mining_json: Map.new<str, str>(),
         pending_disk_jobs: Vec.new<EsploraDiskJob>(),
         broadcast_txs: Vec.new<(btc.wire.Tx, [u8; 32])>(),
     }
@@ -610,6 +621,8 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
         last_stat_ns,
         last_stat_vsize,
         current_vbps,
+        cached_mining_tip_h,
+        cached_mining_json,
         pending_disk_jobs,
         broadcast_txs,
     } = move s
@@ -625,6 +638,8 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
     let _ = last_stat_ns
     let _ = last_stat_vsize
     let _ = current_vbps
+    let _ = cached_mining_tip_h
+    let _ = cached_mining_json
     let _ = pending_disk_jobs
     let _ = broadcast_txs
     clients.drain_with { move c => close_esplora_client(move c) }
@@ -826,7 +841,7 @@ pub fn EsploraServer.refresh_caches(
             if s.stats_2h.len() >= 120u64 {
                 let trimmed = Vec.with_capacity<MempoolStatPoint>(120u64)
                 for si in 1u64..s.stats_2h.len() {
-                    trimmed.push(s.stats_2h[si])
+                    trimmed.push(s.stats_2h[si].clone())
                 }
                 s.stats_2h = move trimmed
             }
@@ -836,6 +851,7 @@ pub fn EsploraServer.refresh_caches(
                 count: cnt,
                 vsize: vs,
                 total_fee: tf,
+                vsizes_json: esplora_mempool_vsizes_39_json(mempool),
             })
             s.last_stat_ns = now_ns
             s.last_stat_vsize = mempool.admitted_vsize_total
@@ -853,7 +869,7 @@ priv fn esplora_stats_2h_json(s: EsploraServer, mempool: btc.newblood.Mempool, n
         i = i - 1u64
         let pt = s.stats_2h[i]
         if wrote > 0u64 { out.push_byte(0x2cu8) }
-        let it = "{\"added\":${pt.added},\"vbytes_per_second\":${pt.vbytes_per_second},\"count\":${pt.count},\"vsize\":${pt.vsize},\"total_fee\":${pt.total_fee}}"
+        let it = "{\"added\":${pt.added},\"vbytes_per_second\":${pt.vbytes_per_second},\"count\":${pt.count},\"vsize\":${pt.vsize},\"total_fee\":${pt.total_fee},\"vsizes\":${pt.vsizes_json}}"
         out.push_bytes(std.bytes.of_str(it).view_of())
         wrote = wrote + 1u64
     }
@@ -861,7 +877,8 @@ priv fn esplora_stats_2h_json(s: EsploraServer, mempool: btc.newblood.Mempool, n
         let cnt = mempool.entries.len()
         let vs = mempool.total_vsize
         let tf = mempool.total_fee
-        let it = "{\"added\":$now_unix,\"vbytes_per_second\":${s.current_vbps},\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}"
+        let vsizes_j = esplora_mempool_vsizes_39_json(mempool)
+        let it = "{\"added\":$now_unix,\"vbytes_per_second\":${s.current_vbps},\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf,\"vsizes\":$vsizes_j}"
         out.push_bytes(std.bytes.of_str(it).view_of())
     }
     out.push_byte(0x5du8)
@@ -903,7 +920,7 @@ pub fn EsploraServer.push_ws_update(
             if dt_s >= 60u64 {
                 if s.stats_2h.len() >= 120u64 {
                     let trimmed = Vec.with_capacity<MempoolStatPoint>(120u64)
-                    for si in 1u64..s.stats_2h.len() { trimmed.push(s.stats_2h[si]) }
+                    for si in 1u64..s.stats_2h.len() { trimmed.push(s.stats_2h[si].clone()) }
                     s.stats_2h = move trimmed
                 }
                 s.stats_2h.push(MempoolStatPoint {
@@ -912,6 +929,7 @@ pub fn EsploraServer.push_ws_update(
                     count: mempool.entries.len(),
                     vsize: mempool.total_vsize,
                     total_fee: mempool.total_fee,
+                    vsizes_json: esplora_mempool_vsizes_39_json(mempool),
                 })
                 s.last_stat_ns = now_ns
                 s.last_stat_vsize = mempool.admitted_vsize_total
@@ -1248,6 +1266,130 @@ pub fn EsploraServer.handle_http_request(
                 90u64
             }
             let body = esplora_mining_hashrate_json(header_chain, max_d)
+            queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+            return
+        }
+        if sub_m == "reward-stats" && segs.len() >= 4u64 {
+            let req_n = try { std.num.parse_u64(segs[3u64])? } catch { _ => 144u64 }
+            let n_blks = if req_n == 0u64 { 1u64 } else if req_n > 2016u64 { 2016u64 } else { req_n }
+            let tip_h = header_chain.tip_height()
+            if s.cached_mining_tip_h != tip_h {
+                s.cached_mining_json.clear()
+                s.cached_mining_tip_h = tip_h
+            }
+            let ckey = "reward:$n_blks"
+            let body = match s.cached_mining_json.get_view(ckey) {
+                .Some(cv) => cv.to_owned(),
+                .None => {
+                    let count = if tip_h.to_u64() + 1u64 < n_blks { tip_h.to_u64() + 1u64 } else { n_blks }
+                    let start_h = tip_h - (count - 1u64).to_u32()
+                    let total_reward = 0i64
+                    let total_fee = 0i64
+                    let total_tx = 0u64
+                    for back in 0u64..count {
+                        let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
+                        let node = header_chain.nodes[idx]
+                        if archive_opt is .Some(arch) {
+                            if archive_get_quiet(arch, node.hash) is .Some(raw) {
+                                let (tx_cnt, _, _, fees, reward, _, _) = quick_block_metrics(raw.view_of(), node.height)
+                                total_tx = total_tx + tx_cnt
+                                total_fee = total_fee + fees
+                                total_reward = total_reward + reward
+                            } else {
+                                total_reward = total_reward + btc.bloodtest.block_subsidy(node.height, 210_000u32)
+                            }
+                        } else {
+                            total_reward = total_reward + btc.bloodtest.block_subsidy(node.height, 210_000u32)
+                        }
+                    }
+                    let j = "{\"startBlock\":$start_h,\"endBlock\":$tip_h,\"totalReward\":\"$total_reward\",\"totalFee\":\"$total_fee\",\"totalTx\":\"$total_tx\"}"
+                    let _ = s.cached_mining_json.insert(ckey, j.clone())
+                    j
+                },
+            }
+            queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+            return
+        }
+        if sub_m == "pools" {
+            let period_s = if segs.len() >= 4u64 && segs[3u64].len > 0u64 { segs[3u64] } else { "24h" }
+            let n_blks = if period_s == "24h" { 144u64 }
+                else if period_s == "3d" { 432u64 }
+                else if period_s == "1w" { 1008u64 }
+                else if period_s == "1m" { 2016u64 }
+                else { 144u64 }
+            let tip_h = header_chain.tip_height()
+            if s.cached_mining_tip_h != tip_h {
+                s.cached_mining_json.clear()
+                s.cached_mining_tip_h = tip_h
+            }
+            let ckey = "pools:$period_s"
+            let body = match s.cached_mining_json.get_view(ckey) {
+                .Some(cv) => cv.to_owned(),
+                .None => {
+                    let count = if tip_h.to_u64() + 1u64 < n_blks { tip_h.to_u64() + 1u64 } else { n_blks }
+                    let pool_map = Map.new<str, PoolAgg>()
+                    for back in 0u64..count {
+                        let idx = header_chain.ancestor_idx(header_chain.best_idx, back.to_u32())
+                        let node = header_chain.nodes[idx]
+                        let (pname, pslug, is_empty) = if archive_opt is .Some(arch) {
+                            if archive_get_quiet(arch, node.hash) is .Some(raw) {
+                                let (tx_cnt, _, _, _, _, pn, ps) = quick_block_metrics(raw.view_of(), node.height)
+                                (pn, ps, tx_cnt <= 1u64)
+                            } else {
+                                ("Unknown", "unknown", false)
+                            }
+                        } else {
+                            ("Unknown", "unknown", false)
+                        }
+                        let emp_add = if is_empty { 1u64 } else { 0u64 }
+                        if !pool_map.modify(pslug, { mut entry =>
+                            entry.count = entry.count + 1u64
+                            entry.empty = entry.empty + emp_add
+                        }) {
+                            let _ = pool_map.insert(pslug, PoolAgg { name: pname, count: 1u64, empty: emp_add })
+                        }
+                    }
+                    let rows = Vec.new<(str, str, u64, u64)>()
+                    for (sl, val) in move pool_map.into_entries() {
+                        rows.push((sl, val.name, val.count, val.empty))
+                    }
+                    // Insertion sort descending by blockCount
+                    let ri = 1u64
+                    while ri < rows.len() {
+                        let cur = rows[ri].clone()
+                        let (_, _, cur_c, _) = cur
+                        let rj = ri
+                        while rj > 0u64 {
+                            let (_, _, prev_c, _) = rows[rj - 1u64]
+                            if prev_c < cur_c {
+                                rows[rj] = rows[rj - 1u64].clone()
+                                rj = rj - 1u64
+                            } else {
+                                break
+                            }
+                        }
+                        rows[rj] = move cur
+                        ri = ri + 1u64
+                    }
+                    let tip_node = header_chain.nodes[header_chain.best_idx]
+                    let diff = bits_to_difficulty_f64(tip_node.header.bits)
+                    let est_hr = diff * 4294967296.0 / 600.0
+                    let out = std.bytes.Bytes.with_capacity(2048u64)
+                    out.push_bytes(std.bytes.of_str("{\"pools\":[").view_of())
+                    for pi in 0u64..rows.len() {
+                        if pi > 0u64 { out.push_byte(0x2cu8) }
+                        let (sl, nm, cnt, emp) = rows[pi]
+                        let pid = pi + 1u64
+                        let it = "{\"poolId\":$pid,\"name\":\"$nm\",\"slug\":\"$sl\",\"link\":\"\",\"blockCount\":$cnt,\"rank\":$pid,\"emptyBlocks\":$emp,\"poolUniqueId\":$pid}"
+                        out.push_bytes(std.bytes.of_str(it).view_of())
+                    }
+                    let tail = "],\"blockCount\":$count,\"lastEstimatedHashrate\":$est_hr}"
+                    out.push_bytes(std.bytes.of_str(tail).view_of())
+                    let j = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "{\"pools\":[],\"blockCount\":0,\"lastEstimatedHashrate\":0}" }
+                    let _ = s.cached_mining_json.insert(ckey, j.clone())
+                    j
+                },
+            }
             queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
             return
         }

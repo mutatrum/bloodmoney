@@ -495,6 +495,23 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
         let gog_txt = (try std.text.from_utf8(gpay)).unwrap_or("")
         assert std.text.contains(gog_txt, "\"projected-block-transactions\":")
         assert std.text.contains(gog_txt, "\"blockTransactions\":[")
+
+        // 13. Statistics 39-tier vsizes + Mining reward-stats & pools
+        let r_st = http_exchange(listen_addr, "GET /api/v1/statistics/2h HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 90u64)?
+        assert std.text.contains(http_body_of(r_st), "\"vsizes\":[")
+
+        let r_rw = http_exchange(listen_addr, "GET /api/v1/mining/reward-stats/10 HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 91u64)?
+        let rw_body = http_body_of(r_rw)
+        assert std.text.contains(rw_body, "\"startBlock\":0")
+        assert std.text.contains(rw_body, "\"endBlock\":3")
+        assert std.text.contains(rw_body, "\"totalReward\":")
+        assert std.text.contains(rw_body, "\"totalTx\":")
+
+        let r_pl = http_exchange(listen_addr, "GET /api/v1/mining/pools/24h HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 92u64)?
+        let pl_body = http_body_of(r_pl)
+        assert std.text.contains(pl_body, "\"pools\":[")
+        assert std.text.contains(pl_body, "\"blockCount\":4")
+        assert std.text.contains(pl_body, "\"lastEstimatedHashrate\":")
     }
 }
 
