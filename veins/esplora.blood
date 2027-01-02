@@ -820,12 +820,8 @@ pub fn EsploraServer.refresh_caches(
         s.current_vbps = if dt_s > 0u64 { dv / dt_s } else { 0u64 }
         if dt_s >= 60u64 {
             let cnt = mempool.entries.len()
-            let vs = 0u64
-            let tf = 0i64
-            for (_, me) in mempool.entries.entries() {
-                vs = vs + me.vsize
-                tf = tf + me.fee
-            }
+            let vs = mempool.total_vsize
+            let tf = mempool.total_fee
             let added_ts = now_unix
             if s.stats_2h.len() >= 120u64 {
                 let trimmed = Vec.with_capacity<MempoolStatPoint>(120u64)
@@ -863,12 +859,8 @@ priv fn esplora_stats_2h_json(s: EsploraServer, mempool: btc.newblood.Mempool, n
     }
     if wrote == 0u64 {
         let cnt = mempool.entries.len()
-        let vs = 0u64
-        let tf = 0i64
-        for (_, me) in mempool.entries.entries() {
-            vs = vs + me.vsize
-            tf = tf + me.fee
-        }
+        let vs = mempool.total_vsize
+        let tf = mempool.total_fee
         let it = "{\"added\":$now_unix,\"vbytes_per_second\":${s.current_vbps},\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}"
         out.push_bytes(std.bytes.of_str(it).view_of())
     }
@@ -891,7 +883,6 @@ pub fn EsploraServer.push_ws_update(
     now_ns: u64,
     is_new_block: bool,
 ) needs { std.sys.Fs } {
-    s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
     let has_ws = false
     for i in 0u64..s.clients.len() {
         if s.clients[i].alive && s.clients[i].is_ws {
@@ -899,6 +890,36 @@ pub fn EsploraServer.push_ws_update(
             break
         }
     }
+    if !has_ws && !is_new_block {
+        // Still record the O(1) 2h mempool stats ring point (1/min), but skip rebuilding
+        // `cached_mempool_blocks` when zero WebSocket clients are connected.
+        if s.last_stat_ns == 0u64 {
+            s.last_stat_ns = now_ns
+            s.last_stat_vsize = mempool.admitted_vsize_total
+        } else if now_ns > s.last_stat_ns && (now_ns - s.last_stat_ns) >= 10_000_000_000u64 {
+            let dt_s = (now_ns - s.last_stat_ns) / 1_000_000_000u64
+            let dv = mempool.admitted_vsize_total.saturating_sub(s.last_stat_vsize)
+            s.current_vbps = if dt_s > 0u64 { dv / dt_s } else { 0u64 }
+            if dt_s >= 60u64 {
+                if s.stats_2h.len() >= 120u64 {
+                    let trimmed = Vec.with_capacity<MempoolStatPoint>(120u64)
+                    for si in 1u64..s.stats_2h.len() { trimmed.push(s.stats_2h[si]) }
+                    s.stats_2h = move trimmed
+                }
+                s.stats_2h.push(MempoolStatPoint {
+                    added: now_unix,
+                    vbytes_per_second: s.current_vbps,
+                    count: mempool.entries.len(),
+                    vsize: mempool.total_vsize,
+                    total_fee: mempool.total_fee,
+                })
+                s.last_stat_ns = now_ns
+                s.last_stat_vsize = mempool.admitted_vsize_total
+            }
+        }
+        return
+    }
+    s.refresh_caches(header_chain, mempool, archive_opt, now_unix, now_ns)
     if !has_ws { return }
     let snap = if is_new_block {
         esplora_ws_new_block_json(header_chain, mempool, now_unix, s.cached_tip_block, s.cached_mempool_blocks)
@@ -1178,8 +1199,7 @@ pub fn EsploraServer.handle_http_request(
         let tip_h = header_chain.tip_height()
         let th = hash32_display_hex(header_chain.nodes[header_chain.best_idx].hash)
         let mp_cnt = mempool.entries.len()
-        let mp_vsize = 0u64
-        for (_, me) in mempool.entries.entries() { mp_vsize = mp_vsize + me.vsize }
+        let mp_vsize = mempool.total_vsize
         let clients_n = s.clients.len()
         let st = "{\"tip_height\":$tip_h,\"tip_hash\":\"$th\",\"mempool_count\":$mp_cnt,\"mempool_vsize\":$mp_vsize,\"clients\":$clients_n}"
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", st).view_of())

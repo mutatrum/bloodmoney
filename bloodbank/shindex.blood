@@ -1,9 +1,10 @@
-/// Unified disk-backed two-tier Electrum scripthash & transaction index (`btc.bloodbank`, `SHSEG003`):
+/// Unified disk-backed two-tier Electrum scripthash & transaction index (`btc.bloodbank`, `SHSEG004`):
 /// - `block_spans.bin`: strictly append-only 12-byte per-block spans `(height, first_tx_num, tx_count)`
 ///   (~11 MB for 982k mainnet blocks, replacing `tx_locs.bin` completely). Given any `tx_num`, a 20ns
 ///   binary search yields `(height, tx_pos)` and works seamlessly with Zstd-compressed `BlockArchive`.
-/// - Cold tier (`shseg_NNNN.bin`, `SHSEG003`): immutable 64-partition dense open-addressing hash
-///   segments (`tx_by_id`: 12B slots; `sh_to_txs`: 24B 96-bit slots + delta-varint postings).
+/// - Cold tier (`shseg_NNNN.bin`, `SHSEG004`): immutable 64-partition radix-bucketed sorted arrays
+///   (`tx_by_id`: 12B records; `sh_to_txs`: 20B 96-bit records with inline 1-2 tx postings + external
+///   delta-varint postings for 3+ txs; backward-compatible reader for legacy `SHSEG003`).
 ///   * Constant-RAM streaming size-tiered compaction processes 1/64th of the keyspace at a time
 ///     (never loading full segment files into RAM), keeping peak RAM < ~200 MB even at 1.15B txs.
 /// - Hot tier: bounded in-RAM `Map`s flushed automatically every `hot_limit` txs (sized from the
@@ -11,7 +12,6 @@
 namespace btc.bloodbank;
 
 priv const SH_META_MAGIC: [u8; 8] = [0x53u8, 0x48u8, 0x49u8, 0x44u8, 0x58u8, 0x30u8, 0x30u8, 0x36u8] // "SHIDX006"
-priv const SH_SEG_MAGIC: [u8; 8] = [0x53u8, 0x48u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x33u8] // legacy "SHSEG003"
 priv const SH_SEG_MAGIC_V4: [u8; 8] = [0x53u8, 0x48u8, 0x53u8, 0x45u8, 0x47u8, 0x30u8, 0x30u8, 0x34u8] // "SHSEG004"
 priv const SH_NUM_PARTS: u64 = 64u64
 priv const SH_SEG_FIXED_HDR: u64 = 32u64 // magic(8) + min_tn(4) + max_tn(4) + tx_dir_off(8) + sh_dir_off(8)
@@ -49,7 +49,7 @@ pub struct TxPos {
     pub tx_pos: u16,
 }
 
-/// Metadata for one immutable 64-partition `SHSEG003` cold segment on disk (`shseg_NNNN.bin`).
+/// Metadata for one immutable 64-partition `SHSEG004` cold segment on disk (`shseg_NNNN.bin`).
 @derive(Copy, std.Eq, std.Show)
 pub struct ShColdSeg {
     pub id: u32,
@@ -104,16 +104,6 @@ priv fn sh_meta_path(dir: str) -> str { "$dir/SH_META" }
 priv fn block_spans_path(dir: str) -> str { "$dir/block_spans.bin" }
 priv fn sh_seg_path(dir: str, id: u32) -> str { "$dir/shseg_${id}.bin" }
 priv fn sh_seg_tmp_path(dir: str, id: u32) -> str { "$dir/shseg_${id}.bin.tmp" }
-
-priv fn dense_pow2_slots(entries: u64, min_slots: u64) -> u64 {
-    if entries == 0u64 { return 0u64 }
-    let target = (entries * 4u64) / 3u64 + 1u64
-    let s = min_slots
-    while s < target {
-        s = s * 2u64
-    }
-    s
-}
 
 priv fn hash_k12_slot(k: uint.U256, mask: u64) -> u64 {
     let raw = k.to_le_bytes()
@@ -457,19 +447,19 @@ priv fn write_tx_partition(
     part_tx: Map<u64, Vec<u32>>,
 ) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let total = 0u64
-    for (_, tns) in part_tx.entries() {
+    part_tx.for_each({ _, tns =>
         total = total + tns.len()
-    }
+    })
     if total == 0u64 { return (0u64, 0u64, cursor) }
 
     let bbits = choose_sh_bucket_bits(total)
     let nbuckets = 1u64 << bbits
     let counts = Vec.with_capacity<u32>(nbuckets)
     for _ in 0u64..nbuckets { counts.push(0u32) }
-    for (p8, tns) in part_tx.entries() {
+    part_tx.for_each({ p8, tns =>
         let b = bucket_of_lo64(p8, bbits)
         counts[b] = counts[b] + tns.len().to_u32()
-    }
+    })
     let offsets = Vec.with_capacity<u32>(nbuckets + 1u64)
     let wpos = Vec.with_capacity<u32>(nbuckets)
     let acc = 0u32
@@ -486,7 +476,7 @@ priv fn write_tx_partition(
         keys.push(0u64)
         vals.push(0u32)
     }
-    for (p8, tns) in part_tx.entries() {
+    part_tx.for_each({ p8, tns =>
         let b = bucket_of_lo64(p8, bbits)
         for tnum in tns {
             let dst = wpos[b].to_u64()
@@ -494,7 +484,7 @@ priv fn write_tx_partition(
             keys[dst] = p8
             vals[dst] = tnum
         }
-    }
+    })
 
     // Insertion-sort each small bucket ascending by `(p8, tx_num)`.
     for b in 0u64..nbuckets {
@@ -547,21 +537,22 @@ priv fn write_sh_partition(
     part_sh: Map<uint.U256, Vec<u32>>,
 ) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let total = 0u64
-    for (_, tns) in part_sh.entries() {
+    part_sh.for_each({ _, tns =>
         if !tns.is_empty() { total = total + 1u64 }
-    }
+    })
     if total == 0u64 { return (0u64, 0u64, cursor) }
 
     let bbits = choose_sh_bucket_bits(total)
     let nbuckets = 1u64 << bbits
     let counts = Vec.with_capacity<u32>(nbuckets)
     for _ in 0u64..nbuckets { counts.push(0u32) }
-    for (k12, tns) in part_sh.entries() {
-        if tns.is_empty() { continue }
-        let (lo64, _) = k12_lo64_hi32(k12)
-        let b = bucket_of_lo64(lo64, bbits)
-        counts[b] = counts[b] + 1u32
-    }
+    part_sh.for_each({ k12, tns =>
+        if !tns.is_empty() {
+            let (lo64, _) = k12_lo64_hi32(k12)
+            let b = bucket_of_lo64(lo64, bbits)
+            counts[b] = counts[b] + 1u32
+        }
+    })
     let offsets = Vec.with_capacity<u32>(nbuckets + 1u64)
     let wpos = Vec.with_capacity<u32>(nbuckets)
     let acc = 0u32
@@ -582,26 +573,27 @@ priv fn write_sh_partition(
     }
 
     let postings = std.bytes.Bytes.new()
-    for (k12, tns) in part_sh.entries() {
-        if tns.is_empty() { continue }
-        let (lo64, hi32) = k12_lo64_hi32(k12)
-        let payload: u64 = if tns.len() == 1u64 && tns[0u64] <= SH_V4_MAX_INLINE_TX {
-            tns[0u64].to_u64()
-        } else if tns.len() == 2u64 && tns[0u64] <= SH_V4_MAX_INLINE_TX && tns[1u64] < 0xffff_ffffu32 {
-            tns[0u64].to_u64() | ((tns[1u64].to_u64() + 1u64) << 31u64)
-        } else {
-            let rel_off = postings.len()
-            encode_delta_postings(mut postings, tns.view_of())
-            let blen = postings.len() - rel_off
-            SH_V4_EXT_FLAG | ((rel_off & 0x0000_007f_ffff_ffffu64) << 24u64) | (blen & 0x00ff_ffffu64)
+    part_sh.for_each({ k12, tns =>
+        if !tns.is_empty() {
+            let (lo64, hi32) = k12_lo64_hi32(k12)
+            let payload: u64 = if tns.len() == 1u64 && tns[0u64] <= SH_V4_MAX_INLINE_TX {
+                tns[0u64].to_u64()
+            } else if tns.len() == 2u64 && tns[0u64] <= SH_V4_MAX_INLINE_TX && tns[1u64] < 0xffff_ffffu32 {
+                tns[0u64].to_u64() | ((tns[1u64].to_u64() + 1u64) << 31u64)
+            } else {
+                let rel_off = postings.len()
+                encode_delta_postings(mut postings, tns.view_of())
+                let blen = postings.len() - rel_off
+                SH_V4_EXT_FLAG | ((rel_off & 0x0000_007f_ffff_ffffu64) << 24u64) | (blen & 0x00ff_ffffu64)
+            }
+            let b = bucket_of_lo64(lo64, bbits)
+            let dst = wpos[b].to_u64()
+            wpos[b] = wpos[b] + 1u32
+            klo[dst] = lo64
+            khi[dst] = hi32
+            payloads[dst] = payload
         }
-        let b = bucket_of_lo64(lo64, bbits)
-        let dst = wpos[b].to_u64()
-        wpos[b] = wpos[b] + 1u32
-        klo[dst] = lo64
-        khi[dst] = hi32
-        payloads[dst] = payload
-    }
+    })
 
     // Insertion-sort each small bucket ascending by `(lo64, hi32)`.
     for b in 0u64..nbuckets {
@@ -679,14 +671,14 @@ priv fn build_seg_header(
     hdr
 }
 
-/// Flushes in-RAM `hot` maps into a new 64-partition `SHSEG003` cold segment.
+/// Flushes in-RAM `hot` maps into a new 64-partition `SHSEG004` cold segment (zero-clone move).
 priv fn write_sh_cold_segment_from_hot(
     dir: str,
     seg_id: u32,
     min_tx_num: u32,
     max_tx_num_excl: u32,
-    tx_by_p8: Map<u64, Vec<u32>>,
-    sh_to_txs: Map<uint.U256, Vec<u32>>,
+    move tx_by_p8: Map<u64, Vec<u32>>,
+    move sh_to_txs: Map<uint.U256, Vec<u32>>,
 ) -> ShColdSeg needs { std.sys.Fs } fails { std.sys.IoError } {
     let tx_parts = Vec.with_capacity<Map<u64, Vec<u32>>>(SH_NUM_PARTS)
     let sh_parts = Vec.with_capacity<Map<uint.U256, Vec<u32>>>(SH_NUM_PARTS)
@@ -694,11 +686,11 @@ priv fn write_sh_cold_segment_from_hot(
         tx_parts.push(Map.new<u64, Vec<u32>>())
         sh_parts.push(Map.new<uint.U256, Vec<u32>>())
     }
-    for (p8, tns) in tx_by_p8.entries() {
-        let _ = tx_parts[part_of_p8(p8)].insert(p8, tns.clone())
+    for (p8, tns) in move tx_by_p8.into_entries() {
+        let _ = tx_parts[part_of_p8(p8)].insert(p8, move tns)
     }
-    for (k12, tns) in sh_to_txs.entries() {
-        let _ = sh_parts[part_of_k12(k12)].insert(k12, tns.clone())
+    for (k12, tns) in move sh_to_txs.into_entries() {
+        let _ = sh_parts[part_of_k12(k12)].insert(k12, move tns)
     }
 
     let tmp_p = sh_seg_tmp_path(dir, seg_id)
@@ -905,25 +897,31 @@ priv fn cold_seg_find_sh_entry(
     .None
 }
 
-/// Flushes the in-RAM hot tier into a new immutable 64-partition `SHSEG003` cold segment
+/// Flushes the in-RAM hot tier into a new immutable 64-partition `SHSEG004` cold segment
 /// and writes `SH_META` without blocking on cold-segment compaction.
 pub fn ShIndex.flush_hot_only(mut idx: ShIndex) needs { std.sys.Fs } fails { std.sys.IoError } {
     if idx.hot_tx_count > 0u64 {
         let seg_id = idx.next_seg_id
         idx.next_seg_id = idx.next_seg_id + 1u32
+        let tx_cap = if idx.hot_tx_by_p8.len() > 1024u64 { idx.hot_tx_by_p8.len() } else { 0u64 }
+        let sh_cap = if idx.hot_sh_to_txs.len() > 1024u64 { idx.hot_sh_to_txs.len() } else { 0u64 }
+        let old_tx = std.mem.replace(mut idx.hot_tx_by_p8, Map.new<u64, Vec<u32>>())
+        let old_sh = std.mem.replace(mut idx.hot_sh_to_txs, Map.new<uint.U256, Vec<u32>>())
         let seg = write_sh_cold_segment_from_hot(
             idx.dir,
             seg_id,
             idx.hot_min_tx_num,
             idx.next_tx_num,
-            idx.hot_tx_by_p8,
-            idx.hot_sh_to_txs,
+            move old_tx,
+            move old_sh,
         )?
         idx.cold_segs.push(seg)
-        let tx_cap = if idx.hot_tx_by_p8.len() > 1024u64 { idx.hot_tx_by_p8.len() } else { 0u64 }
-        let sh_cap = if idx.hot_sh_to_txs.len() > 1024u64 { idx.hot_sh_to_txs.len() } else { 0u64 }
-        idx.hot_tx_by_p8 = Map.with_capacity<u64, Vec<u32>>(tx_cap)
-        idx.hot_sh_to_txs = Map.with_capacity<uint.U256, Vec<u32>>(sh_cap)
+        if tx_cap > 0u64 {
+            idx.hot_tx_by_p8 = Map.with_capacity<u64, Vec<u32>>(tx_cap)
+        }
+        if sh_cap > 0u64 {
+            idx.hot_sh_to_txs = Map.with_capacity<uint.U256, Vec<u32>>(sh_cap)
+        }
         idx.hot_min_tx_num = idx.next_tx_num
         idx.hot_tx_count = 0u64
         write_sh_meta(idx)?
@@ -2001,8 +1999,9 @@ pub fn ShIndex.disconnect_from_height(
 
     idx.orphaned_ranges.push((first_orphan, idx.next_tx_num))
 
+    let old_hot_tx = std.mem.replace(mut idx.hot_tx_by_p8, Map.new<u64, Vec<u32>>())
     let new_hot_tx = Map.new<u64, Vec<u32>>()
-    for (p8, tns) in idx.hot_tx_by_p8.entries() {
+    for (p8, tns) in move old_hot_tx.into_entries() {
         let kept = Vec.new<u32>()
         for tn in tns {
             if !is_orphaned(idx.orphaned_ranges.view_of(), tn) {
@@ -2015,8 +2014,9 @@ pub fn ShIndex.disconnect_from_height(
     }
     idx.hot_tx_by_p8 = move new_hot_tx
 
+    let old_hot_sh = std.mem.replace(mut idx.hot_sh_to_txs, Map.new<uint.U256, Vec<u32>>())
     let new_hot_sh = Map.new<uint.U256, Vec<u32>>()
-    for (k12, tnums) in idx.hot_sh_to_txs.entries() {
+    for (k12, tnums) in move old_hot_sh.into_entries() {
         let kept = Vec.new<u32>()
         for tn in tnums {
             if !is_orphaned(idx.orphaned_ranges.view_of(), tn) {

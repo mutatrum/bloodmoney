@@ -787,40 +787,6 @@ pub fn follow_tip_on_fds_full(
         if ShutdownSignal.requested() is .Some(sig) {
             log_ts_line("[live] received $sig; flushing UTXO state, headers, and mempool.dat...")?
             sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
-            while !pending_sh_compact.is_empty() {
-                match try pending_sh_compact.pop_linear() {
-                    .Ok(t) => { let _ = t.join() },
-                    .Err(_) => break,
-                }
-            }
-            while !pending_utxo_compact.is_empty() {
-                match try pending_utxo_compact.pop_linear() {
-                    .Ok(t) => {
-                        if std.tasks.Task.join_ok(move t) is .Some(.Ok(cr)) {
-                            let _ = try { chainstate.apply_compaction(cr)?; true } catch { _ => false }
-                        }
-                    },
-                    .Err(_) => break,
-                }
-            }
-            let _ = try {
-                let _ = chainstate.flush_defer_compact()?
-                true
-            } catch {
-                _ => false,
-            }
-            if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
-                let _ = try { si.flush_hot_only()?; true } catch { std.sys.IoError { .. } => false }
-                shindex_opt = .Some(move si)
-            }
-            if cfg.headers_path != "" {
-                let _ = try {
-                    header_chain.save_to_file(cfg.headers_path)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-            }
             break
         }
         if cfg.max_tip_updates > 0u64 && tip_updates >= cfg.max_tip_updates {
@@ -1052,7 +1018,23 @@ pub fn follow_tip_on_fds_full(
                             }
                             for sh in t { all_touched.push(sh) }
                         }
-                        chainstate.flush()?
+                        if pending_utxo_compact.is_empty() {
+                            if chainstate.flush_defer_compact()? is .Some(ujob) {
+                                utxo_compact_done.store(0u64, std.sync.Ordering.Release)
+                                let _ = utxo_compact_work_ch.send(move ujob)
+                                let utask = fork {
+                                    let r: Option<Result<btc.bloodbank.CompactionResult, btc.bloodbank.CompactionError>> = match try utxo_compact_work_ch.recv() {
+                                        .Ok(cj) => .Some(btc.bloodbank.run_compaction_job_bg(cj)),
+                                        .Err(_) => .None,
+                                    }
+                                    utxo_compact_done.store(1u64, std.sync.Ordering.Release)
+                                    r
+                                }
+                                pending_utxo_compact.push_linear(move utask)
+                            }
+                        } else {
+                            let _ = chainstate.flush_defer_compact()?
+                        }
                         notify_electrum_if_some(
                             mut electrum_opt,
                             header_chain,
@@ -1062,6 +1044,8 @@ pub fn follow_tip_on_fds_full(
                             shindex_opt,
                             all_touched.view_of(),
                         )
+                        let reorg_now_u = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                        notify_esplora_if_some(mut esplora_opt, header_chain, mempool, archive_opt, reorg_now_u, std.sys.Clock.now())
                         let tip_hex = btc.wire.hash_to_display_hex(chainstate.tip_hash)
                         log_ts_quiet("[live] REORG fork=$fork_h -> tip=${chainstate.tip_height} hash=$tip_hex connected=${branch.len()} mempool=${mempool.len()} peers=$alive_count")
                         blocks_connected = blocks_connected + branch.len()
@@ -1396,11 +1380,11 @@ pub fn follow_tip_on_fds_full(
             if !on_demand_pending.is_empty() {
                 let now_od = std.sys.Clock.now()
                 let expired = Vec.new<uint.U256>()
-                for (ok, ov) in on_demand_pending.entries() {
+                on_demand_pending.for_each({ ok, ov =>
                     if now_od >= ov.sent_ns + ON_DEMAND_TIMEOUT_NS {
                         expired.push(ok)
                     }
-                }
+                })
                 let tip_h = header_chain.tip_height()
                 for ek in expired {
                     if on_demand_pending.remove(ek) is .Some(od) {
@@ -2063,8 +2047,45 @@ pub fn follow_tip_on_fds_full(
             }
         }
     }
-    }
 
+    // Always join in-flight background compactions and flush state on any loop exit
+    // (shutdown signal, max_tip_updates, or all peers disconnected).
+    sh_compact_cancel.store(1u64, std.sync.Ordering.Release)
+    while !pending_sh_compact.is_empty() {
+        match try pending_sh_compact.pop_linear() {
+            .Ok(t) => { let _ = t.join() },
+            .Err(_) => break,
+        }
+    }
+    while !pending_utxo_compact.is_empty() {
+        match try pending_utxo_compact.pop_linear() {
+            .Ok(t) => {
+                if std.tasks.Task.join_ok(move t) is .Some(.Ok(cr)) {
+                    let _ = try { chainstate.apply_compaction(cr)?; true } catch { _ => false }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    }
+    let _ = try {
+        let _ = chainstate.flush_defer_compact()?
+        true
+    } catch {
+        _ => false,
+    }
+    if std.mem.replace(mut shindex_opt, .None) is .Some(si) {
+        let _ = try { si.flush_hot_only()?; true } catch { std.sys.IoError { .. } => false }
+        shindex_opt = .Some(move si)
+    }
+    if cfg.headers_path != "" {
+        let _ = try {
+            header_chain.save_to_file(cfg.headers_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
     if cfg.mempool_path != "" {
         let _ = try {
             mempool.save_to_file(cfg.mempool_path)?
@@ -2118,6 +2139,7 @@ pub fn follow_tip_multi_addrs_full(
     let total_hdrs = 0u64
     let total_txs_acc = 0u64
     let total_txs_srv = 0u64
+    let total_compact = 0u64
 
     loop {
         if ShutdownSignal.requested() is .Some(_) { break }
@@ -2161,6 +2183,7 @@ pub fn follow_tip_multi_addrs_full(
         total_hdrs = total_hdrs + st.headers_served
         total_txs_acc = total_txs_acc + st.txs_accepted
         total_txs_srv = total_txs_srv + st.txs_served
+        total_compact = total_compact + st.compact_blocks_reconstructed
         if cfg.max_tip_updates > 0u64 {
             break
         }
@@ -2174,6 +2197,7 @@ pub fn follow_tip_multi_addrs_full(
         headers_served: total_hdrs,
         txs_accepted: total_txs_acc,
         txs_served: total_txs_srv,
+        compact_blocks_reconstructed: total_compact,
         tip_height: chainstate.tip_height,
     }
 }

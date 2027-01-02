@@ -328,7 +328,7 @@ pub fn begin_compact_reconstruct(
     //    If two distinct txs collide on the same short ID, clear the slot and request via `getblocktxn`.
     if !sid_to_slot.is_empty() && (!mempool.entries.is_empty() || !mempool.extra_txs.is_empty()) {
         let (k0, k1) = compact_short_id_keys(cb.header.clone(), cb.nonce)
-        for (_, me) in mempool.entries.entries() {
+        mempool.entries.for_each({ _, me =>
             let sid = compact_short_id(k0, k1, me.wtxid)
             if sid_to_slot.get_view(sid) is .Some(slot_v) {
                 let slot = slot_v
@@ -340,7 +340,7 @@ pub fn begin_compact_reconstruct(
                     txs[slot] = .Some(me.tx.clone())
                 }
             }
-        }
+        })
         // Check `extra_txs` only for slots still missing after checking live mempool entries.
         for (etx, ewtxid) in mempool.extra_txs {
             let sid = compact_short_id(k0, k1, ewtxid)

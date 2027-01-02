@@ -78,6 +78,8 @@ pub struct Mempool {
     pub spent_outpoints: Map<btc.bloodbank.OutPointKey, uint.U256>,
     pub scripthash_index: Map<uint.U256, Vec<uint.U256>>,
     pub total_bytes: u64,
+    pub total_vsize: u64,
+    pub total_fee: i64,
     pub max_bytes: u64,
     pub min_relay_feerate: u64,
     pub mempool_min_feerate: u64,
@@ -104,6 +106,8 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         spent_outpoints: Map.new<btc.bloodbank.OutPointKey, uint.U256>(),
         scripthash_index: Map.new<uint.U256, Vec<uint.U256>>(),
         total_bytes: 0u64,
+        total_vsize: 0u64,
+        total_fee: 0i64,
         max_bytes: cap,
         min_relay_feerate: min_r,
         mempool_min_feerate: min_r,
@@ -325,6 +329,8 @@ priv fn remove_single_entry(mut mp: Mempool, key: uint.U256) -> Vec<uint.U256> {
         }
     }
     mp.total_bytes = mp.total_bytes.saturating_sub(e.approx_bytes)
+    mp.total_vsize = mp.total_vsize.saturating_sub(e.vsize)
+    mp.total_fee = mp.total_fee - e.fee
 
     for inp in e.tx.inputs {
         let opk = btc.bloodbank.OutPointKey.from_outpoint(inp.prevout)
@@ -393,7 +399,7 @@ priv fn evict_to_limit(mut mp: Mempool) {
         let worst_key: Option<uint.U256> = .None
         let worst_fee = 0i64
         let worst_vsize = 1u64
-        for (k, e) in mp.entries.entries() {
+        mp.entries.for_each({ k, e =>
             match worst_key {
                 .None => {
                     worst_key = .Some(k)
@@ -409,7 +415,7 @@ priv fn evict_to_limit(mut mp: Mempool) {
                     }
                 },
             }
-        }
+        })
         let .Some(wk) = worst_key else { break }
         let evicted_rate = if worst_fee > 0i64 {
             ((worst_fee.to_u64() * 1000u64) / worst_vsize) + 1_000u64
@@ -770,6 +776,8 @@ priv fn accept_tx_inner(
         mp.scripthash_index.push_entry(shk, key)
     }
     mp.total_bytes = mp.total_bytes + approx_b
+    mp.total_vsize = mp.total_vsize + vsize
+    mp.total_fee = mp.total_fee + fee
     for inp in tx.inputs {
         let _ = mp.spent_outpoints.insert(btc.bloodbank.OutPointKey.from_outpoint(inp.prevout), key)
     }
@@ -799,7 +807,7 @@ pub fn Mempool.evict_invalid_after_reorg(
     chainstate: btc.pulse.ChainState,
 ) {
     let bad = Vec.new<uint.U256>()
-    for (k, e) in mp.entries.entries() {
+    mp.entries.for_each({ k, e =>
         for inp in e.tx.inputs {
             let pk = uint.U256.from_le_bytes(inp.prevout.txid)
             if mp.entries.get_view(pk) is .Some(_) { continue }
@@ -812,7 +820,7 @@ pub fn Mempool.evict_invalid_after_reorg(
                 break
             }
         }
-    }
+    })
     for bk in bad {
         remove_with_descendants(mut mp, bk)
     }
@@ -974,7 +982,7 @@ priv fn sift_down_summaries(mut a: Vec<MempoolSummary>, start: u64, end: u64) {
 /// with zero `Tx` clones, ideal for `mempool-blocks` projection.
 pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSummary> {
     let out = Vec.with_capacity<MempoolSummary>(mp.entries.len())
-    for (_, e) in mp.entries.entries() {
+    mp.entries.for_each({ _, e =>
         let out_val = 0i64
         for o in e.tx.outputs { out_val = out_val + o.value }
         let fl = if e.bip125_replaceable { 16u64 } else { 0u64 }
@@ -990,7 +998,7 @@ pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSumm
             ancestor_fee: e.ancestor_fee,
             ancestor_vsize: e.ancestor_vsize,
         })
-    }
+    })
     let n = out.len()
     if n < 2u64 { return out }
     let start = n / 2u64
@@ -1014,10 +1022,10 @@ pub fn Mempool.top_summaries_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolSumm
 /// `MempoolEntry` is cloned at most once.
 pub fn Mempool.top_by_ancestor_feerate(mp: Mempool) -> Vec<MempoolEntry> {
     let keys = Vec.with_capacity<(uint.U256, i64, u64)>(mp.entries.len())
-    for (k, e) in mp.entries.entries() {
+    mp.entries.for_each({ k, e =>
         let av = if e.ancestor_vsize == 0u64 { 1u64 } else { e.ancestor_vsize }
         keys.push((k, e.ancestor_fee, av))
-    }
+    })
     heapsort_keys_desc(mut keys)
     let out = Vec.with_capacity<MempoolEntry>(keys.len())
     for (k, _, _) in keys {
@@ -1034,11 +1042,11 @@ pub fn Mempool.save_to_file(mp: Mempool, path: str) needs { std.sys.Fs } fails {
     // Topological sort (Kahn's algorithm): parents before children.
     let in_deg = Map.new<uint.U256, u64>()
     let queue = Vec.new<uint.U256>()
-    for (k, e) in mp.entries.entries() {
+    mp.entries.for_each({ k, e =>
         let deg = e.parents.len()
         let _ = in_deg.insert(k, deg)
         if deg == 0u64 { queue.push(k) }
-    }
+    })
     let ordered = Vec.with_capacity<uint.U256>(mp.entries.len())
     let qi = 0u64
     while qi < queue.len() {
@@ -1048,11 +1056,12 @@ pub fn Mempool.save_to_file(mp: Mempool, path: str) needs { std.sys.Fs } fails {
         if mp.entries.get_view(cur) is .Some(e) {
             for c in e.children {
                 let ck = uint.U256.from_le_bytes(c)
-                if in_deg.get_view(ck) is .Some(d_v) {
-                    let d = d_v
-                    let nd = if d > 0u64 { d - 1u64 } else { 0u64 }
-                    let _ = in_deg.insert(ck, nd)
-                    if nd == 0u64 { queue.push(ck) }
+                let became_zero = false
+                if in_deg.modify(ck, { mut d =>
+                    if d > 0u64 { d = d - 1u64 }
+                    if d == 0u64 { became_zero = true }
+                }) && became_zero {
+                    queue.push(ck)
                 }
             }
         }

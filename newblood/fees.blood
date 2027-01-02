@@ -129,7 +129,7 @@ pub fn FeeEstimator.estimate_from_history(fe: FeeEstimator, target_blocks: u32) 
 pub fn Mempool.fee_histogram(mp: Mempool) -> Vec<(u64, u64)> {
     let vsizes = Vec.with_capacity<u64>(FEE_NUM_BUCKETS)
     for _ in 0u64..FEE_NUM_BUCKETS { vsizes.push(0u64) }
-    for (_, me) in mp.entries.entries() {
+    mp.entries.for_each({ _, me =>
         let rate_kvb = if me.vsize > 0u64 && me.fee > 0i64 {
             (me.fee.to_u64() * 1000u64) / me.vsize
         } else {
@@ -137,7 +137,7 @@ pub fn Mempool.fee_histogram(mp: Mempool) -> Vec<(u64, u64)> {
         }
         let b = bucket_for_feerate(rate_kvb)
         vsizes[b] = vsizes[b] + me.vsize
-    }
+    })
     let out = Vec.new<(u64, u64)>()
     let b = FEE_NUM_BUCKETS
     while b > 0u64 {

@@ -177,6 +177,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             },
         }
         defer cs.close()
+        let compact_mode = std.sys.Env.var("BLOODMONEY_MODE") ?? ""
+        let existing_has_shx = for i in 0u64..cs.utxo.segments.len() {
+            if cs.utxo.segments[i].shx_offset > 0u64 { break true }
+        } else {
+            false
+        }
+        cs.utxo.build_shx = existing_has_shx
+            || compact_mode == "wallet"
+            || compact_mode == "indexed"
+            || compact_mode == "explorer"
         let before_segs = cs.utxo.segments.len()
         std.sys.Stdio.write_out("Compacting UTXO store ($before_segs cold segs, tip=${cs.tip_height}) into a single WSEG0005 segment...\n")?
         let ok = try {
@@ -377,7 +387,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
             let enable_sparse_cache = enable_shindex && !enable_archive
             std.sys.Stdio.write_out("Node mode=$mode_name (archive=$enable_archive, utxo_shx=$enable_utxo_shx, shindex=$enable_shindex)\n")?
 
-            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 25% of Linux MemAvailable, 128..32768 MiB):
+            // Unified memory budget (`BLOODMONEY_MEM_MB`, auto = 33% of Linux MemAvailable, 128..32768 MiB):
             //   Without ShIndex: 80% `utxo.hot`, 20% `raw_reorder`
             //   With ShIndex:    60% `utxo.hot`, 20% `raw_reorder`, 20% `shindex.hot`
             let mem_mb = match std.sys.Env.var("BLOODMONEY_MEM_MB") {
@@ -934,13 +944,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                         let enable_stratum = stratum_tcp_env.len > 0u64 || stratum_unix_env.len > 0u64
                         let entering_live = follow_tip || enable_stratum || enable_electrum || enable_http
                         let at_tip = cs.tip_height >= header_chain.tip_height() && header_chain.tip_height() > 0u32
+                        cs.utxo.build_shx = enable_utxo_shx
                         let has_old_seg = for i in 0u64..cs.utxo.segments.len() {
                             if cs.utxo.segments[i].version < 5u8 { break true }
                         } else {
                             false
                         }
+                        let has_missing_shx = enable_utxo_shx && (for i in 0u64..cs.utxo.segments.len() {
+                            if cs.utxo.segments[i].count > 0u64 && cs.utxo.segments[i].shx_offset == 0u64 {
+                                break true
+                            }
+                        } else {
+                            false
+                        })
                         if !entering_live && at_tip && total_blocks > 0u64 && (btc.veins.ShutdownSignal.requested() is .None)
-                            && (cs.utxo.segments.len() > 1u64 || has_old_seg)
+                            && (cs.utxo.segments.len() > 1u64 || has_old_seg || has_missing_shx)
                         {
                             let ct0 = std.sys.Clock.now()
                             let before_segs = cs.utxo.segments.len()
@@ -1037,15 +1055,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dn
                             if unix_bound {
                                 std.sys.Stdio.write_out("Stratum Local Unix IPC listening on $stratum_unix_env\n")?
                             }
-                            // Re-tune hot-tier budgets down to lean steady-state sizes at chain tip.
+                            // Re-tune hot-tier budgets down to lean steady-state sizes at chain tip
+                            // (preserving explicit BLOODMONEY_HOT_LIMIT count-based overrides).
                             let live_hot_bytes = 32u64 * 1_048_576u64
-                            if cs.utxo.hot_bytes_limit == 0u64 || cs.utxo.hot_bytes_limit > live_hot_bytes {
+                            if cs.utxo.hot_bytes_limit > live_hot_bytes {
                                 cs.utxo.hot_bytes_limit = live_hot_bytes
                             }
-                            if cs.utxo.hot_limit > 50_000u64 {
+                            if hot_limit_override is .None && cs.utxo.hot_limit > 50_000u64 {
                                 cs.utxo.hot_limit = 50_000u64
                             }
                             cs.utxo.build_shx = enable_utxo_shx
+                            if has_missing_shx && !cs.utxo.segments.is_empty() {
+                                let ct0 = std.sys.Clock.now()
+                                let before_segs = cs.utxo.segments.len()
+                                std.sys.Stdio.write_out("Building WSEG0005 SHX index across $before_segs cold seg(s) before live mode...\n")?
+                                cs.utxo.compact_all()?
+                                let cms = (std.sys.Clock.now() - ct0) / 1_000_000u64
+                                std.sys.Stdio.write_out("SHX compaction complete in ${cms}ms.\n")?
+                            }
                             let live_shindex_hot = if shindex_hot_limit > 100_000u64 { 100_000u64 } else { shindex_hot_limit }
                             let shindex_opt: Option<btc.bloodbank.ShIndex> = if enable_shindex {
                                 try {

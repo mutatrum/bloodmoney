@@ -761,12 +761,15 @@ pub fn ChainState.connect_block_batch_parallel(
         fail e
     }
 
-    // 3. Move surviving created UTXOs from `overlay` into per-shard queues and commit
-    //    all 64 shards of `ShardedHotMap` in parallel across 4 worker threads!
-    for (key, delta) in overlay.entries() {
-        if delta is BatchOverlayDelta.Created(entry) {
-            let si = btc.bloodbank.shard_index_for_key(key)
-            ops_by_shard[si].push(btc.bloodbank.ShardOp.PutNew { key, entry: entry.clone() })
+    // 3. Move surviving created UTXOs from `overlay` into per-shard queues (zero clone)
+    //    and commit all 64 shards of `ShardedHotMap`.
+    for (key, delta) in move overlay.into_entries() {
+        match move delta {
+            BatchOverlayDelta.Created(entry) => {
+                let si = btc.bloodbank.shard_index_for_key(key)
+                ops_by_shard[si].push(btc.bloodbank.ShardOp.PutNew { key, entry: move entry })
+            },
+            _ => {},
         }
     }
     cs.utxo.apply_shard_ops_parallel(move ops_by_shard)

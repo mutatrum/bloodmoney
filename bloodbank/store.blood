@@ -764,12 +764,6 @@ priv fn ColdSegment.open(dir: str, id: u64, build_bloom: bool) -> ColdSegment ne
     ColdSegment.open_internal(dir, id, build_bloom, Vec.new<u8>(), 0u64)?
 }
 
-/// Pair used for sorting entries before writing an immutable segment.
-struct KeyedEntry {
-    key: OutPointKey,
-    entry: UtxoEntry,
-}
-
 priv const STREAM_BUF_BYTES: u64 = 1_048_576u64 // 1 MiB streaming write buffer
 
 priv fn flush_stream_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
