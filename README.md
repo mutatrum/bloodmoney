@@ -85,7 +85,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_MEM_MB` | auto (33% `MemAvailable`, 128-32768 MiB) | Unified RAM budget (80% `utxo.hot` / 20% `raw_reorder`, or 60%/20%/20% with Electrum `shindex.hot`) |
 | `BLOODMONEY_MEMPOOL_MB` | `min(300, BLOODMONEY_MEM_MB)` | Max RAM budget (MiB) for the in-RAM mempool in live follow mode |
 | `BLOODMONEY_MIN_RELAY_FEERATE` | `100` (`0.1 sat/vB`) | Minimum mempool/relay fee rate in `sat/kvB` (matches Bitcoin Core v30 default) |
-| `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
+| `BLOODMONEY_THREADS` | auto (`cores` <=4, `cores-1` 5-7, `cores-2` 8+) | Worker thread cap (also respects `BLOOD_THREADS`) |
 | `BLOODMONEY_DATADIR` | `bloodmoney_data` | Data directory (`headers.bin`, `peers.txt`, `utxo/`, optional `blocks/` and `shindex/`) |
 | `BLOODMONEY_MODE` | auto (`pruned`) | Node storage/index role: `pruned`, `wallet`, `indexed`, `archival`, or `explorer` (when unset, inferred from `BLOODMONEY_ARCHIVE`, Electrum/HTTP listeners, and `BLOODMONEY_LOAD_UTXO`) |
 | `BLOODMONEY_ARCHIVE` | `0` | Legacy shorthand for `BLOODMONEY_MODE=archival` (or `explorer` when Electrum/HTTP is enabled); ignored if `BLOODMONEY_MODE` is set |

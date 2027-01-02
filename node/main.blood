@@ -73,10 +73,12 @@ priv fn auto_mem_mb() -> u64 needs { std.sys.Fs } {
 }
 
 priv fn auto_worker_threads(avail: u64) -> u64 {
-    if avail >= 6u64 {
+    if avail >= 8u64 {
         avail - 2u64
-    } else if avail > 1u64 {
+    } else if avail >= 5u64 {
         avail - 1u64
+    } else if avail >= 1u64 {
+        avail
     } else {
         1u64
     }
