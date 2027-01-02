@@ -61,6 +61,17 @@ pub struct MempoolEntry {
     pub touched_scripthashes: Vec<uint.U256>,
 }
 
+@derive(Copy, std.Eq)
+pub struct RbfReplacement {
+    pub txid: [u8; 32],
+    pub old_fee: i64,
+    pub old_vsize: u64,
+    pub new_fee: i64,
+    pub new_vsize: u64,
+    pub full_rbf: bool,
+    pub time: u64,
+}
+
 pub struct Mempool {
     pub entries: Map<uint.U256, MempoolEntry>,
     pub wtxid_index: Map<uint.U256, uint.U256>,
@@ -76,6 +87,10 @@ pub struct Mempool {
     /// used by BIP152 compact-block reconstruction (`veins/compact.blood`).
     pub extra_txs: Vec<(btc.wire.Tx, [u8; 32])>,
     pub extra_txs_next: u64,
+    /// Monotonic counter of admitted tx vbytes (used for live `vBytesPerSecond` & 2h chart).
+    pub admitted_vsize_total: u64,
+    /// Bounded 16-entry ring buffer of recent RBF replacements (newest last).
+    pub recent_rbf: Vec<RbfReplacement>,
 }
 
 pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
@@ -94,6 +109,8 @@ pub fn Mempool.new(max_bytes: u64, min_relay_feerate: u64) -> Mempool {
         fee_estimator: FeeEstimator.new(),
         extra_txs: Vec.new<(btc.wire.Tx, [u8; 32])>(),
         extra_txs_next: 0u64,
+        admitted_vsize_total: 0u64,
+        recent_rbf: Vec.new<RbfReplacement>(),
     }
 }
 
@@ -184,7 +201,7 @@ priv fn signals_bip125(tx: btc.wire.Tx) -> bool {
 }
 
 /// Collects all unique ancestor txids (including `start_txid`) via BFS up `parents`.
-priv fn collect_ancestors(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
+pub fn collect_ancestors(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
     let seen = Map.new<uint.U256, bool>()
     let order = Vec.new<uint.U256>()
     let _ = seen.insert(start_key, true)
@@ -207,7 +224,7 @@ priv fn collect_ancestors(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
 }
 
 /// Collects all unique descendant txids (including `start_key`) via BFS down `children`.
-priv fn collect_descendants(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
+pub fn collect_descendants(mp: Mempool, start_key: uint.U256) -> Vec<uint.U256> {
     let seen = Map.new<uint.U256, bool>()
     let order = Vec.new<uint.U256>()
     let _ = seen.insert(start_key, true)
@@ -577,6 +594,8 @@ priv fn accept_tx_inner(
     let replaced_keys = Vec.new<uint.U256>()
     let replaced_set = Map.new<uint.U256, bool>()
     let replaced_fee = 0i64
+    let replaced_vsize = 0u64
+    let replaced_any_full_rbf = false
     if !conflicts.is_empty() {
         for ck in conflicts {
             let descs = collect_descendants(mp, ck)
@@ -585,10 +604,14 @@ priv fn accept_tx_inner(
                     let _ = replaced_set.insert(dk, true)
                     replaced_keys.push(dk)
                     if mp.entries.get_view(dk) is .Some(de) {
-                        if !mp.full_rbf && !de.bip125_replaceable {
-                            fail MempoolError.RbfNotSignaled
+                        if !de.bip125_replaceable {
+                            if !mp.full_rbf {
+                                fail MempoolError.RbfNotSignaled
+                            }
+                            replaced_any_full_rbf = true
                         }
                         replaced_fee = replaced_fee + de.fee
+                        replaced_vsize = replaced_vsize + de.vsize
                     }
                 }
             }
@@ -721,10 +744,29 @@ priv fn accept_tx_inner(
         }
     }
 
-    // Evict RBF-replaced conflicts (if any).
-    for ck in conflicts {
-        remove_with_descendants(mut mp, ck)
+    // Record recent RBF replacement and evict RBF-replaced conflicts (if any).
+    if !conflicts.is_empty() {
+        if mp.recent_rbf.len() >= 16u64 {
+            let trimmed = Vec.with_capacity<RbfReplacement>(16u64)
+            for ri in 1u64..mp.recent_rbf.len() {
+                trimmed.push(mp.recent_rbf[ri])
+            }
+            mp.recent_rbf = move trimmed
+        }
+        mp.recent_rbf.push(RbfReplacement {
+            txid,
+            old_fee: replaced_fee,
+            old_vsize: replaced_vsize,
+            new_fee: fee,
+            new_vsize: vsize,
+            full_rbf: replaced_any_full_rbf,
+            time: now_unix,
+        })
+        for ck in conflicts {
+            remove_with_descendants(mut mp, ck)
+        }
     }
+    mp.admitted_vsize_total = mp.admitted_vsize_total + vsize
 
     // Collect deduplicated Electrum scripthashes touched by outputs and already-resolved spent inputs.
     let touched_sh = Vec.new<uint.U256>()

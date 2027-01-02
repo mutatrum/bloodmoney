@@ -533,19 +533,130 @@ pub fn esplora_projected_block_txs_json(
     }
 }
 
-/// Formats `GET /api/v1/fees/recommended` JSON (`{ fastestFee, halfHourFee, hourFee, economyFee, minimumFee }`).
+priv fn sat_kvb_to_sat_vb_f64(sat_kvb: u64) -> f64 {
+    let clamped = if sat_kvb < 100u64 { 100u64 } else { sat_kvb }
+    // Round to 1 decimal place (0.1 sat/vB resolution) so sub-1 sat/vB fees display cleanly.
+    let tenths = (clamped + 50u64) / 100u64
+    tenths.to_f64() / 10.0
+}
+
+/// Formats `GET /api/v1/fees/recommended` and `/api/v1/fees/precise` JSON
+/// (`{ fastestFee, halfHourFee, hourFee, economyFee, minimumFee }`) with sub-1 sat/vB precision.
 pub fn esplora_recommended_fees_json(mp: btc.newblood.Mempool) -> str {
-    let fastest = (mp.estimate_fee_sat_kvb(1u32) + 999u64) / 1000u64
-    let half_hr = (mp.estimate_fee_sat_kvb(3u32) + 999u64) / 1000u64
-    let hour = (mp.estimate_fee_sat_kvb(6u32) + 999u64) / 1000u64
-    let econ = (mp.estimate_fee_sat_kvb(24u32) + 999u64) / 1000u64
-    let min_f = (mp.mempool_min_feerate + 999u64) / 1000u64
-    let f1 = if fastest < 1u64 { 1u64 } else { fastest }
-    let f3 = if half_hr < 1u64 { 1u64 } else { half_hr }
-    let f6 = if hour < 1u64 { 1u64 } else { hour }
-    let fe = if econ < 1u64 { 1u64 } else { econ }
-    let fm = if min_f < 1u64 { 1u64 } else { min_f }
+    let f1 = sat_kvb_to_sat_vb_f64(mp.estimate_fee_sat_kvb(1u32))
+    let f3 = sat_kvb_to_sat_vb_f64(mp.estimate_fee_sat_kvb(3u32))
+    let f6 = sat_kvb_to_sat_vb_f64(mp.estimate_fee_sat_kvb(6u32))
+    let fe = sat_kvb_to_sat_vb_f64(mp.estimate_fee_sat_kvb(24u32))
+    let fm = sat_kvb_to_sat_vb_f64(mp.mempool_min_feerate)
     "{\"fastestFee\":$f1,\"halfHourFee\":$f3,\"hourFee\":$f6,\"economyFee\":$fe,\"minimumFee\":$fm}"
+}
+
+/// Formats `GET /api/v1/cpfp/:txid` directly from `Mempool` ancestor/descendant tracking.
+pub fn esplora_cpfp_json(mp: btc.newblood.Mempool, txid: [u8; 32]) -> str {
+    let key = uint.U256.from_le_bytes(txid)
+    let .Some(me) = mp.entries.get_view(key) else {
+        return "{\"ancestors\":[],\"descendants\":[],\"effectiveFeePerVsize\":0}"
+    }
+    let eff = if me.ancestor_vsize > 0u64 {
+        me.ancestor_fee.to_f64() / me.ancestor_vsize.to_f64()
+    } else {
+        0.0
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_bytes(std.bytes.of_str("{\"ancestors\":[").view_of())
+    let ancs = btc.newblood.collect_ancestors(mp, key)
+    let a_wrote = 0u64
+    for ak in ancs {
+        if ak == key { continue }
+        if mp.entries.get_view(ak) is .Some(ae) {
+            if a_wrote > 0u64 { out.push_byte(0x2cu8) }
+            let hx = hash32_display_hex(ae.txid)
+            let it = "{\"txid\":\"$hx\",\"weight\":${ae.weight},\"fee\":${ae.fee}}"
+            out.push_bytes(std.bytes.of_str(it).view_of())
+            a_wrote = a_wrote + 1u64
+        }
+    }
+    out.push_bytes(std.bytes.of_str("],\"descendants\":[").view_of())
+    let descs = btc.newblood.collect_descendants(mp, key)
+    let d_wrote = 0u64
+    for dk in descs {
+        if dk == key { continue }
+        if mp.entries.get_view(dk) is .Some(de) {
+            if d_wrote > 0u64 { out.push_byte(0x2cu8) }
+            let hx = hash32_display_hex(de.txid)
+            let it = "{\"txid\":\"$hx\",\"weight\":${de.weight},\"fee\":${de.fee}}"
+            out.push_bytes(std.bytes.of_str(it).view_of())
+            d_wrote = d_wrote + 1u64
+        }
+    }
+    let tail = "],\"effectiveFeePerVsize\":$eff}"
+    out.push_bytes(std.bytes.of_str(tail).view_of())
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "{\"ancestors\":[],\"descendants\":[],\"effectiveFeePerVsize\":0}",
+    }
+}
+
+/// Formats `GET /api/v1/replacements` and WebSocket `"rbfLatestSummary"` (newest first).
+pub fn esplora_replacements_json(mp: btc.newblood.Mempool) -> str {
+    if mp.recent_rbf.is_empty() { return "[]" }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(0x5bu8)
+    let i = mp.recent_rbf.len()
+    let wrote = 0u64
+    while i > 0u64 {
+        i = i - 1u64
+        let r = mp.recent_rbf[i]
+        if wrote > 0u64 { out.push_byte(0x2cu8) }
+        let hx = hash32_display_hex(r.txid)
+        let old_rate = if r.old_vsize > 0u64 { r.old_fee.to_f64() / r.old_vsize.to_f64() } else { 0.0 }
+        let new_rate = if r.new_vsize > 0u64 { r.new_fee.to_f64() / r.new_vsize.to_f64() } else { 0.0 }
+        let fr = if r.full_rbf { "true" } else { "false" }
+        let item = "{\"txid\":\"$hx\",\"oldFee\":${r.old_fee},\"oldVsize\":${r.old_vsize},\"oldFeeRate\":$old_rate,\"newFee\":${r.new_fee},\"newVsize\":${r.new_vsize},\"newFeeRate\":$new_rate,\"fullRbf\":$fr,\"mined\":false,\"time\":${r.time}}"
+        out.push_bytes(std.bytes.of_str(item).view_of())
+        wrote = wrote + 1u64
+    }
+    out.push_byte(0x5du8)
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(s) => s,
+        .Err(_) => "[]",
+    }
+}
+
+/// Binary-searches `HeaderChain` active path for the highest block with `timestamp <= target_ts`
+/// (`GET /api/v1/mining/blocks/timestamp/:ts`).
+pub fn esplora_block_by_timestamp_json(
+    header_chain: btc.bloodline.HeaderChain,
+    target_ts: u32,
+) -> str {
+    let tip_h = header_chain.tip_height()
+    let lo = 0u32
+    let hi = tip_h
+    let best_h = 0u32
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2u32
+        let idx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - mid)
+        let ts = header_chain.nodes[idx].header.time
+        if ts <= target_ts {
+            best_h = mid
+            if mid == tip_h { break }
+            lo = mid + 1u32
+        } else {
+            if mid == 0u32 { break }
+            hi = mid - 1u32
+        }
+    }
+    let bidx = header_chain.ancestor_idx(header_chain.best_idx, tip_h - best_h)
+    let n = header_chain.nodes[bidx]
+    let hx = hash32_display_hex(n.hash)
+    "{\"height\":${n.height},\"hash\":\"$hx\",\"timestamp\":${n.header.time}}"
+}
+
+/// Formats `GET /api/v1/chain-tips` from `HeaderChain`.
+pub fn esplora_chain_tips_json(header_chain: btc.bloodline.HeaderChain) -> str {
+    let best = header_chain.nodes[header_chain.best_idx]
+    let hx = hash32_display_hex(best.hash)
+    "[{\"height\":${best.height},\"hash\":\"$hx\",\"branchlen\":0,\"status\":\"active\"}]"
 }
 
 /// Computes `GET /api/v1/difficulty-adjustment` directly from `HeaderChain`.
@@ -721,6 +832,7 @@ pub fn esplora_init_data_json(
     mp: btc.newblood.Mempool,
     now_unix: u64,
     recent_blocks_json: str,
+    vbps: u64,
 ) -> str {
     let mp_j = esplora_mempool_info_json(mp)
     let mb_j = esplora_mempool_blocks_json(mp)
@@ -728,6 +840,7 @@ pub fn esplora_init_data_json(
     let da_j = esplora_difficulty_adjustment_json(header_chain, now_unix)
     let fees_j = esplora_recommended_fees_json(mp)
     let bi_j = esplora_backend_info_json(header_chain.params.id)
+    let rbf_j = esplora_replacements_json(mp)
     let cnt = mp.entries.len()
     let vs = 0u64
     let tf = 0i64
@@ -735,7 +848,7 @@ pub fn esplora_init_data_json(
         vs = vs + e.vsize
         tf = tf + e.fee
     }
-    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"transactions\":$txs_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j,\"backend\":\"esplora\",\"conversions\":{\"time\":$now_unix,\"USD\":0},\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
+    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":$vbps,\"blocks\":$recent_blocks_json,\"mempool-blocks\":$mb_j,\"transactions\":$txs_j,\"rbfLatestSummary\":$rbf_j,\"da\":$da_j,\"fees\":$fees_j,\"backendInfo\":$bi_j,\"backend\":\"esplora\",\"conversions\":{\"time\":$now_unix,\"USD\":0},\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":$vbps,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
 }
 
 /// Formats a periodic ~3s WebSocket mempool update WITHOUT `"blocks"` so `mempool-frontend`
@@ -744,10 +857,12 @@ pub fn esplora_ws_mempool_tick_json(
     mp: btc.newblood.Mempool,
     now_unix: u64,
     cached_mempool_blocks: str,
+    vbps: u64,
 ) -> str {
     let mp_j = esplora_mempool_info_json(mp)
     let txs_j = esplora_mempool_recent_json(mp)
     let fees_j = esplora_recommended_fees_json(mp)
+    let rbf_j = esplora_replacements_json(mp)
     let cnt = mp.entries.len()
     let vs = 0u64
     let tf = 0i64
@@ -755,7 +870,7 @@ pub fn esplora_ws_mempool_tick_json(
         vs = vs + e.vsize
         tf = tf + e.fee
     }
-    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":0,\"mempool-blocks\":$cached_mempool_blocks,\"transactions\":$txs_j,\"fees\":$fees_j,\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":0,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
+    "{\"mempoolInfo\":$mp_j,\"vBytesPerSecond\":$vbps,\"mempool-blocks\":$cached_mempool_blocks,\"transactions\":$txs_j,\"rbfLatestSummary\":$rbf_j,\"fees\":$fees_j,\"loadingIndicators\":{},\"live-2h-chart\":{\"added\":$now_unix,\"vbytes_per_second\":$vbps,\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}}"
 }
 
 /// Formats a WebSocket push on `TipChanged` with singular `"block": <tip_block>` (instead of

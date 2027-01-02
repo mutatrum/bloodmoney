@@ -389,6 +389,29 @@ test "Esplora HTTP/1.1 + mempool.space v1 endpoints and WebSocket live push" {
         let r_st = http_exchange(listen_addr, "GET /status HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
         assert std.text.contains(http_body_of(r_st), "\"tip_height\":3")
 
+        let r_fprec = http_exchange(listen_addr, "GET /api/v1/fees/precise HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_fprec), "\"minimumFee\":")
+        let mp_low = btc.newblood.Mempool.new(0u64, 100u64)
+        assert std.text.contains(esplora_recommended_fees_json(mp_low), "\"minimumFee\":0.1")
+
+        let r_cpfp = http_exchange(listen_addr, "GET /api/v1/cpfp/$b1_tx_hex HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_cpfp), "\"effectiveFeePerVsize\":")
+
+        let r_tt = http_exchange(listen_addr, "GET /api/v1/transaction-times?txId[]=$b1_tx_hex HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert http_body_of(r_tt) == "[0]"
+
+        let r_rbf = http_exchange(listen_addr, "GET /api/v1/replacements HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert http_body_of(r_rbf) == "[]"
+
+        let r_s2h = http_exchange(listen_addr, "GET /api/v1/statistics/2h HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_s2h), "\"vbytes_per_second\":")
+
+        let r_bts = http_exchange(listen_addr, "GET /api/v1/mining/blocks/timestamp/2000000000 HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_bts), "\"height\":3")
+
+        let r_ct = http_exchange(listen_addr, "GET /api/v1/chain-tips HTTP/1.1\r\nHost: x\r\n\r\n", mut server, hc, cs, mut mp, arch_opt, sh_opt, now_u, 21u64)?
+        assert std.text.contains(http_body_of(r_ct), "\"status\":\"active\"")
+
         // Pool attribution helper unit check
         let (pn, ps) = identify_mining_pool(std.bytes.of_str("/Foundry USA Pool #dropgold/").view_of())
         assert pn == "Foundry USA" && ps == "foundryusa"

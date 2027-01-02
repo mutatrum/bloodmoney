@@ -524,6 +524,7 @@ pub fn classify_esplora_spk_type(spk: [u8]) -> str {
 pub struct HttpRequest {
     pub method: str,
     pub path: str,
+    pub query: str = "",
     pub ws_key: str,
     pub is_ws_upgrade: bool,
     pub body: str,
@@ -570,9 +571,14 @@ pub fn http_try_parse_request(buf: [u8]) -> Option<(HttpRequest, u64)> {
     if req_parts.len() < 2u64 { return .None }
     let method = req_parts[0u64].clone()
     let raw_target = req_parts[1u64]
-    let path = match std.text.split(raw_target, "?").get_view(0u64) {
+    let target_parts = std.text.split(raw_target, "?")
+    let path = match target_parts.get_view(0u64) {
         .Some(p) => p.to_owned(),
         .None => raw_target.clone(),
+    }
+    let query = match target_parts.get_view(1u64) {
+        .Some(q) => q.to_owned(),
+        .None => "",
     }
 
     let content_len = 0u64
@@ -630,6 +636,7 @@ pub fn http_try_parse_request(buf: [u8]) -> Option<(HttpRequest, u64)> {
         HttpRequest {
             method,
             path,
+            query,
             ws_key,
             is_ws_upgrade: ws_ok,
             body,

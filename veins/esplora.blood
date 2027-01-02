@@ -542,6 +542,15 @@ priv fn close_esplora_client(move c: EsploraClient) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
+@derive(Copy, std.Eq)
+pub struct MempoolStatPoint {
+    pub added: u64,
+    pub vbytes_per_second: u64,
+    pub count: u64,
+    pub vsize: u64,
+    pub total_fee: i64,
+}
+
 pub linear struct EsploraServer {
     pub listen_fd: std.os.Fd,
     pub clients: Vec<EsploraClient>,
@@ -553,6 +562,10 @@ pub linear struct EsploraServer {
     pub last_cache_ns: u64,
     pub last_ws_push_ns: u64,
     pub last_mp_count: u64,
+    pub stats_2h: Vec<MempoolStatPoint>,
+    pub last_stat_ns: u64,
+    pub last_stat_vsize: u64,
+    pub current_vbps: u64,
     pub pending_disk_jobs: Vec<EsploraDiskJob>,
     pub broadcast_txs: Vec<(btc.wire.Tx, [u8; 32])>,
 }
@@ -572,6 +585,10 @@ pub fn EsploraServer.bind(addr: std.sys.SocketAddr) -> EsploraServer needs { std
         last_cache_ns: 0u64,
         last_ws_push_ns: 0u64,
         last_mp_count: 0u64,
+        stats_2h: Vec.with_capacity<MempoolStatPoint>(120u64),
+        last_stat_ns: 0u64,
+        last_stat_vsize: 0u64,
+        current_vbps: 0u64,
         pending_disk_jobs: Vec.new<EsploraDiskJob>(),
         broadcast_txs: Vec.new<(btc.wire.Tx, [u8; 32])>(),
     }
@@ -589,6 +606,10 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
         last_cache_ns,
         last_ws_push_ns,
         last_mp_count,
+        stats_2h,
+        last_stat_ns,
+        last_stat_vsize,
+        current_vbps,
         pending_disk_jobs,
         broadcast_txs,
     } = move s
@@ -600,6 +621,10 @@ pub fn EsploraServer.close(move s: EsploraServer) needs { std.sys.Net } {
     let _ = last_cache_ns
     let _ = last_ws_push_ns
     let _ = last_mp_count
+    let _ = stats_2h
+    let _ = last_stat_ns
+    let _ = last_stat_vsize
+    let _ = current_vbps
     let _ = pending_disk_jobs
     let _ = broadcast_txs
     clients.drain_with { move c => close_esplora_client(move c) }
@@ -784,6 +809,73 @@ pub fn EsploraServer.refresh_caches(
     }
     s.last_cache_ns = now_ns
     s.last_mp_count = mempool.entries.len()
+    // Update rolling 2h mempool stats ring buffer (1 sample / 60s, max 120 samples).
+    if s.last_stat_ns == 0u64 {
+        s.last_stat_ns = now_ns
+        s.last_stat_vsize = mempool.admitted_vsize_total
+    } else if now_ns > s.last_stat_ns && (now_ns - s.last_stat_ns) >= 10_000_000_000u64 {
+        let dt_s = (now_ns - s.last_stat_ns) / 1_000_000_000u64
+        let dv = mempool.admitted_vsize_total.saturating_sub(s.last_stat_vsize)
+        s.current_vbps = if dt_s > 0u64 { dv / dt_s } else { 0u64 }
+        if dt_s >= 60u64 {
+            let cnt = mempool.entries.len()
+            let vs = 0u64
+            let tf = 0i64
+            for (_, me) in mempool.entries.entries() {
+                vs = vs + me.vsize
+                tf = tf + me.fee
+            }
+            let added_ts = now_ns / 1_000_000_000u64
+            if s.stats_2h.len() >= 120u64 {
+                let trimmed = Vec.with_capacity<MempoolStatPoint>(120u64)
+                for si in 1u64..s.stats_2h.len() {
+                    trimmed.push(s.stats_2h[si])
+                }
+                s.stats_2h = move trimmed
+            }
+            s.stats_2h.push(MempoolStatPoint {
+                added: added_ts,
+                vbytes_per_second: s.current_vbps,
+                count: cnt,
+                vsize: vs,
+                total_fee: tf,
+            })
+            s.last_stat_ns = now_ns
+            s.last_stat_vsize = mempool.admitted_vsize_total
+        }
+    }
+}
+
+priv fn esplora_stats_2h_json(s: EsploraServer, mempool: btc.newblood.Mempool, now_unix: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(0x5bu8)
+    let wrote = 0u64
+    // Emit newest-first as expected by `mempool-frontend` `/api/v1/statistics/2h`.
+    let i = s.stats_2h.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let pt = s.stats_2h[i]
+        if wrote > 0u64 { out.push_byte(0x2cu8) }
+        let it = "{\"added\":${pt.added},\"vbytes_per_second\":${pt.vbytes_per_second},\"count\":${pt.count},\"vsize\":${pt.vsize},\"total_fee\":${pt.total_fee}}"
+        out.push_bytes(std.bytes.of_str(it).view_of())
+        wrote = wrote + 1u64
+    }
+    if wrote == 0u64 {
+        let cnt = mempool.entries.len()
+        let vs = 0u64
+        let tf = 0i64
+        for (_, me) in mempool.entries.entries() {
+            vs = vs + me.vsize
+            tf = tf + me.fee
+        }
+        let it = "{\"added\":$now_unix,\"vbytes_per_second\":${s.current_vbps},\"count\":$cnt,\"vsize\":$vs,\"total_fee\":$tf}"
+        out.push_bytes(std.bytes.of_str(it).view_of())
+    }
+    out.push_byte(0x5du8)
+    match try std.text.from_utf8(out.into_vec()) {
+        .Ok(x) => x,
+        .Err(_) => "[]",
+    }
 }
 
 /// Pushes a live `mempool-frontend` WebSocket update to all subscribed `/api/v1/ws` clients:
@@ -810,7 +902,7 @@ pub fn EsploraServer.push_ws_update(
     let snap = if is_new_block {
         esplora_ws_new_block_json(header_chain, mempool, now_unix, s.cached_tip_block, s.cached_mempool_blocks)
     } else {
-        esplora_ws_mempool_tick_json(mempool, now_unix, s.cached_mempool_blocks)
+        esplora_ws_mempool_tick_json(mempool, now_unix, s.cached_mempool_blocks, s.current_vbps)
     }
     let frame = ws_encode_frame(1u8, std.bytes.of_str(snap).view_of())
     for i in 0u64..s.clients.len() {
@@ -849,10 +941,12 @@ pub fn EsploraServer.handle_http_request(
         queue_client_bytes(mut s, cid, http_build_response("204 No Content", "text/plain", "").view_of())
         return
     }
-    let (is_v1, sub) = strip_esplora_prefix(req.path)
+    let path_only = req.path
+    let query_str = req.query
+    let (is_v1, sub) = strip_esplora_prefix(path_only)
 
     // WebSocket upgrade on `/api/v1/ws`, `/ws`, or `/` (nginx proxies `/api/v1/ws` to `/`)
-    if req.is_ws_upgrade && (sub == "/ws" || req.path == "/api/v1/ws" || req.path == "/" || sub == "/") {
+    if req.is_ws_upgrade && (sub == "/ws" || path_only == "/api/v1/ws" || path_only == "/" || sub == "/") {
         let upg = http_build_ws_upgrade_response(req.ws_key)
         for i in 0u64..s.clients.len() {
             if s.clients[i].alive && s.clients[i].id == cid {
@@ -867,8 +961,80 @@ pub fn EsploraServer.handle_http_request(
         if s.last_cache_ns == 0u64 {
             s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
         }
-        let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+        let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
         queue_client_ws_text(mut s, cid, init_j)
+        return
+    }
+
+    // POST /api/v1/txs/package -> accept 1-tx or 1p1c (2-tx) JSON array of raw hex transactions
+    if req.method == "POST" && sub == "/txs/package" {
+        let parsed = try std.json.Value.parse(std.text.trim(req.body))
+        let .Ok(arr_val) = parsed else {
+            queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Expected JSON array of raw tx hex").view_of())
+            return
+        }
+        let hexes = Vec.new<str>()
+        for idx in 0u64..4u64 {
+            match arr_val.at_view(idx) {
+                .Some(sv) => match sv.as_str() {
+                    .Some(h) => hexes.push(h),
+                    .None => {},
+                },
+                .None => break,
+            }
+        }
+        if hexes.is_empty() || hexes.len() > 2u64 {
+            queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Package must contain 1 or 2 transactions").view_of())
+            return
+        }
+        let txs = Vec.with_capacity<btc.wire.Tx>(hexes.len())
+        for h in hexes {
+            let raw_tx = match try std.enc.hex_decode_vec(std.text.trim(h)) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid tx hex in package").view_of())
+                    return
+                },
+            }
+            let cur = btc.wire.Cursor.new()
+            let tx = match try btc.wire.Tx.decode(raw_tx.view_of(), mut cur) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Malformed tx in package").view_of())
+                    return
+                },
+            }
+            txs.push(move tx)
+        }
+        let next_h = chainstate.tip_height + 1u32
+        let bf = block_flags_for_height(header_chain.params.id, next_h)
+        if txs.len() == 1u64 {
+            let tid = txs[0u64].txid()
+            let ok = try {
+                let _ = mempool.accept_tx(txs[0u64].clone(), chainstate, bf.script, now_unix)?
+                true
+            } catch { _ => false }
+            if ok {
+                s.broadcast_txs.push((txs[0u64].clone(), tid))
+                let hx = hash32_display_hex(tid)
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", "{\"package_msg\":\"success\",\"tx-results\":{\"$hx\":{\"txid\":\"$hx\"}}}").view_of())
+            } else {
+                queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "application/json", "{\"package_msg\":\"transaction failed\"}").view_of())
+            }
+        } else {
+            let ok = try {
+                let (p_id, c_id) = mempool.accept_package_1p1c(txs[0u64].clone(), txs[1u64].clone(), chainstate, bf.script, now_unix)?
+                s.broadcast_txs.push((txs[0u64].clone(), p_id))
+                s.broadcast_txs.push((txs[1u64].clone(), c_id))
+                let ph = hash32_display_hex(p_id)
+                let ch = hash32_display_hex(c_id)
+                queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", "{\"package_msg\":\"success\",\"tx-results\":{\"$ph\":{\"txid\":\"$ph\"},\"$ch\":{\"txid\":\"$ch\"}}}").view_of())
+                true
+            } catch { _ => false }
+            if !ok {
+                queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "application/json", "{\"package_msg\":\"package failed\"}").view_of())
+            }
+        }
         return
     }
 
@@ -943,8 +1109,45 @@ pub fn EsploraServer.handle_http_request(
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", s.cached_mempool_blocks).view_of())
         return
     }
-    if sub == "/fees/recommended" {
+    if sub == "/fees/recommended" || sub == "/fees/precise" {
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_recommended_fees_json(mempool)).view_of())
+        return
+    }
+    if sub == "/replacements" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_replacements_json(mempool)).view_of())
+        return
+    }
+    if sub == "/chain-tips" {
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", esplora_chain_tips_json(header_chain)).view_of())
+        return
+    }
+    if sub == "/transaction-times" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_byte(0x5bu8)
+        let wrote = 0u64
+        if query_str.len > 0u64 {
+            for part in std.text.split(query_str, "&") {
+                let kv = std.text.split(part, "=")
+                if kv.len() >= 2u64 {
+                    let k = kv[0u64]
+                    if k == "txId[]" || k == "txId%5B%5D" || k == "txId" {
+                        let ts_v = match parse_display_hash32(kv[1u64]) {
+                            .Some(tid) => match mempool.entries.get_view(uint.U256.from_le_bytes(tid)) {
+                                .Some(me) => me.added_time,
+                                .None => 0u64,
+                            },
+                            .None => 0u64,
+                        }
+                        if wrote > 0u64 { out.push_byte(0x2cu8) }
+                        out.push_bytes(std.bytes.of_str("$ts_v").view_of())
+                        wrote = wrote + 1u64
+                    }
+                }
+            }
+        }
+        out.push_byte(0x5du8)
+        let body = match try std.text.from_utf8(out.into_vec()) { .Ok(x) => x, .Err(_) => "[]" }
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
         return
     }
     if sub == "/difficulty-adjustment" {
@@ -961,7 +1164,7 @@ pub fn EsploraServer.handle_http_request(
         if s.last_cache_ns == 0u64 || (now_ns > s.last_cache_ns && now_ns - s.last_cache_ns >= 2_500_000_000u64) {
             s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
         }
-        let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+        let init_j = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", init_j).view_of())
         return
     }
@@ -990,6 +1193,17 @@ pub fn EsploraServer.handle_http_request(
     }
     let root = segs[1u64]
 
+    // GET /api/v1/cpfp/:txid
+    if root == "cpfp" && segs.len() >= 3u64 {
+        let .Some(txid) = parse_display_hash32(segs[2u64]) else {
+            queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid txid").view_of())
+            return
+        }
+        let body = esplora_cpfp_json(mempool, txid)
+        queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+        return
+    }
+
     // GET /api/v1/validate-address/:addr
     if root == "validate-address" && segs.len() >= 3u64 {
         let body = esplora_validate_address_json(segs[2u64], header_chain.params.id)
@@ -997,7 +1211,7 @@ pub fn EsploraServer.handle_http_request(
         return
     }
 
-    // GET /api/v1/mining/difficulty-adjustments[/:interval] and /api/v1/mining/hashrate[/:interval]
+    // GET /api/v1/mining/difficulty-adjustments[/:interval], /hashrate[/:interval], /blocks/timestamp/:ts
     if root == "mining" && segs.len() >= 3u64 {
         let sub_m = segs[2u64]
         if sub_m == "difficulty-adjustments" {
@@ -1016,20 +1230,23 @@ pub fn EsploraServer.handle_http_request(
             queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
             return
         }
+        if sub_m == "blocks" && segs.len() >= 5u64 && segs[3u64] == "timestamp" {
+            let ts_opt: Option<u64> = try { .Some(std.num.parse_u64(segs[4u64])?) } catch { _ => .None }
+            let .Some(ts_u64) = ts_opt else {
+                queue_client_bytes(mut s, cid, http_build_response("400 Bad Request", "text/plain", "Invalid timestamp").view_of())
+                return
+            }
+            let body = esplora_block_by_timestamp_json(header_chain, ts_u64.to_u32())
+            queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
+            return
+        }
         queue_client_bytes(mut s, cid, http_build_response("404 Not Found", "text/plain", "Not found").view_of())
         return
     }
 
-    // GET /api/v1/statistics/* -> single-point live mempool snapshot
+    // GET /api/v1/statistics/* -> rolling 2h mempool stats ring buffer
     if root == "statistics" {
-        let mp_cnt = mempool.entries.len()
-        let mp_vsize = 0u64
-        let mp_fee = 0i64
-        for (_, me) in mempool.entries.entries() {
-            mp_vsize = mp_vsize + me.vsize
-            mp_fee = mp_fee + me.fee
-        }
-        let body = "[{\"added\":$now_unix,\"count\":$mp_cnt,\"vsize\":$mp_vsize,\"total_fee\":$mp_fee,\"vbytes_per_second\":0}]"
+        let body = esplora_stats_2h_json(s, mempool, now_unix)
         queue_client_bytes(mut s, cid, http_build_response("200 OK", "application/json", body).view_of())
         return
     }
@@ -1642,7 +1859,7 @@ priv fn handle_ws_client_message(
                 if s.last_cache_ns == 0u64 {
                     s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
                 }
-                let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+                let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
                 queue_client_ws_text(mut s, cid, snap)
             } else if act == "ping" {
                 queue_client_ws_text(mut s, cid, "{\"pong\":true}")
@@ -1651,7 +1868,7 @@ priv fn handle_ws_client_message(
     }
     if root.get_view("refreshBlocks") is .Some(_) || root.get_view("refresh-blocks") is .Some(_) {
         s.refresh_caches(header_chain, mempool, archive_opt, now_ns)
-        let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks)
+        let snap = esplora_init_data_json(header_chain, mempool, now_unix, s.cached_recent_blocks, s.current_vbps)
         queue_client_ws_text(mut s, cid, snap)
     }
     if root.get_view("track-address") is .Some(av) {
