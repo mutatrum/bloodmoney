@@ -706,8 +706,25 @@ pub fn esplora_difficulty_adjustment_json(
     let remaining_time_ms = remaining_blocks.to_u64() * time_avg_ms
     let est_retarget_ms = now_unix * 1000u64 + remaining_time_ms
     let time_offset_s: i64 = expected_s.to_i64() - elapsed_s.to_i64()
+    let expected_blocks: f64 = if now_unix > start_time {
+        (now_unix - start_time).to_f64() / 600.0
+    } else {
+        in_epoch.to_f64()
+    }
+    let prev_retarget: f64 = if tip_h >= period {
+        let cur_d = bits_to_difficulty_f64(header_chain.nodes[epoch_start_idx].header.bits)
+        let prev_epoch_idx = header_chain.ancestor_idx(header_chain.best_idx, in_epoch + period)
+        let prev_d = bits_to_difficulty_f64(header_chain.nodes[prev_epoch_idx].header.bits)
+        if prev_d > 0.0 {
+            ((cur_d / prev_d) - 1.0) * 100.0
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
 
-    "{\"progressPercent\":$progress_pct,\"difficultyChange\":$diff_change,\"estimatedRetargetDate\":$est_retarget_ms,\"remainingBlocks\":$remaining_blocks,\"remainingTime\":$remaining_time_ms,\"previousRetarget\":0.0,\"previousTime\":$start_time,\"nextRetargetHeight\":$next_retarget_height,\"timeAvg\":$time_avg_ms,\"adjustedTimeAvg\":$time_avg_ms,\"timeOffset\":$time_offset_s}"
+    "{\"progressPercent\":$progress_pct,\"difficultyChange\":$diff_change,\"estimatedRetargetDate\":$est_retarget_ms,\"remainingBlocks\":$remaining_blocks,\"remainingTime\":$remaining_time_ms,\"previousRetarget\":$prev_retarget,\"previousTime\":$start_time,\"nextRetargetHeight\":$next_retarget_height,\"timeAvg\":$time_avg_ms,\"adjustedTimeAvg\":$time_avg_ms,\"timeOffset\":$time_offset_s,\"expectedBlocks\":$expected_blocks}"
 }
 
 /// Formats `GET /api/v1/backend-info` JSON.
