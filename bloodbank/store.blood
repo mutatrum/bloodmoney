@@ -308,6 +308,7 @@ priv fn bloom_may_contain(bloom: [u8], mask: u64, h: u64) -> bool {
 
 /// Bitcoin Core `CompressAmount` (`src/compressor.cpp`):
 /// strips up to 9 trailing base-10 zeros so round BTC amounts fit in 1 byte.
+/// Uses wrapping u64 arithmetic to match C++ `uint64_t` semantics for all `u64` inputs.
 pub fn compress_amount(n_in: u64) -> u64 {
     if n_in == 0u64 { return 0u64 }
     let n = n_in
@@ -319,13 +320,15 @@ pub fn compress_amount(n_in: u64) -> u64 {
     if e < 9u64 {
         let d = n % 10u64
         n = n / 10u64
-        1u64 + (n * 9u64 + d - 1u64) * 10u64 + e
+        1u64.wrapping_add((n.wrapping_mul(9u64).wrapping_add(d) - 1u64).wrapping_mul(10u64)).wrapping_add(e)
     } else {
-        1u64 + (n - 1u64) * 10u64 + 9u64
+        1u64.wrapping_add((n - 1u64).wrapping_mul(10u64)).wrapping_add(9u64)
     }
 }
 
 /// Inverse of `compress_amount` (exact lossless round-trip for all Bitcoin satoshi amounts).
+/// Uses wrapping u64 arithmetic to match Bitcoin Core C++ `DecompressAmount(uint64_t)` without trapping
+/// on arbitrary out-of-domain varints.
 pub fn decompress_amount(x_in: u64) -> u64 {
     if x_in == 0u64 { return 0u64 }
     let x = x_in - 1u64
@@ -334,16 +337,40 @@ pub fn decompress_amount(x_in: u64) -> u64 {
     let n = if e < 9u64 {
         let d = (x % 9u64) + 1u64
         x = x / 9u64
+        x.wrapping_mul(10u64).wrapping_add(d)
+    } else {
+        x + 1u64
+    }
+    let rem = e
+    while rem > 0u64 {
+        n = n.wrapping_mul(10u64)
+        rem = rem - 1u64
+    }
+    n
+}
+
+/// Checked `decompress_amount` that rejects overflowing compressed amounts
+/// (returns `.None` on `u64` overflow instead of wrapping or trapping).
+pub fn decompress_amount_checked(x_in: u64) -> Option<u64> {
+    if x_in == 0u64 { return .Some(0u64) }
+    let x = x_in - 1u64
+    let e = x % 10u64
+    x = x / 10u64
+    let n = if e < 9u64 {
+        let d = (x % 9u64) + 1u64
+        x = x / 9u64
+        if x > (std.u64.MAX - d) / 10u64 { return .None }
         x * 10u64 + d
     } else {
         x + 1u64
     }
     let rem = e
     while rem > 0u64 {
+        if n > std.u64.MAX / 10u64 { return .None }
         n = n * 10u64
         rem = rem - 1u64
     }
-    n
+    .Some(n)
 }
 
 priv fn build_bloom_v4(buf: [u8], hdr_len: u64, buckets_offset: u64, count: u64) -> (Vec<u8>, u64) fails { StoreError } {
@@ -551,7 +578,13 @@ priv fn decode_v3_entry_at(buf: [u8], hc: u32, val_script_off: u64) -> UtxoEntry
 
 priv fn decode_v4_entry_at(buf: [u8], hc: u32, val_script_off: u64) -> UtxoEntry fails { StoreError } {
     let cur = btc.wire.Cursor.at(val_script_off)
-    let value = decompress_amount(read_uvarint(buf, mut cur)?).to_i64()
+    let .Some(val_u64) = decompress_amount_checked(read_uvarint(buf, mut cur)?) else {
+        fail StoreError.CorruptSegment
+    }
+    if val_u64 > btc.bloodtest.MAX_MONEY.to_u64() {
+        fail StoreError.CorruptSegment
+    }
+    let value = val_u64.to_i64()
     let spk = read_compressed_script(buf, mut cur)?
     UtxoEntry {
         value,
@@ -2721,13 +2754,19 @@ pub fn GenUtxoStore.collect_live_bucket(
                         && !bit_is_set(store.segments[seg_i].spent_bits.view_of(), slot)
                     if is_live {
                         let spk = read_compressed_script(buf, mut cur)?
+                        let .Some(val_u64) = decompress_amount_checked(comp_val) else {
+                            fail StoreError.CorruptSegment
+                        }
+                        if val_u64 > btc.bloodtest.MAX_MONEY.to_u64() {
+                            fail StoreError.CorruptSegment
+                        }
                         let txid: [u8; 32] = [0u8; 32]
                         for k in 0u64..32u64 { txid[k] = buf[tx_start + k] }
                         out.push(SnapshotCoin {
                             txid,
                             vout: vout_u64.to_u32(),
                             entry: UtxoEntry {
-                                value: decompress_amount(comp_val).to_i64(),
+                                value: val_u64.to_i64(),
                                 script_pubkey: move spk,
                                 height,
                                 is_coinbase,

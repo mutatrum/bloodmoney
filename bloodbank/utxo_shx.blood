@@ -415,10 +415,12 @@ pub fn ColdSegment.lookup_utxos_by_sh(
             let slot = base_slot + oi
             if slot < seg.count && !bit_is_set(seg.spent_bits.view_of(), slot) {
                 if electrum_scripthash(spk.view_of()) == sh {
+                    let .Some(val_u64) = decompress_amount_checked(comp_amt) else { break }
+                    if val_u64 > btc.bloodtest.MAX_MONEY.to_u64() { break }
                     out.push((
                         btc.wire.OutPoint { txid, vout: vout_u.to_u32() },
                         UtxoEntry {
-                            value: decompress_amount(comp_amt).to_i64(),
+                            value: val_u64.to_i64(),
                             height,
                             is_coinbase,
                             script_pubkey: move spk,

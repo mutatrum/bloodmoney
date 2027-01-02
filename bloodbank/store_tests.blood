@@ -409,7 +409,16 @@ test "Bitcoin Core CompressAmount / DecompressAmount round-trips edge cases and 
     ]
     for amt in cases {
         assert decompress_amount(compress_amount(amt)) == amt
+        assert decompress_amount_checked(compress_amount(amt)) == .Some(amt)
     }
+
+    // Out-of-domain / u64::MAX varint payloads must wrap cleanly (matching C++ DecompressAmount)
+    // in `decompress_amount` without trapping, and return `.None` in `decompress_amount_checked`.
+    let _ = decompress_amount(0xffff_ffff_ffff_ffffu64)
+    let _ = decompress_amount(0xffff_ffff_ffff_fff6u64) // e < 9 branch near u64::MAX
+    let _ = compress_amount(0xffff_ffff_ffff_ffffu64)
+    assert decompress_amount_checked(0xffff_ffff_ffff_ffffu64) is .None
+    assert decompress_amount_checked(0xffff_ffff_ffff_fff6u64) is .None
 }
 
 test "WSEG0005 trailing SHX index supports O(1) live UTXO lookup, hot overlay, spent filtering, reload, and compaction" {

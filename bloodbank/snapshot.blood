@@ -739,10 +739,22 @@ pub fn import_txoutset_v2_from_fd(
                 let code = reader.read_core_varint()?
                 let comp_amt = reader.read_core_varint()?
                 let spk = reader.read_core_compressed_script(secp_ctx_raw)?
+                let height = code >> 1u64
+                // Match Bitcoin Core `PopulateAndValidateSnapshot` coin sanity checks:
+                // reject vout >= u32::MAX (prevents ApplyHash wrap-around), coin height > base_height,
+                // and overflowing or out-of-MoneyRange compressed amounts.
+                if vout >= 0xffff_ffffu64 || height > base_height.to_u64() {
+                    fail SnapshotError.CorruptData
+                }
+                let .Some(val_u64) = decompress_amount_checked(comp_amt) else {
+                    fail SnapshotError.CorruptData
+                }
+                if val_u64 > btc.bloodtest.MAX_MONEY.to_u64() {
+                    fail SnapshotError.CorruptData
+                }
                 if ci == 0u64 { group_hc = code }
 
                 // Feed Bitcoin Core `TxOutSer(outpoint, coin)` into `hash_serialized_3`
-                let val_u64 = decompress_amount(comp_amt)
                 coin_ser.clear()
                 btc.wire.write_hash32(mut coin_ser, txid)
                 coin_ser.push_u32_le(vout.to_u32())

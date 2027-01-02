@@ -216,6 +216,113 @@ test "export txoutset v2 memfs sorted" {
                 std.sys.IoError { .. } => false,
             }
             assert !has_manifest
+
+            // Malicious snapshot tests: u64::MAX compressed amount, MAX_MONEY + 1 amount,
+            // coin height > base_height, and vout == u32::MAX must all fail with CorruptData
+            // (even in unsafe mode where expected_hs3_opt is .None) without trapping.
+
+            // 1. comp_amt = u64::MAX (overflows u64 in decompress_amount if unchecked)
+            let snap_ovf = build_single_coin_snap(magic, tip_hash, tx_lo, 0u64, 2u64, 0xffff_ffff_ffff_ffffu64)
+            let _ = try std.sys.Fs.write_atomic("/utxo_ovf.dat", snap_ovf.view_of())
+            let ovf_rejected = try {
+                let _ = import_txoutset_v2(
+                    "/utxo_ovf_out",
+                    magic,
+                    "/utxo_ovf.dat",
+                    ctx.handle(),
+                    { _ => .Some((10u32, .None)) },
+                    { _, _, _ => {} },
+                )?
+                false
+            } catch {
+                SnapshotError.CorruptData => true,
+                _ => false,
+            }
+            assert ovf_rejected
+
+            // 2. comp_amt = compress_amount(MAX_MONEY + 1) (fits in u64, exceeds MAX_MONEY)
+            let over_max_comp = compress_amount(btc.bloodtest.MAX_MONEY.to_u64() + 1u64)
+            let snap_maxm = build_single_coin_snap(magic, tip_hash, tx_lo, 0u64, 2u64, over_max_comp)
+            let _ = try std.sys.Fs.write_atomic("/utxo_maxm.dat", snap_maxm.view_of())
+            let maxm_rejected = try {
+                let _ = import_txoutset_v2(
+                    "/utxo_maxm_out",
+                    magic,
+                    "/utxo_maxm.dat",
+                    ctx.handle(),
+                    { _ => .Some((10u32, .None)) },
+                    { _, _, _ => {} },
+                )?
+                false
+            } catch {
+                SnapshotError.CorruptData => true,
+                _ => false,
+            }
+            assert maxm_rejected
+
+            // 3. coin height (11) > base_height (10)
+            let snap_bad_h = build_single_coin_snap(magic, tip_hash, tx_lo, 0u64, 11u64 << 1u64, compress_amount(1000u64))
+            let _ = try std.sys.Fs.write_atomic("/utxo_badh.dat", snap_bad_h.view_of())
+            let badh_rejected = try {
+                let _ = import_txoutset_v2(
+                    "/utxo_badh_out",
+                    magic,
+                    "/utxo_badh.dat",
+                    ctx.handle(),
+                    { _ => .Some((10u32, .None)) },
+                    { _, _, _ => {} },
+                )?
+                false
+            } catch {
+                SnapshotError.CorruptData => true,
+                _ => false,
+            }
+            assert badh_rejected
+
+            // 4. vout == u32::MAX
+            let snap_bad_vout = build_single_coin_snap(magic, tip_hash, tx_lo, 0xffff_ffffu64, 2u64, compress_amount(1000u64))
+            let _ = try std.sys.Fs.write_atomic("/utxo_badvout.dat", snap_bad_vout.view_of())
+            let badvout_rejected = try {
+                let _ = import_txoutset_v2(
+                    "/utxo_badvout_out",
+                    magic,
+                    "/utxo_badvout.dat",
+                    ctx.handle(),
+                    { _ => .Some((10u32, .None)) },
+                    { _, _, _ => {} },
+                )?
+                false
+            } catch {
+                SnapshotError.CorruptData => true,
+                _ => false,
+            }
+            assert badvout_rejected
         }
     }
+}
+
+priv fn build_single_coin_snap(
+    magic: [u8; 4],
+    tip_hash: [u8; 32],
+    txid: [u8; 32],
+    vout_val: u64,
+    code_val: u64,
+    comp_amt_val: u64,
+) -> std.bytes.Bytes {
+    let sb = std.bytes.Bytes.new()
+    let smag: [u8] = [0x75u8, 0x74u8, 0x78u8, 0x6fu8, 0xffu8]
+    sb.push_bytes(smag)
+    sb.push_u16_le(2u16)
+    let snmag: [u8] = magic
+    sb.push_bytes(snmag)
+    btc.wire.write_hash32(mut sb, tip_hash)
+    sb.push_u64_le(1u64) // coins_count = 1
+    btc.wire.write_hash32(mut sb, txid)
+    btc.wire.write_compact_size(mut sb, 1u64) // n_coins = 1
+    btc.wire.write_compact_size(mut sb, vout_val)
+    write_core_varint(mut sb, code_val)
+    write_core_varint(mut sb, comp_amt_val)
+    sb.push_byte(0x00u8) // P2PKH compressed script (type 0 + 20 bytes)
+    for _ in 0u64..20u64 { sb.push_byte(0x11u8) }
+    sb
 }
