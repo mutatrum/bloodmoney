@@ -54,12 +54,12 @@ priv fn read_mem_available_mb() -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
-/// Auto-sizes memory budget to 25% of Linux `MemAvailable` (clamped to 128..32768 MiB),
-/// balancing hot-tier absorption against leaving 75% of RAM for OS `mmap` page cache.
+/// Auto-sizes memory budget to 33% of Linux `MemAvailable` (clamped to 128..32768 MiB),
+/// balancing hot-tier absorption against leaving ~67% of RAM for OS `mmap` page cache.
 priv fn auto_mem_mb() -> u64 needs { std.sys.Fs } {
     match read_mem_available_mb() {
         .Some(avail_mb) => {
-            let target = avail_mb / 4u64
+            let target = avail_mb / 3u64
             if target < 128u64 {
                 128u64
             } else if target > 32_768u64 {

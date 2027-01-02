@@ -16,7 +16,7 @@ Full IBD, archival, mempool, Stratum Local mining, Electrum 1.4, and Esplora / `
   - **UTXOs (`WSEG0005`)**: byte-tracked hot RAM map + immutable `mmap_ro_fd` partitioned open-addressed hash-indexed cold segments (per-txid grouped records, Core `CompressAmount` + compressed scripts, in-RAM spent bitsets + Bloom filters, cancellable background streaming compaction; **~11 GiB** base for `165.7M` live mainnet UTXOs), plus an optional trailing 64-partition **`SHX`** live-UTXO scripthash index (**~1.75 GiB**) for O(1) `< 1 ms` live balance/UTXO queries with zero block reads.
   - **Blocks & Electrum (`BMB1` + `SHSEG004`)**: Core-compatible `blkNNNNN.dat` with selectable `BLOODMONEY_ARCHIVE_FORMAT=core|compact` (`BMB1` selective witness compression, ~23% smaller and 2.8x faster than raw Zstd), paired with dense radix-bucketed `SHSEG004` scripthash segments (~73 GiB for full mainnet history, zero-Map k-way merge compaction), or **pruned + indexed** mode with Neutrino-style on-demand P2P fetches and decoy blocks.
 - **In-process services on one `epoll` loop**: mempool (`newblood`, full-RBF + opportunistic 1p1c + 1,024-tx BIP152 `extra_txs`), native `bip-stratum-local` mining (`stone`), Electrum 1.4 JSON-RPC (`veins/electrum.blood`), and Esplora + `mempool.space` HTTP/1.1 + WebSocket backend (`veins/esplora.blood`) read `ChainState` directly in-process with zero RPC polling or external database.
-- **Opinionated IBD auto-tuning with steady-state tip down-tuning**: auto-sizes RAM to `25%` of Linux `MemAvailable` (`128..32768` MiB) with dynamic pressure throttling, auto-scales IBD peers (`8 -> 16`) from `raw_reorder` fill with 1-block unproven-peer probing and 60s slow-peer rotation, then re-tunes down to lean steady-state limits (`8` peers, `32` MiB `utxo.hot`, `100k` `shindex.hot`) upon reaching tip.
+- **Opinionated IBD auto-tuning with steady-state tip down-tuning**: auto-sizes RAM to `33%` of Linux `MemAvailable` (`128..32768` MiB) with dynamic pressure throttling, auto-scales IBD peers (`8 -> 48`) with out-of-order disk staging, 1-block unproven-peer probing, and 30s slow-peer rotation, then re-tunes down to lean steady-state limits (`8` peers, `32` MiB `utxo.hot`, `100k` `shindex.hot`) upon reaching tip.
 
 ## Node modes & storage
 
@@ -82,7 +82,7 @@ BLOODMONEY_FOLLOW=1 \
 | `BLOODMONEY_PEER` / `BLOODMONEY_PEERS` | unset | Comma/space-separated `ip:port` peers (tried before cached/DNS peers) |
 | `BLOODMONEY_DNS_SEEDS` | `0` | Set `1` to resolve IPv4 DNS seed peers |
 | `BLOODMONEY_MAX_PEERS` | auto (`8 -> 48` IBD, `8` live) | Target concurrent peers (unset auto-scales up to 48 during IBD with out-of-order disk staging, then re-tunes to 8 at tip) |
-| `BLOODMONEY_MEM_MB` | auto (25% `MemAvailable`, 128-32768 MiB) | Unified RAM budget (80% `utxo.hot` / 20% `raw_reorder`, or 60%/20%/20% with Electrum `shindex.hot`) |
+| `BLOODMONEY_MEM_MB` | auto (33% `MemAvailable`, 128-32768 MiB) | Unified RAM budget (80% `utxo.hot` / 20% `raw_reorder`, or 60%/20%/20% with Electrum `shindex.hot`) |
 | `BLOODMONEY_MEMPOOL_MB` | `min(300, BLOODMONEY_MEM_MB)` | Max RAM budget (MiB) for the in-RAM mempool in live follow mode |
 | `BLOODMONEY_MIN_RELAY_FEERATE` | `100` (`0.1 sat/vB`) | Minimum mempool/relay fee rate in `sat/kvB` (matches Bitcoin Core v30 default) |
 | `BLOODMONEY_THREADS` | auto (`cores - 2`) | Worker thread cap (also respects `BLOOD_THREADS`) |
